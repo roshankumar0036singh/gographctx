@@ -152,7 +152,7 @@ func (r *PythonResolver) InferTypes(ctx context.Context, file *parser.ParsedFile
 			}
 			if p.Type == "" {
 				if isTestOrFixture && p.Name != "self" && p.Name != "cls" {
-					if fixCls, fixPkg, okFix := resolvePythonPytestFixtureType(rc, bindings, modScope, p.Name); okFix {
+					if fixCls, fixPkg, okFix := resolvePythonPytestFixtureType(rc, file.Path, fn.QName, p.Name); okFix {
 						tm.Set(fn.QName, p.Name, resolver.TypeInfo{
 							Name:       fixCls.Name,
 							QName:      fixCls.QName,
@@ -633,7 +633,7 @@ func (r *PythonResolver) resolveOneCall(
 
 		// Unique method name fallback constrained to receiver class name & compatible arity.
 		if rc.View != nil && typeName != "" {
-			if target, unique, cands := FilterUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), false, func(n graph.Node) bool {
+			if target, unique, cands := filterPythonUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), func(n graph.Node) bool {
 				return resolver.StripTypeDecorations(n.Receiver) == typeName && IsArityCompatible(n, call.ArgumentCount, true)
 			}); unique {
 				return makePythonResolvedCall(callerUID, call, target, resolver.TierReceiverType, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
@@ -853,7 +853,7 @@ func resolvePythonSymbolOrReexport(rc *resolver.ResolutionContext, modScope, sym
 	if rc.View != nil {
 		qname := modScope + "::" + symName
 		// Direct function or module symbol.
-		if fn, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); ok {
+		if fn, ok, _ := filterPythonUniqueFunctionMatches(rc.View.GetByQName(qname), nil); ok {
 			return fn, modScope, true
 		}
 		// Direct class (prefer __init__ constructor target including cross-file base __init__, fallback to Class node).
@@ -963,7 +963,7 @@ func resolvePythonModuleMember(rc *resolver.ResolutionContext, b *pyBindings, re
 
 func resolvePythonBindingCall(rc *resolver.ResolutionContext, b *pyBindings, modScope, name string) (graph.Node, bool) {
 	if rc != nil && rc.View != nil && modScope != "" {
-		if n, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(modScope+"::"+name), false, nil); ok {
+		if n, ok, _ := filterPythonUniqueFunctionMatches(rc.View.GetByQName(modScope+"::"+name), nil); ok {
 			return n, true
 		}
 		for _, n := range rc.View.GetByQName(modScope + "::" + name) {
@@ -1031,6 +1031,11 @@ func resolvePythonImportedVarType(rc *resolver.ResolutionContext, b *pyBindings,
 						if target, found := resolvePythonBindingCall(rc, targetBindings, targetMod, lv.InitCallee); found {
 							clsNode, pkg, ok = inferTargetReturnOrClass(rc, target)
 						}
+					} else if target, modPkg, isMod := resolvePythonModuleMember(rc, targetBindings, lv.InitReceiver, lv.InitCallee); isMod && !target.UID.IsZero() {
+						clsNode, pkg, ok = inferTargetReturnOrClass(rc, target)
+						if pkg == "" {
+							pkg = modPkg
+						}
 					} else if recvInfo, found := resolvePythonImportedVarType(rc, targetBindings, lv.InitReceiver, depth+1); found {
 						recvPkg := pkgOrDefault(recvInfo.Package, targetMod)
 						if target, _, okMeth := resolvePythonMethodOnHierarchy(rc, recvPkg, resolver.StripTypeDecorations(recvInfo.Name), lv.InitCallee, nil, targetBindings, targetMod); okMeth {
@@ -1072,6 +1077,15 @@ func resolvePythonImportedVarType(rc *resolver.ResolutionContext, b *pyBindings,
 func resolvePythonSymbolType(rc *resolver.ResolutionContext, b *pyBindings, modScope, name string) (graph.Node, string, bool) {
 	if name == "" {
 		return graph.Node{}, "", false
+	}
+	if idx := strings.LastIndexByte(name, '.'); idx > 0 && b != nil {
+		modExpr := strings.TrimSpace(name[:idx])
+		sym := strings.TrimSpace(name[idx+1:])
+		if n, hitMod, isMod := resolvePythonModuleMember(rc, b, modExpr, sym); isMod && !n.UID.IsZero() {
+			if clsNode, pkg, ok := inferTargetReturnOrClass(rc, n); ok {
+				return clsNode, pkgOrDefault(pkg, hitMod), true
+			}
+		}
 	}
 	if rc != nil && rc.View != nil && modScope != "" {
 		for _, n := range rc.View.GetByQName(modScope + "::" + name) {
@@ -1145,37 +1159,21 @@ func inferTargetReturnOrClass(rc *resolver.ResolutionContext, target graph.Node)
 		}); unique {
 			return clsNode, PackageScopePrefix(clsNode.QName), true
 		}
+		if clsNode, unique, _ := resolver.MatchUniqueNode(rc.LookupByName(ret), func(n graph.Node) bool {
+			return n.Kind == graph.KindClass && strings.Count(n.QName, "::") == 1 && !strings.Contains(strings.ToLower(n.File), "test")
+		}); unique {
+			return clsNode, PackageScopePrefix(clsNode.QName), true
+		}
 		return graph.Node{Name: ret, QName: targetPkg + "::" + ret, Kind: graph.KindClass}, targetPkg, true
 	}
 	return graph.Node{}, "", false
 }
 
-// resolvePythonPytestFixtureType resolves an untyped test parameter (such as `client`
-// in `def test_home(client):`) to the inferred return class of a unique `@pytest.fixture`.
-func resolvePythonPytestFixtureType(rc *resolver.ResolutionContext, _ *pyBindings, _ string, fixtureName string) (graph.Node, string, bool) {
-	if rc == nil || fixtureName == "" {
-		return graph.Node{}, "", false
-	}
-	var matchFn graph.Node
-	count := 0
-	for _, n := range rc.LookupByName(fixtureName) {
-		if n.Kind != graph.KindFunction {
-			continue
-		}
-		hasFixtureDec := false
-		for _, d := range n.Decorators {
-			if strings.Contains(strings.ToLower(d), "fixture") {
-				hasFixtureDec = true
-				break
-			}
-		}
-		if !hasFixtureDec {
-			continue
-		}
-		matchFn = n
-		count++
-	}
-	if count != 1 {
+// resolvePythonPytestFixtureType resolves an untyped test parameter (such as `app`
+// or `client` in `def test_home(app, client):`) to the inferred return class of a scoped `@pytest.fixture`.
+func resolvePythonPytestFixtureType(rc *resolver.ResolutionContext, callerFilePath, callerQName, fixtureName string) (graph.Node, string, bool) {
+	matchFn, ok := FindPytestFixtureNode(rc, callerFilePath, callerQName, fixtureName)
+	if !ok {
 		return graph.Node{}, "", false
 	}
 	return inferTargetReturnOrClass(rc, matchFn)
@@ -1240,6 +1238,7 @@ func resolvePythonMethodOnHierarchy(
 		via string
 	}
 	visited := make(map[string]struct{})
+	bindingsCache := make(map[string]*pyBindings)
 	stack := []item{{pkg: pkgScope, cls: className}}
 
 	for len(stack) > 0 {
@@ -1254,14 +1253,15 @@ func resolvePythonMethodOnHierarchy(
 
 		if rc != nil && rc.View != nil && cur.pkg != "" {
 			qname := cur.pkg + "::" + cur.cls + "::" + methodName
-			if n, found, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); found {
+			if n, found, _ := filterPythonUniqueFunctionMatches(rc.View.GetByQName(qname), nil); found {
 				return n, cur.via, true
 			}
 		}
 
-		bases := lookupPythonBases(rc, cur.pkg, cur.cls, localClassesByName)
+		curBindings := bindingsForPythonClass(rc, cur.pkg, cur.cls, bindings, fallbackMod, bindingsCache)
+		bases := lookupPythonBases(rc, cur.pkg, cur.cls, localClassesByName, fallbackMod)
 		for i := len(bases) - 1; i >= 0; i-- {
-			basePkg, baseName := resolvePythonBaseRef(rc, cur.pkg, bases[i], localClassesByName, bindings, fallbackMod)
+			basePkg, baseName := resolvePythonBaseRef(rc, cur.pkg, bases[i], localClassesByName, curBindings, fallbackMod)
 			if baseName == "" {
 				continue
 			}
@@ -1276,8 +1276,82 @@ func resolvePythonMethodOnHierarchy(
 	return graph.Node{}, "", false
 }
 
-func lookupPythonBases(rc *resolver.ResolutionContext, pkgScope, clsName string, localClassesByName map[string]parser.ParsedClass) []string {
-	if localClassesByName != nil {
+func isPythonOverloadNode(n graph.Node) bool {
+	for _, d := range n.Decorators {
+		clean := strings.TrimSpace(d)
+		if idx := strings.IndexByte(clean, '('); idx >= 0 {
+			clean = clean[:idx]
+		}
+		if clean == "overload" || strings.HasSuffix(clean, ".overload") {
+			return true
+		}
+	}
+	return false
+}
+
+// filterPythonUniqueFunctionMatches mirrors FilterUniqueFunctionMatches while preferring
+// runtime implementations over `@typing.overload` / `@t.overload` stub definitions.
+func filterPythonUniqueFunctionMatches(nodes []graph.Node, pred func(graph.Node) bool) (graph.Node, bool, []graph.UID) {
+	if n, ok, cands := FilterUniqueFunctionMatches(nodes, false, func(cand graph.Node) bool {
+		if isPythonOverloadNode(cand) {
+			return false
+		}
+		return pred == nil || pred(cand)
+	}); ok || len(cands) > 1 {
+		return n, ok, cands
+	}
+	return FilterUniqueFunctionMatches(nodes, false, pred)
+}
+
+func bindingsForPythonClass(
+	rc *resolver.ResolutionContext,
+	pkgScope, clsName string,
+	fallbackBindings *pyBindings,
+	fallbackMod string,
+	cache map[string]*pyBindings,
+) *pyBindings {
+	if pkgScope != "" && pkgScope == fallbackMod && fallbackBindings != nil {
+		return fallbackBindings
+	}
+	if rc == nil {
+		return fallbackBindings
+	}
+	key := pkgScope + "::" + clsName
+	if cache != nil {
+		if b, ok := cache[key]; ok {
+			return b
+		}
+	}
+	var resolved *pyBindings
+	if rc.View != nil && pkgScope != "" && clsName != "" {
+		for _, n := range rc.View.GetByQName(key) {
+			if n.Kind == graph.KindClass && n.File != "" {
+				if pf := rc.LookupFile(n.File); pf != nil {
+					resolved = buildPythonBindings(pf, nil, rc)
+					break
+				}
+			}
+		}
+	}
+	if resolved == nil && pkgScope != "" {
+		for _, fpath := range pythonModuleFiles(rc, pkgScope) {
+			if pf := rc.LookupFile(fpath); pf != nil {
+				resolved = buildPythonBindings(pf, nil, rc)
+				break
+			}
+		}
+	}
+	if resolved == nil {
+		resolved = fallbackBindings
+	}
+	if cache != nil {
+		cache[key] = resolved
+	}
+	return resolved
+}
+
+func lookupPythonBases(rc *resolver.ResolutionContext, pkgScope, clsName string, localClassesByName map[string]parser.ParsedClass, fallbackMod string) []string {
+	if localClassesByName != nil && pkgScope == fallbackMod && fallbackMod != "" {
 		if cls, ok := localClassesByName[clsName]; ok {
 			return cls.Bases
 		}
@@ -1307,14 +1381,19 @@ func resolvePythonBaseRef(
 		modAlias := clean[:idx]
 		sym := clean[idx+1:]
 		if bindings != nil {
+			if n, hitMod, isMod := resolvePythonModuleMember(rc, bindings, modAlias, sym); isMod && !n.UID.IsZero() {
+				if clsNode, pkg, ok := inferTargetReturnOrClass(rc, n); ok {
+					return pkgOrDefault(pkg, hitMod), clsNode.Name
+				}
+			}
 			if mb, ok := bindings.Modules[modAlias]; ok && !mb.IsExternal {
 				return mb.TargetModule, sym
 			}
 		}
 		return modAlias, sym
 	}
-	if localClassesByName != nil {
-		if _, ok := localClassesByName[clean]; ok && (curPkg == fallbackMod || fallbackMod != "") {
+	if localClassesByName != nil && curPkg == fallbackMod && fallbackMod != "" {
+		if _, ok := localClassesByName[clean]; ok {
 			return fallbackMod, clean
 		}
 	}
@@ -1325,9 +1404,15 @@ func resolvePythonBaseRef(
 	}
 	if bindings != nil {
 		for _, sb := range bindings.Symbols[clean] {
-			if !sb.IsExternal {
-				return sb.TargetModule, sb.OrigName
+			if sb.IsExternal {
+				continue
 			}
+			if n, hitMod, ok := resolvePythonSymbolOrReexport(rc, sb.TargetModule, sb.OrigName, make(map[string]struct{}), 0); ok {
+				if clsNode, pkg, okCls := inferTargetReturnOrClass(rc, n); okCls && clsNode.Name != "" {
+					return pkgOrDefault(pkg, hitMod), clsNode.Name
+				}
+			}
+			return sb.TargetModule, sb.OrigName
 		}
 	}
 	return curPkg, clean

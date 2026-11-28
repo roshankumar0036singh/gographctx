@@ -625,8 +625,13 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 			return resolver.StripTypeDecorations(fn.ReceiverType)
 		}
 		for _, p := range fn.Params {
-			if p.Name == re.InitAlias && p.Type != "" {
-				return resolver.StripTypeDecorations(p.Type)
+			if p.Name == re.InitAlias {
+				if p.Type != "" {
+					return resolver.StripTypeDecorations(p.Type)
+				}
+				if fixType := inferPytestFixtureReturnTypeByName(rc, pf.Path, fn.QName, p.Name, depth+1); fixType != "" {
+					return fixType
+				}
 			}
 		}
 		for _, lv := range pf.LocalVars {
@@ -674,47 +679,42 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		}
 		// Check single imported symbol in pf matching re.InitCallee.
 		for _, imp := range pf.Imports {
-			matched := false
-			if imp.Alias == re.InitCallee {
-				matched = true
-			} else {
-				for _, nm := range imp.Names {
-					if nm == re.InitCallee {
-						matched = true
-						break
-					}
+			for _, orig := range imp.Names {
+				bound := orig
+				if imp.Alias != "" && len(imp.Names) == 1 {
+					bound = imp.Alias
 				}
-			}
-			if !matched {
-				continue
-			}
-			if nodes := rc.LookupByName(re.InitCallee); len(nodes) > 0 {
-				var cand string
-				for _, n := range nodes {
-					if n.Kind == graph.KindClass || n.Kind == graph.KindStruct {
-						if cand == "" {
-							cand = n.Name
-						} else if cand != n.Name {
-							cand = ""
-							break
-						}
-					} else if n.Kind == graph.KindFunction {
-						ret := n.ReturnType
-						if ret == "" {
-							ret = InferUnannotatedReturnType(rc, n, depth+1)
-						}
-						if ret != "" {
+				if bound != re.InitCallee {
+					continue
+				}
+				if nodes := rc.LookupByName(orig); len(nodes) > 0 {
+					var cand string
+					for _, n := range nodes {
+						if n.Kind == graph.KindClass || n.Kind == graph.KindStruct {
 							if cand == "" {
-								cand = resolver.StripTypeDecorations(ret)
-							} else if cand != resolver.StripTypeDecorations(ret) {
+								cand = n.Name
+							} else if cand != n.Name {
 								cand = ""
 								break
 							}
+						} else if n.Kind == graph.KindFunction {
+							ret := n.ReturnType
+							if ret == "" {
+								ret = InferUnannotatedReturnType(rc, n, depth+1)
+							}
+							if ret != "" {
+								if cand == "" {
+									cand = resolver.StripTypeDecorations(ret)
+								} else if cand != resolver.StripTypeDecorations(ret) {
+									cand = ""
+									break
+								}
+							}
 						}
 					}
-				}
-				if cand != "" {
-					return cand
+					if cand != "" {
+						return cand
+					}
 				}
 			}
 		}
@@ -735,7 +735,7 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		if recvType == "" {
 			for _, p := range fn.Params {
 				if p.Name == re.InitReceiver {
-					if fixType := inferPytestFixtureReturnTypeByName(rc, p.Name, depth); fixType != "" {
+					if fixType := inferPytestFixtureReturnTypeByName(rc, pf.Path, fn.QName, p.Name, depth); fixType != "" {
 						recvType = fixType
 						break
 					}
@@ -766,25 +766,192 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 	return ""
 }
 
-func inferPytestFixtureReturnTypeByName(rc *resolver.ResolutionContext, name string, depth int) string {
-	if rc == nil || name == "" || depth > 2 {
-		return ""
+// FindPytestFixtureNode resolves a pytest fixture by name following pytest scoping:
+// enclosing class first, then same file module-level, then nearest ancestor conftest.py,
+// then unique repo-wide fallback. Excludes callerQName so fixture overrides (`def app(self, app):`)
+// delegate cleanly to the outer fixture instead of self-recursing.
+func FindPytestFixtureNode(rc *resolver.ResolutionContext, callerFilePath, callerQName, fixtureName string) (graph.Node, bool) {
+	if rc == nil || fixtureName == "" {
+		return graph.Node{}, false
 	}
-	var match graph.Node
-	count := 0
-	for _, n := range rc.LookupByName(name) {
-		if n.Kind != graph.KindFunction {
-			continue
-		}
-		for _, d := range n.Decorators {
-			if strings.Contains(strings.ToLower(d), "fixture") {
-				match = n
-				count++
-				break
+
+	callerClass := ""
+	if lastSep := strings.LastIndex(callerQName, "::"); lastSep > 0 {
+		parent := callerQName[:lastSep]
+		if rc.View != nil {
+			for _, n := range rc.View.GetByQName(parent) {
+				if n.Kind == graph.KindClass {
+					callerClass = parent
+					break
+				}
 			}
 		}
 	}
-	if count != 1 {
+
+	var candidates []graph.Node
+	seen := make(map[graph.UID]struct{})
+	addIfFixtureMatch := func(n graph.Node) {
+		if n.Kind != graph.KindFunction || n.UID.IsZero() {
+			return
+		}
+		if callerQName != "" && n.QName == callerQName {
+			return
+		}
+		// Class-scoped fixture methods (`class TestX: @pytest.fixture def app(self):`) only apply inside that class.
+		if n.Receiver != "" {
+			clsQName := ""
+			if lastSep := strings.LastIndex(n.QName, "::"); lastSep > 0 {
+				clsQName = n.QName[:lastSep]
+			}
+			if callerClass == "" || clsQName != callerClass {
+				return
+			}
+		}
+		if _, dup := seen[n.UID]; dup {
+			return
+		}
+		if matchesPytestFixture(n.Name, n.Decorators, fixtureName) {
+			seen[n.UID] = struct{}{}
+			candidates = append(candidates, n)
+		}
+	}
+
+	// Fast lookup by symbol name across repo.
+	for _, n := range rc.LookupByName(fixtureName) {
+		addIfFixtureMatch(n)
+	}
+
+	// Scan caller file and ancestor conftest.py files so renamed fixtures like
+	// `@pytest.fixture(name="async_app") def _async_app()` are discovered accurately.
+	ancestorConftests := pytestAncestorConftestPaths(callerFilePath)
+	scanFileFixtures := func(fpath string) {
+		pf := rc.LookupFile(fpath)
+		if pf == nil {
+			return
+		}
+		for _, fn := range pf.Functions {
+			if matchesPytestFixture(fn.Name, fn.Decorators, fixtureName) {
+				addIfFixtureMatch(nodeForParsedFunc(rc, pf.Path, pf.Language, fn))
+			}
+		}
+	}
+	if callerFilePath != "" {
+		scanFileFixtures(callerFilePath)
+	}
+	for _, cf := range ancestorConftests {
+		scanFileFixtures(cf)
+	}
+
+	if len(candidates) == 0 {
+		return graph.Node{}, false
+	}
+	if len(candidates) == 1 {
+		return candidates[0], true
+	}
+
+	// Prefer fixture defined in the caller's own file (class-scoped method over module-level).
+	if callerFilePath != "" {
+		callerSlash := filepathToSlash(callerFilePath)
+		if callerClass != "" {
+			for _, c := range candidates {
+				if filepathToSlash(c.File) == callerSlash && c.Receiver != "" {
+					return c, true
+				}
+			}
+		}
+		for _, c := range candidates {
+			if filepathToSlash(c.File) == callerSlash {
+				return c, true
+			}
+		}
+		// Walk nearest ancestor conftest.py directory in order.
+		for _, cf := range ancestorConftests {
+			for _, c := range candidates {
+				if filepathToSlash(c.File) == cf {
+					return c, true
+				}
+			}
+		}
+	}
+	return graph.Node{}, false
+}
+
+func matchesPytestFixture(fnName string, decorators []string, fixtureName string) bool {
+	hasFixtureDec := false
+	aliasMatched := false
+	for _, d := range decorators {
+		if !strings.Contains(strings.ToLower(d), "fixture") {
+			continue
+		}
+		hasFixtureDec = true
+		if alias := extractPytestFixtureAlias(d); alias == fixtureName {
+			aliasMatched = true
+			break
+		}
+	}
+	if !hasFixtureDec {
+		return false
+	}
+	return aliasMatched || fnName == fixtureName
+}
+
+func extractPytestFixtureAlias(dec string) string {
+	idx := strings.Index(dec, "name=")
+	if idx < 0 {
+		// Also check `name = "..."` with spaces around `=`.
+		trimmed := strings.ReplaceAll(dec, " ", "")
+		idx = strings.Index(trimmed, "name=")
+		if idx < 0 {
+			return ""
+		}
+		dec = trimmed
+	}
+	rest := strings.TrimSpace(dec[idx+len("name="):])
+	if len(rest) < 2 {
+		return ""
+	}
+	quote := rest[0]
+	if quote != '"' && quote != '\'' {
+		return ""
+	}
+	if end := strings.IndexByte(rest[1:], quote); end >= 0 {
+		return rest[1 : 1+end]
+	}
+	return ""
+}
+
+func pytestAncestorConftestPaths(callerFilePath string) []string {
+	if callerFilePath == "" {
+		return nil
+	}
+	slash := filepathToSlash(callerFilePath)
+	dir := path.Dir(slash)
+	var out []string
+	for {
+		if dir == "." || dir == "" {
+			out = append(out, "conftest.py")
+			break
+		}
+		out = append(out, dir+"/conftest.py")
+		next := path.Dir(dir)
+		if next == dir {
+			break
+		}
+		dir = next
+	}
+	return out
+}
+
+func filepathToSlash(p string) string {
+	return strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"), "./")
+}
+
+func inferPytestFixtureReturnTypeByName(rc *resolver.ResolutionContext, callerFilePath, callerQName, name string, depth int) string {
+	if rc == nil || name == "" || depth > 2 {
+		return ""
+	}
+	match, ok := FindPytestFixtureNode(rc, callerFilePath, callerQName, name)
+	if !ok {
 		return ""
 	}
 	if match.ReturnType != "" {
@@ -825,17 +992,27 @@ func IsBuiltinOrExternalReceiver(language, recv string) bool {
 	if base == "" {
 		return false
 	}
-	switch base {
-	case "dict", "list", "set", "str", "bytes", "tuple", "frozenset", "int", "float", "bool",
-		"object", "any", "kwargs", "mock", "magicmock", "asyncmock", "noncallablemock",
-		"simplenamespace", "environ",
-		"array", "map", "promise", "console", "math", "json", "date", "regexp", "error", "jest", "vi",
-		"vec", "string", "option", "result", "hashmap", "hashset", "btreemap", "btreeset",
-		"box", "rc", "arc", "slice":
-		return true
-	}
-	if language == "python" && (strings.HasSuffix(base, "mock") || base == "self.kwargs" || base == "cls.kwargs") {
-		return true
+	switch language {
+	case "python":
+		switch base {
+		case "dict", "list", "set", "str", "bytes", "tuple", "frozenset", "int", "float", "bool",
+			"object", "any", "kwargs", "mock", "magicmock", "asyncmock", "noncallablemock",
+			"simplenamespace", "environ":
+			return true
+		}
+		return strings.HasSuffix(base, "mock") || base == "self.kwargs" || base == "cls.kwargs"
+	case "typescript", "javascript":
+		switch base {
+		case "array", "map", "set", "promise", "console", "math", "json", "date", "regexp", "error", "jest", "vi",
+			"object", "string", "number", "boolean":
+			return true
+		}
+	case "rust":
+		switch base {
+		case "vec", "string", "option", "result", "hashmap", "hashset", "btreemap", "btreeset",
+			"box", "rc", "arc", "slice":
+			return true
+		}
 	}
 	return false
 }

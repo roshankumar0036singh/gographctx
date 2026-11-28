@@ -578,6 +578,11 @@ func (e *pythonExtractor) walkFunctionBody(node *gotreesitter.Node, funcQName st
 		case "return_statement":
 			e.recordPythonReturnStmt(child, fnIdx)
 			e.walkFunctionBody(child, funcQName, fnIdx)
+		case "yield":
+			if e.hasPytestFixtureDecorator(fnIdx) {
+				e.recordPythonReturnStmt(child, fnIdx)
+			}
+			e.walkFunctionBody(child, funcQName, fnIdx)
 		case "with_statement":
 			e.recordPythonWithBindings(child, funcQName, true)
 			e.walkFunctionBody(child, funcQName, fnIdx)
@@ -594,6 +599,18 @@ func (e *pythonExtractor) walkFunctionBody(node *gotreesitter.Node, funcQName st
 			e.walkFunctionBody(child, funcQName, fnIdx)
 		}
 	}
+}
+
+func (e *pythonExtractor) hasPytestFixtureDecorator(fnIdx int) bool {
+	if fnIdx < 0 || fnIdx >= len(e.out.Functions) {
+		return false
+	}
+	for _, d := range e.out.Functions[fnIdx].Decorators {
+		if strings.Contains(strings.ToLower(d), "fixture") {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *pythonExtractor) recordPythonReturnStmt(retStmt *gotreesitter.Node, fnIdx int) {

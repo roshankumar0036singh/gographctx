@@ -531,6 +531,165 @@ def client(app):
 		}
 	})
 
+	t.Run("Python_MultiLevelHierarchy_DottedAnnotations_And_ScopedPytestFixtures", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"src/flask/sansio/scaffold.py": `import typing as t
+
+def setupmethod(f):
+    return f
+
+class Scaffold:
+    @setupmethod
+    def route(self, rule: str, **options: t.Any):
+        def decorator(f):
+            return f
+        return decorator
+
+    @setupmethod
+    def errorhandler(self, code_or_exception):
+        def decorator(f):
+            return f
+        return decorator
+
+    @t.overload
+    def template_filter(self, name: str): ...
+
+    @setupmethod
+    def template_filter(self, name=None):
+        return name
+`,
+			"src/flask/sansio/app.py": `from .scaffold import Scaffold
+
+class App(Scaffold):
+    pass
+`,
+			"src/flask/sansio/blueprints.py": `from .scaffold import Scaffold
+
+class Blueprint(Scaffold):
+    pass
+`,
+			"src/flask/app.py": `from .sansio.app import App
+
+class AppContext:
+    def __enter__(self):
+        return self
+
+class TestClient:
+    def get(self, path: str) -> str:
+        return path
+
+class Flask(App):
+    def app_context(self) -> AppContext:
+        return AppContext()
+
+    def test_client(self):
+        return TestClient()
+`,
+			"src/flask/blueprints.py": `from .sansio.blueprints import Blueprint as SansioBlueprint
+
+class Blueprint(SansioBlueprint):
+    pass
+`,
+			"src/flask/__init__.py": `from .app import Flask as Flask
+from .blueprints import Blueprint as Blueprint
+`,
+			"examples/tutorial/tests/conftest.py": `import pytest
+from flask import Flask
+
+@pytest.fixture
+def app():
+    return Flask(__name__)
+`,
+			"tests/conftest.py": `import pytest
+from flask import Flask
+
+@pytest.fixture
+def app():
+    app = Flask("test")
+    return app
+
+@pytest.fixture
+def client(app):
+    return app.test_client()
+
+@pytest.fixture
+def app_ctx(app):
+    with app.app_context() as ctx:
+        yield ctx
+`,
+			"tests/test_handlers.py": `import pytest
+import flask
+from flask import Blueprint
+
+@pytest.fixture(name="async_app")
+def _async_app():
+    return flask.Flask(__name__)
+
+def test_routes_and_errors(app, client, async_app):
+    bp = Blueprint("bp", __name__)
+
+    @app.errorhandler(404)
+    def not_found(e):
+        return "missing"
+
+    @app.route("/ok")
+    def ok():
+        return "ok"
+
+    @bp.errorhandler(500)
+    def bp_err(e):
+        return "err"
+
+    @async_app.route("/async")
+    def async_ok():
+        return "async"
+
+    _ = app.template_filter("upper")
+    return client.get("/ok")
+
+def test_dotted_annotation(app_typed: flask.Flask):
+    @app_typed.errorhandler(400)
+    def bad(e):
+        return "bad"
+
+class TestScopedHandlers:
+    @pytest.fixture()
+    def app(self, app):
+        return app
+
+    def test_scoped(self, app, client):
+        @app.errorhandler(403)
+        def forbidden(e):
+            return "forbidden"
+        return client.get("/forbidden")
+`,
+		})
+
+		truth := []CallEdgeTruth{
+			{CallerFile: "src/flask/sansio/scaffold.py", CallerName: "scaffold", CalleeFile: "src/flask/sansio/scaffold.py", CalleeName: "setupmethod", Category: "decorator"},
+			{CallerFile: "src/flask/app.py", CallerName: "app_context", CalleeFile: "src/flask/app.py", CalleeName: "AppContext", Category: "constructor"},
+			{CallerFile: "src/flask/app.py", CallerName: "test_client", CalleeFile: "src/flask/app.py", CalleeName: "TestClient", Category: "constructor"},
+			{CallerFile: "examples/tutorial/tests/conftest.py", CallerName: "app", CalleeFile: "src/flask/app.py", CalleeName: "Flask", Category: "constructor"},
+			{CallerFile: "tests/conftest.py", CallerName: "app", CalleeFile: "src/flask/app.py", CalleeName: "Flask", Category: "constructor"},
+			{CallerFile: "tests/conftest.py", CallerName: "client", CalleeFile: "src/flask/app.py", CalleeName: "test_client", Category: "var_or_module"},
+			{CallerFile: "tests/conftest.py", CallerName: "app_ctx", CalleeFile: "src/flask/app.py", CalleeName: "app_context", Category: "var_or_module"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "_async_app", CalleeFile: "src/flask/app.py", CalleeName: "Flask", Category: "constructor"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_routes_and_errors", CalleeFile: "src/flask/blueprints.py", CalleeName: "Blueprint", Category: "constructor"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_routes_and_errors", CalleeFile: "src/flask/sansio/scaffold.py", CalleeName: "errorhandler", Category: "decorator"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_routes_and_errors", CalleeFile: "src/flask/sansio/scaffold.py", CalleeName: "route", Category: "decorator"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_routes_and_errors", CalleeFile: "src/flask/sansio/scaffold.py", CalleeName: "template_filter", Category: "var_or_module"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_routes_and_errors", CalleeFile: "src/flask/app.py", CalleeName: "get", Category: "var_or_module"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_dotted_annotation", CalleeFile: "src/flask/sansio/scaffold.py", CalleeName: "errorhandler", Category: "decorator"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_scoped", CalleeFile: "src/flask/sansio/scaffold.py", CalleeName: "errorhandler", Category: "decorator"},
+			{CallerFile: "tests/test_handlers.py", CallerName: "test_scoped", CalleeFile: "src/flask/app.py", CalleeName: "get", Category: "var_or_module"},
+		}
+		rep := assertRecallAccuracy(t, "python-flask-hierarchy-fixtures", dir, truth, 0.975, 0.90)
+		if rep.TestRecall < 0.90 {
+			t.Fatalf("expected flask hierarchy & pytest fixture recall >= 0.90, got %.3f", rep.TestRecall)
+		}
+	})
+
 	t.Run("Go_Assertions_TypeSwitch_And_PackageShadowing", func(t *testing.T) {
 		dir := t.TempDir()
 		writeRecallFixtureFiles(t, dir, map[string]string{
