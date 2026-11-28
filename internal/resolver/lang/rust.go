@@ -532,10 +532,25 @@ func (r *RustResolver) resolveOneCall(
 			return makeRustResolvedCall(callerUID, call, target, resolver.TierReceiverType, desc, targetPkg), nil
 		}
 
-		// Graph-wide unique fallback constrained by Receiver == typeName.
+		if isRustExternalPath(targetPkg, bindings) || IsBuiltinOrExternalReceiver("rust", typeName) || IsBuiltinOrExternalReceiver("rust", recv) {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  recv + "." + call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey(typeName, targetPkg, call.CalleeName),
+				Status:      graph.CallStatusExternal,
+				Tier:        resolver.TierUnresolved,
+				Reason:      "method on external/std Rust type " + typeName,
+			}
+		}
+
+		// Graph-wide unique fallback constrained by Receiver == typeName & compatible arity.
 		if rc.View != nil && typeName != "" {
 			if target, unique, cands := FilterUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), false, func(n graph.Node) bool {
-				return stripRustWrapperType(n.Receiver) == typeName
+				return stripRustWrapperType(n.Receiver) == typeName && IsArityCompatible(n, call.ArgumentCount, true)
 			}); unique {
 				return makeRustResolvedCall(callerUID, call, target, resolver.TierReceiverType, "receiver type fallback: "+typeName+"::"+call.CalleeName, targetPkg), nil
 			} else if len(cands) > 1 {

@@ -35,6 +35,7 @@ type AccuracyReport struct {
 	UnresolvedCallSites int                         `json:"unresolved_call_sites"`
 	PrecisionCertain    float64                     `json:"precision_certain"`
 	PrecisionOverall    float64                     `json:"precision_overall"`
+	FalsePositiveRate   float64                     `json:"false_positive_rate,omitempty"`
 	Recall              float64                     `json:"recall"`
 	LibraryTruthEdges   int                         `json:"library_truth_edges,omitempty"`
 	LibraryRecall       float64                     `json:"library_recall,omitempty"`
@@ -183,6 +184,7 @@ func EvaluateGraphAccuracy(corpus string, g *graph.Graph, truth []CallEdgeTruth)
 	}
 	if totalPred := rep.PredictedCertain + rep.PredictedLikely; totalPred > 0 {
 		rep.PrecisionOverall = float64(rep.MatchedWithLikely) / float64(totalPred)
+		rep.FalsePositiveRate = float64(len(rep.FalsePositives)) / float64(totalPred)
 		rep.StrongTierRatio = float64(rep.PredictedCertain) / float64(totalPred)
 	}
 	if rep.GroundTruthEdges > 0 {

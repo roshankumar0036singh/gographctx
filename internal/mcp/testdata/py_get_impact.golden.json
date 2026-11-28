@@ -81,10 +81,10 @@
     "total_impacted": 2
   },
   "metadata": {
-    "estimated_tokens": 412,
+    "estimated_tokens": 411,
     "index_version": 1,
     "repo_name": "flask-py",
-    "resolution_coverage": 0.6667,
+    "resolution_coverage": 1,
     "timestamp": "2026-11-28T00:00:00Z",
     "token_budget": 4000,
     "tool": "get_impact"

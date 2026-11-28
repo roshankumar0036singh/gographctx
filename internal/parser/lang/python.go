@@ -547,14 +547,15 @@ func (e *pythonExtractor) extractFunction(fnNode *gotreesitter.Node, decorators 
 		Complexity:    computePythonComplexity(body, e.lang, e.src),
 	}
 	e.out.Functions = append(e.out.Functions, fn)
+	fnIdx := len(e.out.Functions) - 1
 
 	if body != nil {
-		// Walk body statements for nested functions/classes and calls.
-		e.walkFunctionBody(body, qname)
+		// Walk body statements for nested functions/classes, return exprs, and calls.
+		e.walkFunctionBody(body, qname, fnIdx)
 	}
 }
 
-func (e *pythonExtractor) walkFunctionBody(node *gotreesitter.Node, funcQName string) {
+func (e *pythonExtractor) walkFunctionBody(node *gotreesitter.Node, funcQName string, fnIdx int) {
 	if node == nil {
 		return
 	}
@@ -573,18 +574,41 @@ func (e *pythonExtractor) walkFunctionBody(node *gotreesitter.Node, funcQName st
 			e.extractClass(child, nil, funcQName, funcQName)
 		case "assignment":
 			e.recordPythonLocalAssignment(child, funcQName)
-			e.walkFunctionBody(child, funcQName)
+			e.walkFunctionBody(child, funcQName, fnIdx)
+		case "return_statement":
+			e.recordPythonReturnStmt(child, fnIdx)
+			e.walkFunctionBody(child, funcQName, fnIdx)
 		case "with_statement":
 			e.recordPythonWithBindings(child, funcQName, true)
-			e.walkFunctionBody(child, funcQName)
+			e.walkFunctionBody(child, funcQName, fnIdx)
 		case "for_statement":
 			e.recordPythonForBinding(child, funcQName, true)
-			e.walkFunctionBody(child, funcQName)
+			e.walkFunctionBody(child, funcQName, fnIdx)
+		case "for_in_clause":
+			e.recordPythonForBinding(child, funcQName, true)
+			e.walkFunctionBody(child, funcQName, fnIdx)
 		case "call":
 			e.recordPythonCall(child, funcQName)
-			e.walkFunctionBody(child, funcQName)
+			e.walkFunctionBody(child, funcQName, fnIdx)
 		default:
-			e.walkFunctionBody(child, funcQName)
+			e.walkFunctionBody(child, funcQName, fnIdx)
+		}
+	}
+}
+
+func (e *pythonExtractor) recordPythonReturnStmt(retStmt *gotreesitter.Node, fnIdx int) {
+	if retStmt == nil || fnIdx < 0 || fnIdx >= len(e.out.Functions) {
+		return
+	}
+	for i := 0; i < retStmt.NamedChildCount(); i++ {
+		expr := retStmt.NamedChild(i)
+		if expr == nil {
+			continue
+		}
+		re := parser.ParsedLocalVar{Line: NodeStartLine(retStmt)}
+		e.populatePythonRHS(&re, expr)
+		if re.ExplicitType != "" || re.InitCallee != "" || re.InitAlias != "" {
+			e.out.Functions[fnIdx].ReturnExprs = append(e.out.Functions[fnIdx].ReturnExprs, re)
 		}
 	}
 }
@@ -690,6 +714,20 @@ func (e *pythonExtractor) populatePythonRHS(lv *parser.ParsedLocalVar, rightNode
 		}
 	case "identifier", "attribute":
 		lv.InitAlias = CollapseWhitespace(rightNode.Text(e.src))
+	case "conditional_expression":
+		// Extract `A() if cond else A()` only when both branches yield the exact same type/callee.
+		if rightNode.NamedChildCount() >= 3 {
+			var leftBranch, rightBranch parser.ParsedLocalVar
+			e.populatePythonRHS(&leftBranch, rightNode.NamedChild(0))
+			e.populatePythonRHS(&rightBranch, rightNode.NamedChild(2))
+			if leftBranch.InitCallee != "" && leftBranch.InitCallee == rightBranch.InitCallee && leftBranch.InitReceiver == rightBranch.InitReceiver {
+				lv.InitCallee = leftBranch.InitCallee
+				lv.InitReceiver = leftBranch.InitReceiver
+				lv.IsConstructor = leftBranch.IsConstructor
+			} else if leftBranch.InitAlias != "" && leftBranch.InitAlias == rightBranch.InitAlias {
+				lv.InitAlias = leftBranch.InitAlias
+			}
+		}
 	}
 }
 
@@ -698,30 +736,55 @@ func (e *pythonExtractor) recordPythonLocalAssignment(stmt *gotreesitter.Node, s
 	if leftNode == nil {
 		return
 	}
-	var targetName string
+	rightNode := stmt.ChildByFieldName("right", e.lang)
+	var explicitType string
+	if typeNode := stmt.ChildByFieldName("type", e.lang); typeNode != nil {
+		explicitType = CollapseWhitespace(typeNode.Text(e.src))
+	}
+	line := NodeStartLine(stmt)
+
 	switch leftNode.Type(e.lang) {
 	case "identifier", "attribute":
-		targetName = CollapseWhitespace(leftNode.Text(e.src))
-	default:
-		return
-	}
-	if targetName == "" || targetName == "_" {
-		return
-	}
-
-	lv := parser.ParsedLocalVar{
-		ScopeQName: scopeQName,
-		Name:       targetName,
-		Line:       NodeStartLine(stmt),
-	}
-	if typeNode := stmt.ChildByFieldName("type", e.lang); typeNode != nil {
-		lv.ExplicitType = CollapseWhitespace(typeNode.Text(e.src))
-	}
-	if rightNode := stmt.ChildByFieldName("right", e.lang); rightNode != nil {
-		e.populatePythonRHS(&lv, rightNode)
-	}
-	if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
-		e.out.LocalVars = append(e.out.LocalVars, lv)
+		targetName := CollapseWhitespace(leftNode.Text(e.src))
+		if targetName == "" || targetName == "_" {
+			return
+		}
+		lv := parser.ParsedLocalVar{
+			ScopeQName:   scopeQName,
+			Name:         targetName,
+			ExplicitType: explicitType,
+			Line:         line,
+		}
+		if rightNode != nil {
+			e.populatePythonRHS(&lv, rightNode)
+		}
+		if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+			e.out.LocalVars = append(e.out.LocalVars, lv)
+		}
+	case "pattern_list", "tuple_pattern", "list_pattern":
+		if rightNode == nil {
+			return
+		}
+		for i := 0; i < leftNode.NamedChildCount() && i <= 255; i++ {
+			elem := leftNode.NamedChild(i)
+			if elem == nil || (elem.Type(e.lang) != "identifier" && elem.Type(e.lang) != "attribute") {
+				continue
+			}
+			targetName := CollapseWhitespace(elem.Text(e.src))
+			if targetName == "" || targetName == "_" {
+				continue
+			}
+			lv := parser.ParsedLocalVar{
+				ScopeQName:  scopeQName,
+				Name:        targetName,
+				ResultIndex: uint8(i),
+				Line:        line,
+			}
+			e.populatePythonRHS(&lv, rightNode)
+			if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+				e.out.LocalVars = append(e.out.LocalVars, lv)
+			}
+		}
 	}
 }
 

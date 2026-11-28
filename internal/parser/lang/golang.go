@@ -739,6 +739,10 @@ func (e *goExtractor) collectCalls(node *gotreesitter.Node, callerQName string) 
 		if callerQName != e.pkgInitCaller {
 			e.recordGoRangeClause(node, callerQName)
 		}
+	case "type_switch_statement":
+		if callerQName != e.pkgInitCaller {
+			e.recordGoTypeSwitchCases(node, callerQName)
+		}
 	case "call_expression":
 		e.recordCallExpression(node, callerQName)
 	case "type_conversion_expression":
@@ -834,6 +838,49 @@ func (e *goExtractor) recordGoRangeClause(clause *gotreesitter.Node, scopeQName 
 	}
 }
 
+// recordGoTypeSwitchCases captures guarded variable bindings (`switch c := x.(type) { case *Client: }`)
+// when a single concrete type case is unambiguous inside the function scope.
+func (e *goExtractor) recordGoTypeSwitchCases(sw *gotreesitter.Node, scopeQName string) {
+	if sw == nil {
+		return
+	}
+	var guardVar string
+	var caseTypes []string
+	var caseLine uint32
+	for i := 0; i < sw.NamedChildCount(); i++ {
+		ch := sw.NamedChild(i)
+		if ch == nil {
+			continue
+		}
+		switch ch.Type(e.lang) {
+		case "type_switch_guard":
+			if lhs := ch.ChildByFieldName("name", e.lang); lhs != nil {
+				guardVar = strings.TrimSpace(lhs.Text(e.src))
+			} else if ch.NamedChildCount() >= 2 && ch.NamedChild(0).Type(e.lang) == "expression_list" {
+				if id := ch.NamedChild(0).NamedChild(0); id != nil && id.Type(e.lang) == "identifier" {
+					guardVar = strings.TrimSpace(id.Text(e.src))
+				}
+			}
+		case "type_case":
+			if tNode := ch.ChildByFieldName("type", e.lang); tNode != nil {
+				txt := CollapseWhitespace(tNode.Text(e.src))
+				if txt != "" {
+					caseTypes = append(caseTypes, txt)
+					caseLine = NodeStartLine(ch)
+				}
+			}
+		}
+	}
+	if guardVar != "" && guardVar != "_" && len(caseTypes) == 1 {
+		e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+			ScopeQName:   scopeQName,
+			Name:         guardVar,
+			ExplicitType: caseTypes[0],
+			Line:         caseLine,
+		})
+	}
+}
+
 func (e *goExtractor) emitGoLocalBindings(scopeQName string, line uint32, lhs []*gotreesitter.Node, explicitType string, rhs []*gotreesitter.Node) {
 	multiReturn := len(lhs) > 1 && len(rhs) == 1
 	for i, lNode := range lhs {
@@ -913,6 +960,10 @@ func (e *goExtractor) populateGoLocalRHS(lv *parser.ParsedLocalVar, rhs *gotrees
 					}
 				}
 			}
+		}
+	case "type_assertion_expression":
+		if t := rhs.ChildByFieldName("type", e.lang); t != nil {
+			lv.ExplicitType = CollapseWhitespace(t.Text(e.src))
 		}
 	case "identifier", "selector_expression":
 		lv.InitAlias = CollapseWhitespace(rhs.Text(e.src))

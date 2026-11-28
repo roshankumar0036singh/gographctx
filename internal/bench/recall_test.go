@@ -427,3 +427,257 @@ public class App {
 		assertRecallAccuracy(t, "java-recall", dir, truth, 0.95, 1.00)
 	})
 }
+
+func TestRealWorldRecallAbove80AndLowFalsePositives(t *testing.T) {
+	t.Run("Python_UntypedFactories_PytestFixtures_Shadowing_And_MockShield", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"src/shop/__init__.py": `from .app import Flask, create_app
+from .models import Order
+`,
+			"src/shop/models.py": `class Order:
+    def process(self) -> str:
+        return "ok"
+
+def get_orders() -> list[Order]:
+    return [Order()]
+`,
+			"src/shop/config.py": `class Config:
+    def get(self, key: str) -> str:
+        return key
+`,
+			"src/shop/auth.py": `def get(token: str) -> str:
+    return token
+
+def ping() -> str:
+    return "auth"
+`,
+			"src/shop/app.py": `from .config import Config
+from .models import Order
+
+class TestClient:
+    def get(self, path: str) -> str:
+        return path
+
+class Flask:
+    def test_client(self):
+        return TestClient()
+
+    def boot(self) -> tuple[TestClient, Config]:
+        return (TestClient(), Config())
+
+def create_app():
+    return Flask()
+`,
+			"src/shop/runner.py": `from .app import create_app
+from .models import get_orders
+from . import auth
+
+def run_all(kwargs: dict, auth_client: TestClientLike = None):
+    app = create_app()
+    client, cfg = app.boot()
+    _ = cfg.get("env")
+    _ = [o.process() for o in get_orders()]
+    _ = kwargs.get("missing")
+    _ = dict().get("missing")
+    _ = client.get("/health")
+
+class TestClientLike:
+    def ping(self) -> str:
+        return "local"
+
+def check_shadow():
+    # Local variable auth shadows "from . import auth"; must resolve to TestClientLike.ping, not auth.ping.
+    auth = TestClientLike()
+    return auth.ping()
+`,
+			"tests/conftest.py": `import pytest
+from shop.app import create_app
+
+@pytest.fixture
+def app():
+    return create_app()
+
+@pytest.fixture
+def client(app):
+    return app.test_client()
+`,
+			"tests/test_routes.py": `def test_checkout(client):
+    return client.get("/checkout")
+`,
+		})
+
+		truth := []CallEdgeTruth{
+			{CallerFile: "src/shop/models.py", CallerName: "get_orders", CalleeFile: "src/shop/models.py", CalleeName: "Order", Category: "constructor"},
+			{CallerFile: "src/shop/app.py", CallerName: "test_client", CalleeFile: "src/shop/app.py", CalleeName: "TestClient", Category: "constructor"},
+			{CallerFile: "src/shop/app.py", CallerName: "boot", CalleeFile: "src/shop/app.py", CalleeName: "TestClient", Category: "constructor"},
+			{CallerFile: "src/shop/app.py", CallerName: "boot", CalleeFile: "src/shop/config.py", CalleeName: "Config", Category: "constructor"},
+			{CallerFile: "src/shop/app.py", CallerName: "create_app", CalleeFile: "src/shop/app.py", CalleeName: "Flask", Category: "constructor"},
+			{CallerFile: "src/shop/runner.py", CallerName: "run_all", CalleeFile: "src/shop/app.py", CalleeName: "create_app", Category: "plain"},
+			{CallerFile: "src/shop/runner.py", CallerName: "run_all", CalleeFile: "src/shop/app.py", CalleeName: "boot", Category: "var_or_module"},
+			{CallerFile: "src/shop/runner.py", CallerName: "run_all", CalleeFile: "src/shop/config.py", CalleeName: "get", Category: "var_or_module"},
+			{CallerFile: "src/shop/runner.py", CallerName: "run_all", CalleeFile: "src/shop/models.py", CalleeName: "get_orders", Category: "plain"},
+			{CallerFile: "src/shop/runner.py", CallerName: "run_all", CalleeFile: "src/shop/models.py", CalleeName: "process", Category: "var_or_module"},
+			{CallerFile: "src/shop/runner.py", CallerName: "run_all", CalleeFile: "src/shop/app.py", CalleeName: "get", Category: "var_or_module"},
+			{CallerFile: "src/shop/runner.py", CallerName: "check_shadow", CalleeFile: "src/shop/runner.py", CalleeName: "TestClientLike", Category: "constructor"},
+			{CallerFile: "src/shop/runner.py", CallerName: "check_shadow", CalleeFile: "src/shop/runner.py", CalleeName: "ping", Category: "var_or_module"},
+			{CallerFile: "tests/conftest.py", CallerName: "app", CalleeFile: "src/shop/app.py", CalleeName: "create_app", Category: "plain"},
+			{CallerFile: "tests/conftest.py", CallerName: "client", CalleeFile: "src/shop/app.py", CalleeName: "test_client", Category: "var_or_module"},
+			{CallerFile: "tests/test_routes.py", CallerName: "test_checkout", CalleeFile: "src/shop/app.py", CalleeName: "get", Category: "var_or_module"},
+		}
+		rep := assertRecallAccuracy(t, "python-realworld", dir, truth, 0.975, 0.85)
+		if rep.TestRecall < 0.85 {
+			t.Fatalf("expected python tests/ pytest fixture recall >= 0.85, got %.3f", rep.TestRecall)
+		}
+	})
+
+	t.Run("Go_Assertions_TypeSwitch_And_PackageShadowing", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"go.mod": "module example.com/realgo\n\ngo 1.22\n",
+			"store/store.go": `package store
+
+type Client struct{}
+
+func (c *Client) Save() error { return nil }
+
+func Save() error { return nil }
+`,
+			"handler/handler.go": `package handler
+
+import "example.com/realgo/store"
+
+type LocalStore struct{}
+
+func (l *LocalStore) Save() error { return nil }
+
+func UseShadowAndAssert(store *LocalStore, raw any) {
+	// Shadowed local store must resolve to LocalStore::Save, NOT package store::Save.
+	_ = store.Save()
+	if cli, ok := raw.(*LocalStore); ok {
+		_ = cli.Save()
+	}
+	switch s := raw.(type) {
+	case *LocalStore:
+		_ = s.Save()
+	}
+}
+
+func UseImportedClient(raw any) {
+	if c, ok := raw.(*store.Client); ok {
+		_ = c.Save()
+	}
+}
+`,
+		})
+		truth := []CallEdgeTruth{
+			{CallerFile: "handler/handler.go", CallerName: "UseShadowAndAssert", CalleeFile: "handler/handler.go", CalleeName: "Save", Category: "var_or_module"},
+			{CallerFile: "handler/handler.go", CallerName: "UseImportedClient", CalleeFile: "store/store.go", CalleeName: "Save", Category: "var_or_module"},
+		}
+		assertRecallAccuracy(t, "go-realworld", dir, truth, 0.975, 0.90)
+	})
+
+	t.Run("JS_TS_UnannotatedFactory_OptionalChain_Cast_And_NamespaceShadowing", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"api.ts": `export class Client {
+  save(): void {}
+}
+export function save(): void {}
+`,
+			"factory.js": `import { Client } from "./api";
+export function makeClient() {
+  return new Client();
+}
+`,
+			"consumer.ts": `import * as api from "./api";
+import { makeClient } from "./factory";
+
+class LocalApi {
+  save(): void {}
+}
+
+export function run(raw: unknown): void {
+  const c = makeClient();
+  c?.save();
+  const typed = raw as LocalApi;
+  typed.save();
+  const api = new LocalApi();
+  api.save();
+  console.log("done");
+}
+`,
+		})
+		truth := []CallEdgeTruth{
+			{CallerFile: "factory.js", CallerName: "makeClient", CalleeFile: "api.ts", CalleeName: "Client", Category: "constructor"},
+			{CallerFile: "consumer.ts", CallerName: "run", CalleeFile: "factory.js", CalleeName: "makeClient", Category: "plain"},
+			{CallerFile: "consumer.ts", CallerName: "run", CalleeFile: "api.ts", CalleeName: "save", Category: "var_or_module"},
+			{CallerFile: "consumer.ts", CallerName: "run", CalleeFile: "consumer.ts", CalleeName: "LocalApi", Category: "constructor"},
+			{CallerFile: "consumer.ts", CallerName: "run", CalleeFile: "consumer.ts", CalleeName: "save", Category: "var_or_module"},
+		}
+		assertRecallAccuracy(t, "ts-js-realworld", dir, truth, 0.975, 0.90)
+	})
+
+	t.Run("Rust_AsyncAwaitQuestion_CloneChain", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"Cargo.toml": "[package]\nname = \"demo_async\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+			"src/lib.rs": `pub struct Client;
+
+impl Client {
+    pub fn clone_handle(&self) -> Client { Client }
+    pub fn connect(&self) {}
+}
+
+pub async fn open_client() -> Result<Client, ()> {
+    Ok(Client)
+}
+
+pub async fn run() {
+    open_client().await?.connect();
+    let c = open_client().await?;
+    c.clone().connect();
+    let s = String::new();
+    let _ = s.len();
+}
+`,
+		})
+		truth := []CallEdgeTruth{
+			{CallerFile: "src/lib.rs", CallerName: "run", CalleeFile: "src/lib.rs", CalleeName: "open_client", Category: "plain"},
+			{CallerFile: "src/lib.rs", CallerName: "run", CalleeFile: "src/lib.rs", CalleeName: "connect", Category: "var_or_module"},
+		}
+		assertRecallAccuracy(t, "rust-realworld", dir, truth, 0.975, 0.90)
+	})
+
+	t.Run("Java_Records_Cast_Shadowing_And_OverloadArity", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"src/main/java/demo/Client.java": `package demo;
+
+public class Client {
+    public void send() {}
+    public void send(String msg) {}
+}
+`,
+			"src/main/java/demo/Order.java": `package demo;
+
+public record Order(Client client) {}
+`,
+			"src/main/java/demo/Runner.java": `package demo;
+
+public class Runner {
+    public void run(Order order, Object raw) {
+        order.client().send();
+        Client c = (Client) raw;
+        c.send("hi");
+    }
+}
+`,
+		})
+		truth := []CallEdgeTruth{
+			{CallerFile: "src/main/java/demo/Runner.java", CallerName: "run", CalleeFile: "src/main/java/demo/Order.java", CalleeName: "client", Category: "var_or_module"},
+			{CallerFile: "src/main/java/demo/Runner.java", CallerName: "run", CalleeFile: "src/main/java/demo/Client.java", CalleeName: "send", Category: "var_or_module"},
+		}
+		assertRecallAccuracy(t, "java-realworld", dir, truth, 0.975, 0.90)
+	})
+}

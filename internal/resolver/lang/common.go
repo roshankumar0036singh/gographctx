@@ -262,7 +262,21 @@ func LookupScopedReceiverType(
 		if fieldOrCall == "" {
 			return resolver.TypeInfo{}, false
 		}
+		cleanedSeg := strings.TrimRight(fieldOrCall, "?!")
+		if cleanedSeg == "await" {
+			continue
+		}
 		if methodName, isCall := stripCallSuffix(fieldOrCall); isCall {
+			if methodName == "clone" || methodName == "as_ref" || methodName == "as_mut" || methodName == "stream" {
+				continue
+			}
+			if methodName == "unwrap" || methodName == "expect" {
+				inner := extractPrimaryInnerType(cur.Name)
+				if inner != "" {
+					cur.Name = inner
+				}
+				continue
+			}
 			next, matched := lookupChainedMethodReturnType(rc, cur, methodName)
 			if !matched {
 				return resolver.TypeInfo{}, false
@@ -401,14 +415,21 @@ func resolveInitialCallSegmentType(
 		if assocHint == "" && (n.Kind == graph.KindClass || n.Kind == graph.KindStruct) {
 			return resolver.TypeInfo{Name: n.Name, QName: n.QName, Package: PackageScopePrefix(n.QName)}, true
 		}
-		if n.Kind == graph.KindFunction && n.ReturnType != "" {
+		if n.Kind == graph.KindFunction {
 			if assocHint != "" && !strings.HasSuffix(n.QName, "::"+callName) && resolver.StripTypeDecorations(n.Receiver) != assocHint {
 				continue
 			}
+			candRet := n.ReturnType
+			if candRet == "" {
+				candRet = InferUnannotatedReturnType(rc, n, 0)
+			}
+			if candRet == "" {
+				continue
+			}
 			if retType == "" {
-				retType = n.ReturnType
+				retType = candRet
 				srcPkg = PackageScopePrefix(n.QName)
-			} else if retType != n.ReturnType {
+			} else if retType != candRet {
 				return resolver.TypeInfo{}, false
 			}
 		}
@@ -429,23 +450,55 @@ func lookupChainedMethodReturnType(rc *resolver.ResolutionContext, cur resolver.
 	var pkgScope string
 	if cur.QName != "" && rc.View != nil {
 		for _, n := range rc.View.GetByQName(cur.QName + "::" + methodName) {
-			if n.Kind == graph.KindFunction && n.ReturnType != "" {
-				retType = n.ReturnType
-				pkgScope = PackageScopePrefix(n.QName)
-				break
+			if n.Kind == graph.KindFunction {
+				candRet := n.ReturnType
+				if candRet == "" {
+					candRet = InferUnannotatedReturnType(rc, n, 0)
+				}
+				if candRet != "" {
+					retType = candRet
+					pkgScope = PackageScopePrefix(n.QName)
+					break
+				}
 			}
 		}
 	}
 	if retType == "" && recvBase != "" {
+		// Prefer methods in cur.Package before cross-package fallback to prevent homonym collisions.
+		var crossPkgRet, crossPkgScope string
+		var crossAmbiguous bool
 		for _, n := range rc.LookupByName(methodName) {
-			if n.Kind == graph.KindFunction && resolver.StripTypeDecorations(n.Receiver) == recvBase && n.ReturnType != "" {
+			if n.Kind != graph.KindFunction || resolver.StripTypeDecorations(n.Receiver) != recvBase {
+				continue
+			}
+			candRet := n.ReturnType
+			if candRet == "" {
+				candRet = InferUnannotatedReturnType(rc, n, 0)
+			}
+			if candRet == "" {
+				continue
+			}
+			nPkg := PackageScopePrefix(n.QName)
+			if cur.Package != "" && nPkg == cur.Package {
 				if retType == "" {
-					retType = n.ReturnType
-					pkgScope = PackageScopePrefix(n.QName)
-				} else if retType != n.ReturnType {
-					return resolver.TypeInfo{}, false
+					retType = candRet
+					pkgScope = nPkg
+				} else if retType != candRet {
+					retType = ""
+					break
+				}
+			} else if !crossAmbiguous {
+				if crossPkgRet == "" {
+					crossPkgRet = candRet
+					crossPkgScope = nPkg
+				} else if crossPkgRet != candRet {
+					crossAmbiguous = true
 				}
 			}
+		}
+		if retType == "" && !crossAmbiguous && crossPkgRet != "" {
+			retType = crossPkgRet
+			pkgScope = crossPkgScope
 		}
 	}
 	base := extractPrimaryInnerType(retType)
@@ -519,6 +572,272 @@ func ResolveCallableAlias(
 		}
 	}
 	return graph.Node{}, false
+}
+
+// InferUnannotatedReturnType infers a unanimous return type from an unannotated function's
+// extracted ReturnExprs when all return sites resolve to a single class/struct type.
+func InferUnannotatedReturnType(rc *resolver.ResolutionContext, fnNode graph.Node, depth int) string {
+	if rc == nil || depth > 2 || fnNode.File == "" || fnNode.QName == "" {
+		return ""
+	}
+	pf := rc.LookupFile(fnNode.File)
+	if pf == nil {
+		return ""
+	}
+	var targetFn *parser.ParsedFunction
+	for i := range pf.Functions {
+		if pf.Functions[i].QName == fnNode.QName {
+			targetFn = &pf.Functions[i]
+			break
+		}
+	}
+	if targetFn == nil {
+		return ""
+	}
+	if targetFn.ReturnType != "" {
+		return targetFn.ReturnType
+	}
+	if len(targetFn.ReturnExprs) == 0 {
+		return ""
+	}
+
+	var unanimous string
+	for _, re := range targetFn.ReturnExprs {
+		cand := resolveParsedReturnExpr(rc, pf, *targetFn, re, depth)
+		if cand == "" {
+			return ""
+		}
+		if unanimous == "" {
+			unanimous = cand
+		} else if unanimous != cand {
+			return ""
+		}
+	}
+	return unanimous
+}
+
+func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFile, fn parser.ParsedFunction, re parser.ParsedLocalVar, depth int) string {
+	if re.ExplicitType != "" {
+		return resolver.StripTypeDecorations(re.ExplicitType)
+	}
+	if re.InitAlias != "" {
+		if re.InitAlias == "self" || re.InitAlias == "this" {
+			return resolver.StripTypeDecorations(fn.ReceiverType)
+		}
+		for _, p := range fn.Params {
+			if p.Name == re.InitAlias && p.Type != "" {
+				return resolver.StripTypeDecorations(p.Type)
+			}
+		}
+		for _, lv := range pf.LocalVars {
+			if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitAlias {
+				if lv.ExplicitType != "" {
+					return resolver.StripTypeDecorations(lv.ExplicitType)
+				}
+				if lv.InitCallee != "" || lv.IsConstructor {
+					return resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+				}
+			}
+		}
+		return ""
+	}
+	if re.InitCallee == "" {
+		return ""
+	}
+	if re.IsConstructor {
+		if re.InitCallee == "new" && re.InitReceiver != "" {
+			return resolver.StripTypeDecorations(re.InitReceiver)
+		}
+		return resolver.StripTypeDecorations(re.InitCallee)
+	}
+	// Check local/package classes matching constructor name.
+	for _, cls := range pf.Classes {
+		if cls.Name == re.InitCallee {
+			return cls.Name
+		}
+	}
+	if re.InitReceiver == "" {
+		if rc.View != nil && pf.Package != "" {
+			for _, n := range rc.View.GetByQName(pf.Package + "::" + re.InitCallee) {
+				if n.Kind == graph.KindClass || n.Kind == graph.KindStruct {
+					return n.Name
+				}
+				if n.Kind == graph.KindFunction {
+					if n.ReturnType != "" {
+						return resolver.StripTypeDecorations(n.ReturnType)
+					}
+					if nested := InferUnannotatedReturnType(rc, n, depth+1); nested != "" {
+						return nested
+					}
+				}
+			}
+		}
+		// Check single imported symbol in pf matching re.InitCallee.
+		for _, imp := range pf.Imports {
+			matched := false
+			if imp.Alias == re.InitCallee {
+				matched = true
+			} else {
+				for _, nm := range imp.Names {
+					if nm == re.InitCallee {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				continue
+			}
+			if nodes := rc.LookupByName(re.InitCallee); len(nodes) > 0 {
+				var cand string
+				for _, n := range nodes {
+					if n.Kind == graph.KindClass || n.Kind == graph.KindStruct {
+						if cand == "" {
+							cand = n.Name
+						} else if cand != n.Name {
+							cand = ""
+							break
+						}
+					} else if n.Kind == graph.KindFunction {
+						ret := n.ReturnType
+						if ret == "" {
+							ret = InferUnannotatedReturnType(rc, n, depth+1)
+						}
+						if ret != "" {
+							if cand == "" {
+								cand = resolver.StripTypeDecorations(ret)
+							} else if cand != resolver.StripTypeDecorations(ret) {
+								cand = ""
+								break
+							}
+						}
+					}
+				}
+				if cand != "" {
+					return cand
+				}
+			}
+		}
+		return ""
+	}
+
+	// Method call on receiver (`app.test_client()`, `self.factory()`).
+	recvType := ""
+	if re.InitReceiver == "self" || re.InitReceiver == "this" {
+		recvType = resolver.StripTypeDecorations(fn.ReceiverType)
+	} else {
+		for _, p := range fn.Params {
+			if p.Name == re.InitReceiver && p.Type != "" {
+				recvType = resolver.StripTypeDecorations(p.Type)
+				break
+			}
+		}
+		if recvType == "" {
+			for _, p := range fn.Params {
+				if p.Name == re.InitReceiver {
+					if fixType := inferPytestFixtureReturnTypeByName(rc, p.Name, depth); fixType != "" {
+						recvType = fixType
+						break
+					}
+				}
+			}
+		}
+		if recvType == "" {
+			for _, lv := range pf.LocalVars {
+				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitReceiver {
+					recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+					break
+				}
+			}
+		}
+	}
+	if recvType != "" {
+		for _, n := range rc.LookupByName(re.InitCallee) {
+			if n.Kind == graph.KindFunction && resolver.StripTypeDecorations(n.Receiver) == recvType {
+				if n.ReturnType != "" {
+					return resolver.StripTypeDecorations(n.ReturnType)
+				}
+				if nested := InferUnannotatedReturnType(rc, n, depth+1); nested != "" {
+					return nested
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func inferPytestFixtureReturnTypeByName(rc *resolver.ResolutionContext, name string, depth int) string {
+	if rc == nil || name == "" || depth > 2 {
+		return ""
+	}
+	var match graph.Node
+	count := 0
+	for _, n := range rc.LookupByName(name) {
+		if n.Kind != graph.KindFunction {
+			continue
+		}
+		for _, d := range n.Decorators {
+			if strings.Contains(strings.ToLower(d), "fixture") {
+				match = n
+				count++
+				break
+			}
+		}
+	}
+	if count != 1 {
+		return ""
+	}
+	if match.ReturnType != "" {
+		return resolver.StripTypeDecorations(match.ReturnType)
+	}
+	return InferUnannotatedReturnType(rc, match, depth+1)
+}
+
+// IsArityCompatible checks whether call.ArgumentCount can plausibly match fn.Params
+// on fallback resolution (suppressing clear arity mismatches in duck-typed languages).
+func IsArityCompatible(fn graph.Node, argCount uint16, hasSelf bool) bool {
+	if len(fn.Params) == 0 {
+		return argCount == 0
+	}
+	params := fn.Params
+	if hasSelf && len(params) > 0 {
+		first := strings.TrimSpace(strings.TrimLeft(params[0].Name, "&*"))
+		if first == "self" || first == "cls" || first == "mut self" || strings.HasPrefix(first, "mut ") {
+			params = params[1:]
+		}
+	}
+	maxArgs := 0
+	for _, p := range params {
+		nm := strings.TrimSpace(p.Name)
+		tp := strings.TrimSpace(p.Type)
+		if strings.HasPrefix(nm, "*") || strings.HasPrefix(nm, "...") || strings.HasPrefix(tp, "...") {
+			return true // Variadic function accepts arbitrary extra args
+		}
+		maxArgs++
+	}
+	return int(argCount) <= maxArgs
+}
+
+// IsBuiltinOrExternalReceiver suppresses repo-wide method-name fallback when the
+// receiver expression or inferred type clearly denotes a stdlib/builtin/mock container.
+func IsBuiltinOrExternalReceiver(language, recv string) bool {
+	base := strings.ToLower(strings.TrimSpace(resolver.StripTypeDecorations(recv)))
+	if base == "" {
+		return false
+	}
+	switch base {
+	case "dict", "list", "set", "str", "bytes", "tuple", "frozenset", "int", "float", "bool",
+		"object", "any", "kwargs", "mock", "magicmock", "asyncmock", "noncallablemock",
+		"simplenamespace", "environ",
+		"array", "map", "promise", "console", "math", "json", "date", "regexp", "error", "jest", "vi",
+		"vec", "string", "option", "result", "hashmap", "hashset", "btreemap", "btreeset",
+		"box", "rc", "arc", "slice":
+		return true
+	}
+	if language == "python" && (strings.HasSuffix(base, "mock") || base == "self.kwargs" || base == "cls.kwargs") {
+		return true
+	}
+	return false
 }
 
 func lookupFieldOnParsedClass(cls parser.ParsedClass, fieldName, fallbackPkg string) (resolver.TypeInfo, bool) {

@@ -553,34 +553,39 @@ func (r *GoResolver) resolveOneCall(
 	}
 
 	// Tier 3: Qualified import package call (e.g. store.NewClient(), fmt.Println())
-	if imp, ok := impByAlias[call.ReceiverName]; ok {
-		if imp.IsExternal {
-			return nil, &resolver.UnresolvedCall{
-				CallerUID:   callerUID,
-				CallerQName: call.CallerQName,
-				File:        file.Path,
-				Line:        call.Line,
-				Column:      uint16(call.Col),
-				CalleeExpr:  call.ReceiverName + "." + call.CalleeName,
-				LookupKey:   resolver.BuildLookupKey("", imp.ImportPath, call.CalleeName),
-				Status:      graph.CallStatusExternal,
-				Tier:        resolver.TierUnresolved,
-				Reason:      "external Go package import: " + imp.ImportPath,
-			}, true
-		}
-		if target, ok := resolveMethodOrFuncInPkg(rc, imp.TargetPackage, "", call.CalleeName); ok {
-			return &resolver.ResolvedCall{
-				CallerUID:   callerUID,
-				CallerQName: call.CallerQName,
-				TargetUID:   target.UID,
-				TargetQName: target.QName,
-				Tier:        resolver.TierQualifiedImport,
-				EdgeKind:    graph.EdgeCalls,
-				Line:        call.Line,
-				Column:      uint16(call.Col),
-				Method:      "qualified import: " + target.QName,
-				LookupKey:   resolver.BuildLookupKey("", imp.TargetPackage, call.CalleeName),
-			}, nil, true
+	// Respect lexical shadowing: if Call.ReceiverName resolves as a local variable/param/field,
+	// route through Tier 4 receiver inference rather than treating it as an imported package.
+	_, recvShadowedLocally := lookupGoReceiverType(call.CallerQName, call.ReceiverName, types, localClassByName, rc)
+	if !recvShadowedLocally {
+		if imp, ok := impByAlias[call.ReceiverName]; ok {
+			if imp.IsExternal {
+				return nil, &resolver.UnresolvedCall{
+					CallerUID:   callerUID,
+					CallerQName: call.CallerQName,
+					File:        file.Path,
+					Line:        call.Line,
+					Column:      uint16(call.Col),
+					CalleeExpr:  call.ReceiverName + "." + call.CalleeName,
+					LookupKey:   resolver.BuildLookupKey("", imp.ImportPath, call.CalleeName),
+					Status:      graph.CallStatusExternal,
+					Tier:        resolver.TierUnresolved,
+					Reason:      "external Go package import: " + imp.ImportPath,
+				}, true
+			}
+			if target, ok := resolveMethodOrFuncInPkg(rc, imp.TargetPackage, "", call.CalleeName); ok {
+				return &resolver.ResolvedCall{
+					CallerUID:   callerUID,
+					CallerQName: call.CallerQName,
+					TargetUID:   target.UID,
+					TargetQName: target.QName,
+					Tier:        resolver.TierQualifiedImport,
+					EdgeKind:    graph.EdgeCalls,
+					Line:        call.Line,
+					Column:      uint16(call.Col),
+					Method:      "qualified import: " + target.QName,
+					LookupKey:   resolver.BuildLookupKey("", imp.TargetPackage, call.CalleeName),
+				}, nil, true
+			}
 		}
 	}
 
@@ -633,10 +638,17 @@ func (r *GoResolver) resolveOneCall(
 				LookupKey:   resolver.BuildLookupKey(targetType, targetPkg, call.CalleeName),
 			}, nil, true
 		}
-		// Fallback search across indexed graph methods matching Receiver == targetType.
+		// Fallback search across indexed graph methods matching Receiver == targetType & visibility + arity.
 		if rc.View != nil {
 			if target, unique, cands := FilterUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), false, func(n graph.Node) bool {
-				return resolver.StripTypeDecorations(n.Receiver) == targetType
+				if resolver.StripTypeDecorations(n.Receiver) != targetType {
+					return false
+				}
+				nPkg := PackageScopePrefix(n.QName)
+				if !n.Exported && nPkg != fileScope && nPkg != "" {
+					return false
+				}
+				return IsArityCompatible(n, call.ArgumentCount, false)
 			}); unique {
 				return &resolver.ResolvedCall{
 					CallerUID:   callerUID,
@@ -858,6 +870,10 @@ func resolveGoUniqueImplementerMethod(rc *resolver.ResolutionContext, pkgScope, 
 			continue
 		}
 		if m, found, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(implCls.QName+"::"+methodName), false, nil); found {
+			implPkg := PackageScopePrefix(m.QName)
+			if !m.Exported && implPkg != "" && implPkg != pkgScope {
+				continue
+			}
 			if _, dup := seenUID[m.UID]; !dup {
 				seenUID[m.UID] = struct{}{}
 				implMethods = append(implMethods, m)
