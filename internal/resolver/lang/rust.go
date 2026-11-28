@@ -263,7 +263,7 @@ func (r *RustResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, 
 		var found bool
 
 		if lv.InitReceiver == "" {
-			if fn, modPkg, ok := resolveRustUnqualifiedSymbol(rc, file, bindings, modScope, lv.InitCallee); ok {
+			if fn, modPkg, ok := resolveRustUnqualifiedSymbol(rc, file, bindings, modScope, lv.ScopeQName, lv.InitCallee); ok {
 				rawRet = fn.ReturnType
 				typeNode, pkg, found = inferRustReturnOrType(rc, fn, modPkg, bindings, modScope, cargoInfo)
 			}
@@ -427,7 +427,7 @@ func (r *RustResolver) resolveOneCall(
 		}
 
 		// Nested / same-file function.
-		if target, ok := FindSameFileFuncUID(rc, file, call.CalleeName, ""); ok {
+		if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
 			return makeRustResolvedCall(callerUID, call, target, resolver.TierLocal, "local function: "+target.QName, modScope), nil
 		}
 
@@ -894,8 +894,8 @@ func resolveRustTypeMethod(rc *resolver.ResolutionContext, modScope, typeName, m
 	return graph.Node{}, "", false
 }
 
-func resolveRustUnqualifiedSymbol(rc *resolver.ResolutionContext, file *parser.ParsedFile, b *rustBindings, modScope, name string) (graph.Node, string, bool) {
-	if fn, ok := FindSameFileFuncUID(rc, file, name, ""); ok {
+func resolveRustUnqualifiedSymbol(rc *resolver.ResolutionContext, file *parser.ParsedFile, b *rustBindings, modScope, callerQName, name string) (graph.Node, string, bool) {
+	if fn, ok := FindSameFileFuncUID(rc, file, callerQName, name, ""); ok {
 		return fn, modScope, true
 	}
 	if fn, hitMod, _, found := resolveRustDirectCall(rc, b, name); found {
@@ -1261,7 +1261,7 @@ func (r *RustResolver) ResolveLinks(ctx context.Context, file *parser.ParsedFile
 		}
 		for _, dec := range cls.Decorators {
 			if sym := NormalizeDecoratorTarget(dec); sym != "" {
-				if targetNode, hitPkg, ok := resolveRustUnqualifiedSymbol(rc, file, bindings, modScope, sym); ok {
+				if targetNode, hitPkg, ok := resolveRustUnqualifiedSymbol(rc, file, bindings, modScope, cls.QName, sym); ok {
 					tier := resolver.TierQualifiedImport
 					if hitPkg == modScope {
 						tier = resolver.TierLocal

@@ -514,7 +514,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 	if !call.IsMethodCall || call.ReceiverName == "" {
 		// Same-file function or component.
 		if !call.IsConstructor {
-			if target, ok := FindSameFileFuncUID(rc, file, call.CalleeName, ""); ok {
+			if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local definition: "+target.QName, modScope), nil
 			}
 		}
