@@ -64,6 +64,7 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Attest Release Checksums & Archives
         uses: actions/attest-build-provenance@v2
