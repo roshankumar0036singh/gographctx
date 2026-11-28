@@ -403,21 +403,29 @@ func (r *JavaResolver) resolveOneCall(
 	}
 
 	// Tier 3 / Tier 6: Static or inner-class call on class name (`Ids.nextId()`, `Order.Builder.create()`).
-	if clsNode, targetPkg, ok := resolveJavaClassNode(rc, bindings, pkgScope, recv, localClassByName); ok {
-		tier := resolver.TierQualifiedImport
-		if targetPkg == pkgScope {
-			if _, isLocal := localClassByName[clsNode.Name]; isLocal {
-				tier = resolver.TierLocal
-			} else {
-				tier = resolver.TierSamePackage
+	// Prefer local/field receiver bindings when a variable shadows a class name.
+	topJavaRecv := recv
+	if dot := strings.IndexByte(topJavaRecv, '.'); dot >= 0 {
+		topJavaRecv = topJavaRecv[:dot]
+	}
+	_, javaRecvShadowed := LookupScopedReceiverType(rc, call.CallerQName, enclosingClass.QName, topJavaRecv, types, localClassByQName)
+	if !javaRecvShadowed {
+		if clsNode, targetPkg, ok := resolveJavaClassNode(rc, bindings, pkgScope, recv, localClassByName); ok {
+			tier := resolver.TierQualifiedImport
+			if targetPkg == pkgScope {
+				if _, isLocal := localClassByName[clsNode.Name]; isLocal {
+					tier = resolver.TierLocal
+				} else {
+					tier = resolver.TierSamePackage
+				}
 			}
-		}
-		cands := filterJavaOverloads(findJavaMethodsInHierarchy(rc, targetPkg, graphNodeToParsedClass(clsNode), call.CalleeName, bindings, localClassByName), call.ArgumentCount)
-		if len(cands) == 1 {
-			return makeJavaResolvedCall(callerUID, call, cands[0], tier, "static/class call: "+cands[0].QName, targetPkg), nil
-		}
-		if len(cands) > 1 {
-			return nil, makeJavaAmbiguousCall(callerUID, file.Path, call, cands, recv+"."+call.CalleeName, targetPkg, "ambiguous overloaded static Java method")
+			cands := filterJavaOverloads(findJavaMethodsInHierarchy(rc, targetPkg, graphNodeToParsedClass(clsNode), call.CalleeName, bindings, localClassByName), call.ArgumentCount)
+			if len(cands) == 1 {
+				return makeJavaResolvedCall(callerUID, call, cands[0], tier, "static/class call: "+cands[0].QName, targetPkg), nil
+			}
+			if len(cands) > 1 {
+				return nil, makeJavaAmbiguousCall(callerUID, file.Path, call, cands, recv+"."+call.CalleeName, targetPkg, "ambiguous overloaded static Java method")
+			}
 		}
 	}
 

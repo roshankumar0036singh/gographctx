@@ -304,10 +304,33 @@ func InferTypes(ctx context.Context, file *parser.ParsedFile, rc *ResolutionCont
 		}
 	}
 
-	// Pass 2: Iterative inference over local assignments & constructors.
+	// Pass 2: Iterative inference over local assignments, constructors & unannotated return bodies.
 	const maxIterations = 3
 	for iter := 0; iter < maxIterations; iter++ {
 		changed := false
+		for _, fn := range file.Functions {
+			if fn.ReturnType != "" || len(fn.ReturnExprs) == 0 {
+				continue
+			}
+			if _, already := fnReturnsByQName[fn.QName]; already {
+				continue
+			}
+			if inferredRet := inferUnanimousReturnType(file, fn, tm, rc, knownClasses, fnReturnsByName, fnReturnsByQName); inferredRet != "" {
+				fnReturnsByQName[fn.QName] = inferredRet
+				if fn.ReceiverType != "" {
+					fnReturnsByName[fn.ReceiverType+"::"+fn.Name] = inferredRet
+				}
+				if !ambiguousShortReturns[fn.Name] {
+					if prev, exists := fnReturnsByName[fn.Name]; !exists {
+						fnReturnsByName[fn.Name] = inferredRet
+					} else if prev != inferredRet {
+						delete(fnReturnsByName, fn.Name)
+						ambiguousShortReturns[fn.Name] = true
+					}
+				}
+				changed = true
+			}
+		}
 		for _, lv := range file.LocalVars {
 			info, ok := inferLocalVarType(file, lv, tm, rc, knownClasses, fnReturnsByName, fnReturnsByQName)
 			if !ok {
@@ -380,7 +403,7 @@ func inferLocalVarType(
 
 	if lv.InitCallee != "" {
 		if retType, found := resolveCallReturnType(file, lv, tm, rc, fnReturnsByName, fnReturnsByQName); found {
-			part := pickReturnElement(retType, lv.ResultIndex)
+			part := PickReturnElement(retType, lv.ResultIndex)
 			elemType := ExtractContainerElementType(part)
 			base := StripTypeDecorations(part)
 			if lv.UnwrapElement && elemType != "" {
@@ -472,22 +495,61 @@ func inferLocalVarType(
 				}, true
 			}
 		}
-		if rc != nil {
+		if rc != nil && file.Package != "" {
 			if nodes := rc.LookupByName(lv.InitAlias); len(nodes) == 1 && nodes[0].Kind == graph.KindFunction {
-				return TypeInfo{
-					Name:          nodes[0].Name,
-					QName:         nodes[0].QName,
-					CallableQName: nodes[0].QName,
-					Package:       file.Package,
-					Origin:        OriginCallable,
-					Confidence:    0.85,
-					Line:          lv.Line,
-				}, true
+				if qPkg, _, hasPkg := strings.Cut(nodes[0].QName, "::"); hasPkg && qPkg == file.Package {
+					return TypeInfo{
+						Name:          nodes[0].Name,
+						QName:         nodes[0].QName,
+						CallableQName: nodes[0].QName,
+						Package:       file.Package,
+						Origin:        OriginCallable,
+						Confidence:    0.88,
+						Line:          lv.Line,
+					}, true
+				}
 			}
 		}
 	}
 
 	return TypeInfo{}, false
+}
+
+func inferUnanimousReturnType(
+	file *parser.ParsedFile,
+	fn parser.ParsedFunction,
+	tm *TypeMap,
+	rc *ResolutionContext,
+	knownClasses map[string]parser.ParsedClass,
+	fnReturnsByName map[string]string,
+	fnReturnsByQName map[string]string,
+) string {
+	var unanimous string
+	for _, re := range fn.ReturnExprs {
+		re.ScopeQName = fn.QName
+		if re.InitAlias == "self" || re.InitAlias == "this" {
+			if fn.ReceiverType == "" {
+				return ""
+			}
+			cand := StripTypeDecorations(fn.ReceiverType)
+			if unanimous == "" {
+				unanimous = cand
+			} else if unanimous != cand {
+				return ""
+			}
+			continue
+		}
+		info, ok := inferLocalVarType(file, re, tm, rc, knownClasses, fnReturnsByName, fnReturnsByQName)
+		if !ok || !isUsefulInferredType(info.Name) {
+			return ""
+		}
+		if unanimous == "" {
+			unanimous = info.Name
+		} else if unanimous != info.Name {
+			return ""
+		}
+	}
+	return unanimous
 }
 
 func resolveCallReturnType(
@@ -504,10 +566,24 @@ func resolveCallReturnType(
 				return ret, true
 			}
 			if nodes := rc.LookupByName(lv.InitCallee); len(nodes) > 0 {
+				var matchedRet string
 				for _, n := range nodes {
 					if n.Kind == graph.KindFunction && StripTypeDecorations(n.Receiver) == recvInfo.Name && n.ReturnType != "" {
-						return n.ReturnType, true
+						if recvInfo.Package != "" {
+							if nPkg, _, okPkg := strings.Cut(n.QName, "::"); okPkg && nPkg == recvInfo.Package {
+								return n.ReturnType, true
+							}
+						}
+						if matchedRet == "" {
+							matchedRet = n.ReturnType
+						} else if matchedRet != n.ReturnType {
+							matchedRet = ""
+							break
+						}
 					}
+				}
+				if matchedRet != "" {
+					return matchedRet, true
 				}
 			}
 		}
@@ -524,18 +600,37 @@ func resolveCallReturnType(
 		return ret, true
 	}
 	if nodes := rc.LookupByName(lv.InitCallee); len(nodes) > 0 {
-		var retType string
+		// Prefer functions inside the current file package; allow unique non-generic global
+		// function names across packages when unambiguous (and let language resolvers handle imports).
+		var pkgRet, globalRet string
+		pkgMatchCount, globalMatchCount := 0, 0
 		for _, n := range nodes {
-			if n.Kind == graph.KindFunction && n.ReturnType != "" {
-				if retType == "" {
-					retType = n.ReturnType
-				} else if retType != n.ReturnType {
-					return "", false // Ambiguous return types across overloads
+			if n.Kind != graph.KindFunction || n.ReturnType == "" {
+				continue
+			}
+			nPkg, _, _ := strings.Cut(n.QName, "::")
+			if file != nil && file.Package != "" && nPkg == file.Package {
+				if pkgMatchCount == 0 {
+					pkgRet = n.ReturnType
+				} else if pkgRet != n.ReturnType {
+					pkgRet = ""
+					break
 				}
+				pkgMatchCount++
+			} else {
+				if globalMatchCount == 0 {
+					globalRet = n.ReturnType
+				} else if globalRet != n.ReturnType {
+					globalRet = ""
+				}
+				globalMatchCount++
 			}
 		}
-		if retType != "" {
-			return retType, true
+		if pkgMatchCount > 0 && pkgRet != "" {
+			return pkgRet, true
+		}
+		if globalMatchCount == 1 && globalRet != "" && !isCommonMethodOrFuncName(lv.InitCallee) {
+			return globalRet, true
 		}
 	}
 	return "", false
@@ -566,21 +661,28 @@ func promoteSelfOrThisAttribute(tm *TypeMap, lv parser.ParsedLocalVar, info Type
 	}
 }
 
-func pickReturnElement(retType string, idx uint8) string {
+// PickReturnElement extracts element idx from multi-return signatures such as `(A, B)` or `tuple[A, B]`.
+func PickReturnElement(retType string, idx uint8) string {
 	trimmed := strings.TrimSpace(retType)
-	if !strings.HasPrefix(trimmed, "(") || !strings.HasSuffix(trimmed, ")") {
+	var inner string
+	switch {
+	case strings.HasPrefix(trimmed, "(") && strings.HasSuffix(trimmed, ")"):
+		inner = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	case strings.HasPrefix(trimmed, "tuple[") && strings.HasSuffix(trimmed, "]"):
+		inner = strings.TrimSpace(trimmed[len("tuple[") : len(trimmed)-1])
+	case strings.HasPrefix(trimmed, "Tuple[") && strings.HasSuffix(trimmed, "]"):
+		inner = strings.TrimSpace(trimmed[len("Tuple[") : len(trimmed)-1])
+	default:
 		if idx == 0 {
 			return trimmed
 		}
 		return ""
 	}
-	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
 	parts := splitTopLevelCommas(inner)
 	if int(idx) >= len(parts) {
 		return ""
 	}
 	part := strings.TrimSpace(parts[idx])
-	// Handle named Go returns like "(order *Order, err error)" -> take last token or type part.
 	fields := strings.Fields(part)
 	if len(fields) >= 2 && isSimpleIdent(fields[0]) {
 		return strings.Join(fields[1:], " ")
@@ -640,6 +742,17 @@ func isUsefulInferredType(base string) bool {
 		return false
 	default:
 		return true
+	}
+}
+
+func isCommonMethodOrFuncName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "get", "set", "put", "add", "remove", "delete", "open", "close", "save", "load", "run",
+		"ping", "init", "new", "build", "parse", "read", "write", "create", "update", "find",
+		"list", "fetch", "send", "process", "validate", "handle", "call", "execute", "apply":
+		return true
+	default:
+		return false
 	}
 }
 

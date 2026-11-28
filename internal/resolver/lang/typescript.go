@@ -381,6 +381,17 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 						inferred.Line = lv.Line
 						hasInferred = true
 					}
+				} else if fnTarget, fnModPkg, okFn := resolveTSDirectBindingTarget(rc, bindings, modScope, lv.InitAlias); okFn && fnTarget.Kind == graph.KindFunction {
+					inferred = resolver.TypeInfo{
+						Name:          fnTarget.Name,
+						QName:         fnTarget.QName,
+						CallableQName: fnTarget.QName,
+						Package:       pkgOrDefault(PackageScopePrefix(fnTarget.QName), fnModPkg),
+						Origin:        resolver.OriginCallable,
+						Confidence:    0.90,
+						Line:          lv.Line,
+					}
+					hasInferred = true
 				}
 			}
 
@@ -609,23 +620,31 @@ func (r *TypeScriptResolver) resolveOneCall(
 	}
 
 	// Tier 3: Namespace import (`import * as ns from ...`, CommonJS `const ns = require(...)`, `<UI.Panel />`).
-	if nb, ok := bindings.Namespaces[recv]; ok {
-		if nb.IsExternal {
-			return nil, &resolver.UnresolvedCall{
-				CallerUID:   callerUID,
-				CallerQName: call.CallerQName,
-				File:        file.Path,
-				Line:        call.Line,
-				Column:      uint16(call.Col),
-				CalleeExpr:  recv + "." + call.CalleeName,
-				LookupKey:   resolver.BuildLookupKey("", nb.ImportPath, call.CalleeName),
-				Status:      graph.CallStatusExternal,
-				Tier:        resolver.TierUnresolved,
-				Reason:      "external package namespace call: " + nb.ImportPath,
+	// Check lexical local bindings first so local variables shadowing a namespace import resolve accurately.
+	topRecv := recv
+	if dot := strings.IndexByte(topRecv, '.'); dot >= 0 {
+		topRecv = topRecv[:dot]
+	}
+	_, recvShadowedLocally := resolver.LookupFlat(types, call.CallerQName, topRecv)
+	if !recvShadowedLocally {
+		if nb, ok := bindings.Namespaces[recv]; ok {
+			if nb.IsExternal {
+				return nil, &resolver.UnresolvedCall{
+					CallerUID:   callerUID,
+					CallerQName: call.CallerQName,
+					File:        file.Path,
+					Line:        call.Line,
+					Column:      uint16(call.Col),
+					CalleeExpr:  recv + "." + call.CalleeName,
+					LookupKey:   resolver.BuildLookupKey("", nb.ImportPath, call.CalleeName),
+					Status:      graph.CallStatusExternal,
+					Tier:        resolver.TierUnresolved,
+					Reason:      "external package namespace call: " + nb.ImportPath,
+				}
 			}
-		}
-		if target, hitMod, okSym := resolveTSSymbolOrReexport(rc, nb.TargetPackage, nb.TargetFile, call.CalleeName, make(map[string]struct{}), 0); okSym {
-			return makeTSResolvedCall(callerUID, call, target, resolver.TierQualifiedImport, "namespace import call: "+target.QName, hitMod), nil
+			if target, hitMod, okSym := resolveTSSymbolOrReexport(rc, nb.TargetPackage, nb.TargetFile, call.CalleeName, make(map[string]struct{}), 0); okSym {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierQualifiedImport, "namespace import call: "+target.QName, hitMod), nil
+			}
 		}
 	}
 
@@ -652,9 +671,24 @@ func (r *TypeScriptResolver) resolveOneCall(
 			return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, desc, targetPkg), nil
 		}
 
+		if IsBuiltinOrExternalReceiver("typescript", typeName) || IsBuiltinOrExternalReceiver("typescript", recv) {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  recv + "." + call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey(typeName, targetPkg, call.CalleeName),
+				Status:      graph.CallStatusExternal,
+				Tier:        resolver.TierUnresolved,
+				Reason:      "method on builtin/external JS/TS type " + typeName,
+			}
+		}
+
 		if rc.View != nil && typeName != "" {
 			if target, unique, cands := FilterUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), false, func(n graph.Node) bool {
-				return resolver.StripTypeDecorations(n.Receiver) == typeName
+				return resolver.StripTypeDecorations(n.Receiver) == typeName && IsArityCompatible(n, call.ArgumentCount, false)
 			}); unique {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
 			} else if len(cands) > 1 {
@@ -1020,7 +1054,11 @@ func inferTSTargetReturnOrClass(rc *resolver.ResolutionContext, target graph.Nod
 		}
 		return graph.Node{Name: path.Base(strings.ReplaceAll(clsQName, "::", "/")), QName: clsQName, Kind: graph.KindClass}, pkg, true
 	}
-	ret := stripTSPromiseWrapper(resolver.StripTypeDecorations(target.ReturnType))
+	rawRet := target.ReturnType
+	if rawRet == "" {
+		rawRet = InferUnannotatedReturnType(rc, target, 0)
+	}
+	ret := stripTSPromiseWrapper(resolver.StripTypeDecorations(rawRet))
 	if ret != "" {
 		if rc != nil && rc.View != nil && pkg != "" {
 			for _, n := range rc.View.GetByQName(pkg + "::" + ret) {

@@ -417,6 +417,19 @@ func (e *javaExtractor) extractRecord(node *gotreesitter.Node, scopeQName string
 			EndLine:   cls.StartLine,
 			Exported:  cls.Exported,
 		})
+		// Synthesize record component accessor (`order.client() -> Client`).
+		e.out.Functions = append(e.out.Functions, parser.ParsedFunction{
+			Name:         param.Name,
+			QName:        JoinQName(qname, param.Name),
+			Kind:         graph.KindFunction,
+			Receiver:     name,
+			ReceiverType: name,
+			ReturnType:   param.Type,
+			StartLine:    cls.StartLine,
+			EndLine:      cls.StartLine,
+			Exported:     cls.Exported,
+			IsMethod:     true,
+		})
 	}
 
 	if body := node.ChildByFieldName("body", e.lang); body != nil {
@@ -891,6 +904,13 @@ func (e *javaExtractor) populateJavaRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 		if t := rhs.ChildByFieldName("type", e.lang); t != nil {
 			lv.InitCallee = stripJavaGenerics(t.Text(e.src))
 			lv.IsConstructor = true
+		}
+	case "cast_expression":
+		if t := rhs.ChildByFieldName("type", e.lang); t != nil {
+			lv.ExplicitType = CollapseWhitespace(t.Text(e.src))
+		}
+		if val := rhs.ChildByFieldName("value", e.lang); val != nil && lv.ExplicitType == "" {
+			e.populateJavaRHS(lv, val)
 		}
 	case "method_invocation":
 		if obj := rhs.ChildByFieldName("object", e.lang); obj != nil {

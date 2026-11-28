@@ -54,24 +54,25 @@ type ParsedCounts struct {
 
 // ParsedFunction represents a top-level function, method, or closure definition.
 type ParsedFunction struct {
-	Name          string         `json:"name"`
-	QName         string         `json:"qualified_name"`
-	Kind          graph.NodeKind `json:"kind,omitempty"`
-	Receiver      string         `json:"receiver,omitempty"`
-	ReceiverType  string         `json:"receiver_type,omitempty"`
-	StartLine     uint32         `json:"start_line"`
-	EndLine       uint32         `json:"end_line"`
-	Params        []graph.Param  `json:"params,omitempty"`
-	ReturnType    string         `json:"return_type,omitempty"`
-	Signature     string         `json:"signature,omitempty"`
-	TypeParams    []string       `json:"type_params,omitempty"`
-	Exported      bool           `json:"exported,omitempty"`
-	IsMethod      bool           `json:"is_method,omitempty"`
-	IsAsync       bool           `json:"is_async,omitempty"`
-	IsConstructor bool           `json:"is_constructor,omitempty"`
-	Decorators    []string       `json:"decorators,omitempty"`
-	Docstring     string         `json:"docstring,omitempty"`
-	Complexity    uint16         `json:"complexity,omitempty"`
+	Name          string           `json:"name"`
+	QName         string           `json:"qualified_name"`
+	Kind          graph.NodeKind   `json:"kind,omitempty"`
+	Receiver      string           `json:"receiver,omitempty"`
+	ReceiverType  string           `json:"receiver_type,omitempty"`
+	StartLine     uint32           `json:"start_line"`
+	EndLine       uint32           `json:"end_line"`
+	Params        []graph.Param    `json:"params,omitempty"`
+	ReturnType    string           `json:"return_type,omitempty"`
+	Signature     string           `json:"signature,omitempty"`
+	TypeParams    []string         `json:"type_params,omitempty"`
+	Exported      bool             `json:"exported,omitempty"`
+	IsMethod      bool             `json:"is_method,omitempty"`
+	IsAsync       bool             `json:"is_async,omitempty"`
+	IsConstructor bool             `json:"is_constructor,omitempty"`
+	Decorators    []string         `json:"decorators,omitempty"`
+	Docstring     string           `json:"docstring,omitempty"`
+	Complexity    uint16           `json:"complexity,omitempty"`
+	ReturnExprs   []ParsedLocalVar `json:"return_exprs,omitempty"`
 }
 
 // EffectiveKind returns Kind when explicitly set, defaulting to KindFunction.
