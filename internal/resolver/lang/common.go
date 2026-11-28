@@ -81,23 +81,47 @@ func isSyntheticModuleCaller(callerQName string) bool {
 		strings.HasSuffix(callerQName, "::<package_init>")
 }
 
-// FindSameFileFuncUID locates a function/method in file matching predicate and
-// returns its UID from rc.View (or deterministic fallback UID).
-func FindSameFileFuncUID(rc *resolver.ResolutionContext, file *parser.ParsedFile, fnName, recvType string) (graph.Node, bool) {
-	if file == nil {
+// FindSameFileFuncUID locates a function/method in file matching lexical scope
+// (enclosing function scopes innermost-to-outermost, then module/package top-level,
+// or receiver method when recvType != "") and returns its canonical node.
+func FindSameFileFuncUID(rc *resolver.ResolutionContext, file *parser.ParsedFile, callerQName, fnName, recvType string) (graph.Node, bool) {
+	if file == nil || fnName == "" {
 		return graph.Node{}, false
 	}
+	if recvType != "" {
+		for _, fn := range file.Functions {
+			if fn.Name == fnName && fn.ReceiverType == recvType {
+				return nodeForParsedFunc(rc, file.Path, file.Language, fn), true
+			}
+		}
+		return graph.Node{}, false
+	}
+
+	var bestFn parser.ParsedFunction
+	bestScore := -1
 	for _, fn := range file.Functions {
-		if fn.Name != fnName {
+		if fn.Name != fnName || fn.IsMethod {
 			continue
 		}
-		if recvType != "" && fn.ReceiverType != recvType {
-			continue
+		parent := ""
+		if idx := strings.LastIndex(fn.QName, "::"); idx > 0 {
+			parent = fn.QName[:idx]
 		}
-		if recvType == "" && fn.IsMethod {
-			continue
+		score := -1
+		if callerQName != "" && parent != "" && (callerQName == parent || strings.HasPrefix(callerQName, parent+"::")) {
+			score = 2 + len(parent)
+		} else if file.Package != "" && parent == file.Package {
+			score = 1
+		} else if file.Package == "" && (parent == "" || parent == "<module>") {
+			score = 1
 		}
-		return nodeForParsedFunc(rc, file.Path, file.Language, fn), true
+		if score > bestScore {
+			bestScore = score
+			bestFn = fn
+		}
+	}
+	if bestScore >= 0 {
+		return nodeForParsedFunc(rc, file.Path, file.Language, bestFn), true
 	}
 	return graph.Node{}, false
 }

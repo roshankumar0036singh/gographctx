@@ -690,6 +690,47 @@ class TestScopedHandlers:
 		}
 	})
 
+	t.Run("Python_ClsRebindGuard_And_LexicalScopeBuiltinProtection", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"src/app.py": `class FlaskClient:
+    def __init__(self, app):
+        self.app = app
+
+class App:
+    test_client_class = None
+
+    def __init__(self, name: str):
+        self.name = name
+
+    @classmethod
+    def from_env(cls):
+        return cls("env")
+
+    def test_client(self):
+        cls = self.test_client_class
+        if cls is None:
+            from .app import FlaskClient as cls
+        return cls(self)
+`,
+			"tests/test_reqctx.py": `def test_req():
+    result = [1, 2, 3]
+    return set(result)
+
+def test_session_cookie():
+    def set():
+        return "ok"
+    return set()
+`,
+		})
+
+		truth := []CallEdgeTruth{
+			{CallerFile: "src/app.py", CallerName: "from_env", CalleeFile: "src/app.py", CalleeName: "__init__", Category: "constructor"},
+			{CallerFile: "tests/test_reqctx.py", CallerName: "test_session_cookie", CalleeFile: "tests/test_reqctx.py", CalleeName: "set", Category: "plain"},
+		}
+		assertRecallAccuracy(t, "python-cls-and-scope-guards", dir, truth, 1.0, 1.0)
+	})
+
 	t.Run("Go_Assertions_TypeSwitch_And_PackageShadowing", func(t *testing.T) {
 		dir := t.TempDir()
 		writeRecallFixtureFiles(t, dir, map[string]string{

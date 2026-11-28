@@ -575,6 +575,10 @@ func (e *pythonExtractor) walkFunctionBody(node *gotreesitter.Node, funcQName st
 		case "assignment":
 			e.recordPythonLocalAssignment(child, funcQName)
 			e.walkFunctionBody(child, funcQName, fnIdx)
+		case "import_statement":
+			e.recordPythonLocalImportBindings(child, funcQName, false)
+		case "import_from_statement":
+			e.recordPythonLocalImportBindings(child, funcQName, true)
 		case "return_statement":
 			e.recordPythonReturnStmt(child, fnIdx)
 			e.walkFunctionBody(child, funcQName, fnIdx)
@@ -775,7 +779,7 @@ func (e *pythonExtractor) recordPythonLocalAssignment(stmt *gotreesitter.Node, s
 		if rightNode != nil {
 			e.populatePythonRHS(&lv, rightNode)
 		}
-		if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+		if scopeQName != "" || lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
 			e.out.LocalVars = append(e.out.LocalVars, lv)
 		}
 	case "pattern_list", "tuple_pattern", "list_pattern":
@@ -798,8 +802,57 @@ func (e *pythonExtractor) recordPythonLocalAssignment(stmt *gotreesitter.Node, s
 				Line:        line,
 			}
 			e.populatePythonRHS(&lv, rightNode)
-			if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+			if scopeQName != "" || lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
 				e.out.LocalVars = append(e.out.LocalVars, lv)
+			}
+		}
+	}
+}
+
+// recordPythonLocalImportBindings records function-scoped import aliases as local
+// bindings in LocalVars so downstream checks know the identifier was rebound locally.
+func (e *pythonExtractor) recordPythonLocalImportBindings(stmt *gotreesitter.Node, scopeQName string, isFrom bool) {
+	if stmt == nil || scopeQName == "" {
+		return
+	}
+	line := NodeStartLine(stmt)
+	recordName := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || name == "_" || name == "*" {
+			return
+		}
+		e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+			ScopeQName: scopeQName,
+			Name:       name,
+			Line:       line,
+		})
+	}
+	var modNode *gotreesitter.Node
+	if isFrom {
+		modNode = stmt.ChildByFieldName("module_name", e.lang)
+	}
+	for i := 0; i < stmt.NamedChildCount(); i++ {
+		child := stmt.NamedChild(i)
+		if child == nil || child == modNode {
+			continue
+		}
+		switch child.Type(e.lang) {
+		case "aliased_import":
+			if aliasNode := child.ChildByFieldName("alias", e.lang); aliasNode != nil {
+				recordName(aliasNode.Text(e.src))
+			} else if child.NamedChildCount() >= 2 {
+				recordName(child.NamedChild(1).Text(e.src))
+			}
+		case "dotted_name", "identifier":
+			txt := strings.TrimSpace(child.Text(e.src))
+			if isFrom {
+				recordName(txt)
+			} else if txt != "" {
+				if dot := strings.IndexByte(txt, '.'); dot > 0 {
+					recordName(txt[:dot])
+				} else {
+					recordName(txt)
+				}
 			}
 		}
 	}

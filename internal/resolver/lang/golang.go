@@ -432,7 +432,7 @@ func (r *GoResolver) resolveOneCall(
 	// 1. Direct / non-method function call: foo(...)
 	if !call.IsMethodCall || call.ReceiverName == "" {
 		// Tier 2: same-file function definition
-		if targetNode, ok := FindSameFileFuncUID(rc, file, call.CalleeName, ""); ok {
+		if targetNode, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
 			return &resolver.ResolvedCall{
 				CallerUID:   callerUID,
 				CallerQName: call.CallerQName,
@@ -804,7 +804,7 @@ func resolveGoReceiverMethod(
 
 		// 1. Check same-file methods first when same package.
 		if file != nil && (cur.pkg == "" || cur.pkg == pkgScope) {
-			if n, found := FindSameFileFuncUID(rc, file, methodName, cur.typ); found {
+			if n, found := FindSameFileFuncUID(rc, file, "", methodName, cur.typ); found {
 				return n, cur.via, true
 			}
 		}

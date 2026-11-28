@@ -444,13 +444,13 @@ func (r *PythonResolver) resolveOneCall(
 			}
 		}
 
-		// Same-file top-level function.
-		if target, ok := FindSameFileFuncUID(rc, file, call.CalleeName, ""); ok {
+		// Same-file lexically in-scope function.
+		if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
 			return makePythonResolvedCall(callerUID, call, target, resolver.TierLocal, "local function: "+target.QName, modScope), nil
 		}
 
-		// Same-file class instantiation: `MyClass(...)` or `cls(...)` inside classmethod.
-		if enclosingClass.Name != "" && call.CalleeName == "cls" {
+		// Same-file class instantiation: `MyClass(...)` or un-rebound `@classmethod`/`__new__` `cls(...)`.
+		if isImplicitPythonClassmethodCls(file, enclosingClass, call.CallerQName, types) && call.CalleeName == "cls" {
 			clsPkg := pkgOrDefault(PackageScopePrefix(enclosingClass.QName), modScope)
 			if target, okInit := resolvePythonConstructorTarget(rc, clsPkg, enclosingClass.Name, localClassesByName, bindings, modScope); okInit {
 				return makePythonResolvedCall(callerUID, call, target, resolver.TierSelf, "cls() constructor: "+target.QName, clsPkg), nil
@@ -1578,6 +1578,95 @@ func makePythonResolvedCall(callerUID graph.UID, call parser.ParsedCall, target 
 
 func isPythonSuperReceiver(recv string) bool {
 	return recv == "super()" || strings.HasPrefix(recv, "super(")
+}
+
+func isImplicitPythonClassmethodCls(
+	file *parser.ParsedFile,
+	enclosingClass parser.ParsedClass,
+	callerQName string,
+	types map[string]resolver.TypeInfo,
+) bool {
+	if file == nil || enclosingClass.Name == "" || enclosingClass.QName == "" {
+		return false
+	}
+	prefix := enclosingClass.QName + "::"
+	if !strings.HasPrefix(callerQName, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(callerQName, prefix)
+	methodName, _, _ := strings.Cut(rest, "::")
+	if methodName == "" {
+		return false
+	}
+	methodQName := prefix + methodName
+
+	var methodFn *parser.ParsedFunction
+	for i := range file.Functions {
+		if file.Functions[i].QName == methodQName {
+			methodFn = &file.Functions[i]
+			break
+		}
+	}
+	if methodFn == nil || !methodFn.IsMethod || len(methodFn.Params) == 0 {
+		return false
+	}
+	if strings.TrimSpace(methodFn.Params[0].Name) != "cls" {
+		return false
+	}
+	if methodFn.Name != "__new__" && !hasPythonClassmethodDecorator(methodFn.Decorators) {
+		return false
+	}
+
+	// Reject when `cls` is reassigned, imported locally, shadowed by a nested parameter,
+	// or overridden in inferred types in any enclosing function scope down to callerQName.
+	// Note that InferTypes seeds `cls` with OriginParameter=enclosingClass.Name on every method.
+	for scope := callerQName; scope != "" && strings.HasPrefix(scope, methodQName); {
+		if info, rebound := resolver.LookupFlat(types, scope, "cls"); rebound {
+			if info.Origin != resolver.OriginParameter || resolver.StripTypeDecorations(info.Name) != enclosingClass.Name {
+				return false
+			}
+		}
+		for _, lv := range file.LocalVars {
+			if lv.ScopeQName == scope && lv.Name == "cls" {
+				return false
+			}
+		}
+		if scope != methodQName {
+			for i := range file.Functions {
+				if file.Functions[i].QName != scope {
+					continue
+				}
+				for _, p := range file.Functions[i].Params {
+					if strings.TrimSpace(p.Name) == "cls" {
+						return false
+					}
+				}
+			}
+		}
+		if scope == methodQName {
+			break
+		}
+		idx := strings.LastIndex(scope, "::")
+		if idx <= 0 {
+			break
+		}
+		scope = scope[:idx]
+	}
+	return true
+}
+
+func hasPythonClassmethodDecorator(decs []string) bool {
+	for _, d := range decs {
+		clean := strings.TrimSpace(d)
+		if idx := strings.IndexByte(clean, '('); idx >= 0 {
+			clean = clean[:idx]
+		}
+		if clean == "classmethod" || strings.HasSuffix(clean, ".classmethod") ||
+			clean == "abstractclassmethod" || strings.HasSuffix(clean, ".abstractclassmethod") {
+			return true
+		}
+	}
+	return false
 }
 
 func isExternalPythonPackage(pkg string, b *pyBindings) bool {
