@@ -72,7 +72,19 @@ AI coding agents struggle on real codebases for three reasons:
 
 ## 30-Second Quickstart
 
-### 1. Install
+### 1. Install (No Go Required)
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.sh | sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.ps1 | iex
+```
+
+**Go toolchain (`Go 1.25+`) or [GitHub Releases](https://github.com/roshankumar0036singh/gographctx/releases):**
 ```bash
 go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
 ```
@@ -87,7 +99,7 @@ gographctx index ./your-repo
 gographctx stats ./your-repo
 
 # Run an impact analysis query directly from CLI
-gographctx query get_impact pkg::Service::Handle ./your-repo
+gographctx query get_impact pkg::Service::Handle --path ./your-repo
 ```
 
 ### 3. Connect Your AI Coding Agent (MCP)
@@ -188,6 +200,14 @@ Full JSON schemas and envelope examples are documented in [docs/mcp-tools.md](do
 - **[Language Support Matrix](docs/languages.md)** — Go, Python, TypeScript/TSX, JavaScript/JSX, Rust, and Java AST + resolution capabilities
 - **[Benchmarks & SCIP Validation](docs/benchmarks.md)** — Reproducible benchmark methodology and multi-tool comparison suite
 - **[Contributing Guide](CONTRIBUTING.md)** · **[Security Policy](SECURITY.md)** · **[Code of Conduct](CODE_OF_CONDUCT.md)** · **[MIT License](LICENSE)**
+
+---
+
+## Roadmap (`v0.2`)
+
+- Package manager distribution (Homebrew tap formula, Scoop manifest, container image)
+- Expanded Python/TS/Rust framework idioms and cross-package trait/protocol resolution
+- Multi-repository workspace graph linking and richer CLI query presets
 
 ---
 

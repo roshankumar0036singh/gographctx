@@ -1,5 +1,24 @@
 # CLI, Configuration & IDE Integration Guide
 
+## Installation
+
+### Prebuilt Static Binary (No Go Required)
+* **macOS / Linux:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.sh | sh
+  ```
+* **Windows (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.ps1 | iex
+  ```
+* **Direct Downloads:** Prebuilt archives and SHA256 `checksums.txt` are published on [GitHub Releases](https://github.com/roshankumar0036singh/gographctx/releases).
+* **Via Go (`Go 1.25+`):**
+  ```bash
+  go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
+  ```
+
+---
+
 ## CLI Commands
 
 ```text
@@ -11,9 +30,12 @@ gographctx <command> [flags] [args]
 | `gographctx index <path>` | Discover, parse, resolve, and persist `.ggctx/index.ggctx` + `manifest.json` |
 | `gographctx serve [path]` | Load (or build) the index and start the MCP JSON-RPC stdio server |
 | `gographctx watch [path]` | Watch filesystem changes incrementally while serving MCP over stdio (or `--no-mcp` headless) |
-| `gographctx query <tool> [args]` | Execute any of the 7 MCP tools from the CLI (`--format json` or `text`) |
+| `gographctx query <tool> [symbol-or-file] --path <repo>` | Execute any of the 7 MCP tools from the CLI (`--format json` or `text`) |
 | `gographctx stats <path>` | Read repository graph & resolution stats directly from `.ggctx/index.ggctx` |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
+
+### Query Flags
+In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--limit <n>`, `--depth <n>` (`get_impact`), and `--args '<json>'`.
 
 ### Common Flags
 
