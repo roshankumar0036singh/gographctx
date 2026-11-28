@@ -64,13 +64,14 @@
 ## 30 秒快速上手
 
 ```bash
-# 安装单个静态二进制文件
-go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
+# 安装单个静态二进制文件（无需 Go 环境）
+curl -fsSL https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.sh | sh
+# 或通过 Go 1.25+ 安装：go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
 
 # 索引代码库并查询调用影响面
 gographctx index ./your-repo
 gographctx stats ./your-repo
-gographctx query get_impact pkg::Service::Handle ./your-repo
+gographctx query get_impact pkg::Service::Handle --path ./your-repo
 ```
 
 ### 在 Claude Code / Cursor 中接入 MCP

@@ -64,11 +64,12 @@
 ## Inicio Rápido
 
 ```bash
-go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
+curl -fsSL https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.sh | sh
+# o con Go 1.25+: go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
 
 gographctx index ./your-repo
 gographctx stats ./your-repo
-gographctx query get_impact pkg::Service::Handle ./your-repo
+gographctx query get_impact pkg::Service::Handle --path ./your-repo
 ```
 
 ```bash

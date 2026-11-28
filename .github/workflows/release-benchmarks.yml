@@ -54,7 +54,7 @@ jobs:
         run: |
           mkdir -p artifacts
           VER="${GITHUB_REF_NAME:-dev}"
-          go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o artifacts/gographctx ./cmd/gographctx
+          go build -trimpath -ldflags="-s -w -X main.Version=${VER}" -o artifacts/gographctx ./cmd/gographctx
           go build -trimpath -ldflags="-s -w" -o artifacts/ggctx-bench ./cmd/ggctx-bench
 
       - name: Run Go micro-benchmarks (-count=5)
