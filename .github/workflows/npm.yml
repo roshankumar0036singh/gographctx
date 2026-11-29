@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build scoped npm packages
+      - name: Build scoped npm package
         run: |
           TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
           python3 scripts/build_npm_packages.py \
@@ -46,21 +46,13 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          publish_if_missing() {
-            local dir="$1"
-            local name version
-            name=$(node -p "require('./' + '$dir' + '/package.json').name")
-            version=$(node -p "require('./' + '$dir' + '/package.json').version")
-            if npm view "${name}@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
-              echo "Skipping ${name}@${version} (already published)"
-            else
-              npm publish "$dir"
-            fi
-          }
-          for dir in dist/npm-gh/gographctx-*; do
-            publish_if_missing "$dir"
-          done
-          publish_if_missing dist/npm-gh/main
+          NAME=$(node -p "require('./dist/npm-gh/package.json').name")
+          VERSION=$(node -p "require('./dist/npm-gh/package.json').version")
+          if npm view "${NAME}@${VERSION}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "Skipping ${NAME}@${VERSION} (already published)"
+          else
+            npm publish dist/npm-gh
+          fi
 
   publish-npmjs:
     name: Publish to npmjs.org
@@ -83,7 +75,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build unscoped npm packages
+      - name: Build npm package
         run: |
           TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
           python3 scripts/build_npm_packages.py \
@@ -98,19 +90,10 @@ jobs:
             echo "NPM_TOKEN secret is not set; skipping npmjs.org publish."
             exit 0
           fi
-          publish_if_missing() {
-            local dir="$1"
-            local name version
-            name=$(node -p "require('./' + '$dir' + '/package.json').name")
-            version=$(node -p "require('./' + '$dir' + '/package.json').version")
-            if npm view "${name}@${version}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
-              echo "Skipping ${name}@${version} (already published)"
-            else
-              npm publish "$dir" --access public --provenance
-              sleep 5
-            fi
-          }
-          for dir in dist/npm-public/gographctx-*; do
-            publish_if_missing "$dir"
-          done
-          publish_if_missing dist/npm-public/main
+          NAME=$(node -p "require('./dist/npm-public/package.json').name")
+          VERSION=$(node -p "require('./dist/npm-public/package.json').version")
+          if npm view "${NAME}@${VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "Skipping ${NAME}@${VERSION} (already published)"
+          else
+            npm publish dist/npm-public --access public --provenance
+          fi
