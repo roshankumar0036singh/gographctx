@@ -51,7 +51,7 @@ jobs:
           if npm view "${NAME}@${VERSION}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
             echo "Skipping ${NAME}@${VERSION} (already published)"
           else
-            npm publish dist/npm-gh
+            npm publish ./dist/npm-gh
           fi
 
   publish-npmjs:
@@ -95,5 +95,5 @@ jobs:
           if npm view "${NAME}@${VERSION}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
             echo "Skipping ${NAME}@${VERSION} (already published)"
           else
-            npm publish dist/npm-public --access public --provenance
+            npm publish ./dist/npm-public --access public --provenance
           fi
