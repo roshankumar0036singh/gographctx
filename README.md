@@ -217,3 +217,5 @@ Full JSON schemas and envelope examples are documented in [docs/mcp-tools.md](do
 Contributions of all sizes are welcome! Check [CONTRIBUTING.md](CONTRIBUTING.md) to set up your local environment, add new language resolvers, or run `make bench-suite`.
 
 If GoGraphCtx saves tokens and time for your AI coding workflow, please consider giving the repository a **Star**!
+
+<!-- mcp-name: io.github.roshankumar0036singh/gographctx -->

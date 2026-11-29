@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.roshankumar0036singh/gographctx",
+  "title": "GoGraphCtx",
+  "description": "AST call graph & blast radius intelligence MCP server for Python, TypeScript, and Go.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/roshankumar0036singh/gographctx",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/roshankumar0036singh/gographctx/releases/download/v0.1.0/gographctx_0.1.0_linux_amd64.mcpb",
+      "fileSha256": "f0d562cddfd3ef05f63daceeff6bbd560c68d65429cef29d8641daeac0fc6652",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
