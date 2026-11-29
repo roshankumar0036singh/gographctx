@@ -46,10 +46,21 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          publish_if_missing() {
+            local dir="$1"
+            local name version
+            name=$(node -p "require('./' + '$dir' + '/package.json').name")
+            version=$(node -p "require('./' + '$dir' + '/package.json').version")
+            if npm view "${name}@${version}" version --registry https://npm.pkg.github.com >/dev/null 2>&1; then
+              echo "Skipping ${name}@${version} (already published)"
+            else
+              npm publish "$dir"
+            fi
+          }
           for dir in dist/npm-gh/gographctx-*; do
-            npm publish "$dir"
+            publish_if_missing "$dir"
           done
-          npm publish dist/npm-gh/main
+          publish_if_missing dist/npm-gh/main
 
   publish-npmjs:
     name: Publish to npmjs.org
@@ -87,7 +98,19 @@ jobs:
             echo "NPM_TOKEN secret is not set; skipping npmjs.org publish."
             exit 0
           fi
+          publish_if_missing() {
+            local dir="$1"
+            local name version
+            name=$(node -p "require('./' + '$dir' + '/package.json').name")
+            version=$(node -p "require('./' + '$dir' + '/package.json').version")
+            if npm view "${name}@${version}" version --registry https://registry.npmjs.org >/dev/null 2>&1; then
+              echo "Skipping ${name}@${version} (already published)"
+            else
+              npm publish "$dir" --access public --provenance
+              sleep 5
+            fi
+          }
           for dir in dist/npm-public/gographctx-*; do
-            npm publish "$dir" --access public --provenance
+            publish_if_missing "$dir"
           done
-          npm publish dist/npm-public/main --access public --provenance
+          publish_if_missing dist/npm-public/main
