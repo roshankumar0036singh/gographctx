@@ -80,7 +80,8 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
           python3 scripts/build_npm_packages.py \
             --version "$TAG" \
-            --out-dir dist/npm-public
+            --out-dir dist/npm-public \
+            --scope "@gograph"
 
       - name: Publish to npmjs.org
         env:
