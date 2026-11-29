@@ -21,15 +21,15 @@ var (
 )
 
 const (
-	defaultToolLimit       = 50
-	maxToolLimit           = 200
-	defaultMaxDepth        = 3
-	maxImpactMaxDepth      = 10
-	defaultHierarchyDepth  = 5
-	defaultTracePathDepth  = 6
-	maxTracePathDepth      = 12
-	defaultTracePathLimit  = 5
-	maxTracePathLimit      = 20
+	defaultToolLimit      = 50
+	maxToolLimit          = 200
+	defaultMaxDepth       = 3
+	maxImpactMaxDepth     = 10
+	defaultHierarchyDepth = 5
+	defaultTracePathDepth = 6
+	maxTracePathDepth     = 12
+	defaultTracePathLimit = 5
+	maxTracePathLimit     = 20
 )
 
 // Handler dispatches the GoGraphCtx MCP tools against a *graph.Graph and
