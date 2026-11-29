@@ -1296,3 +1296,20 @@ func (r *RustResolver) ResolveLinks(ctx context.Context, file *parser.ParsedFile
 
 	return DedupeResolvedLinks(links), nil
 }
+
+// ResolveReferences resolves non-call Rust symbol references (type uses, struct/enum
+// field accesses, struct literal fields, and static/const references).
+func (r *RustResolver) ResolveReferences(
+	ctx context.Context,
+	file *parser.ParsedFile,
+	rc *resolver.ResolutionContext,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) ([]resolver.ResolvedReference, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ResolveFileReferences(file, rc, imports, types), nil
+}

@@ -240,4 +240,75 @@ def endpoint(payload: str) -> str:
 	if strings.Contains(string(mixOverRaw), mixRepo) {
 		t.Fatalf("expected repo-relative paths only, found %q", mixRepo)
 	}
+
+	// Scenario 6: End-to-end Go pipeline -> get_hierarchy, trace_path, find_references (types, fields, variables)
+	refRepo := writeProjectFiles(t, map[string]string{
+		"go.mod": "module github.com/acme/refdemo\n\ngo 1.22\n",
+		"store/store.go": `package store
+
+var DefaultRetries = 3
+
+type Reader interface {
+	Load(id string) *Order
+}
+
+type Order struct {
+	ID string
+}
+
+type MemStore struct{}
+
+func NewMemStore() *MemStore { return &MemStore{} }
+
+func (m *MemStore) Load(id string) *Order {
+	return &Order{ID: id}
+}
+`,
+		"app/main.go": `package main
+
+import "github.com/acme/refdemo/store"
+
+func Run(r store.Reader) string {
+	o := r.Load("42")
+	_ = store.DefaultRetries
+	return o.ID
+}
+
+func Boot() string {
+	s := store.NewMemStore()
+	return Run(s)
+}
+`,
+	})
+	refResps := runMCPStdioSession(t, refRepo, "refdemo-go", nil, []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_hierarchy","arguments":{"symbol":"store::Reader::Load"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"trace_path","arguments":{"from_symbol":"app::Boot","to_symbol":"store::Reader::Load","include_likely":true}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"find_references","arguments":{"symbol":"store::Order","kind_filter":"types"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"find_references","arguments":{"symbol":"store::Order::ID","kind_filter":"fields"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"find_references","arguments":{"symbol":"store::DefaultRetries","kind_filter":"references"}}}`,
+	})
+	if len(refResps) != 6 {
+		t.Fatalf("expected 6 Scenario 6 MCP responses, got %d", len(refResps))
+	}
+	hierRaw, hierFmt := extractFormattedResponse(t, refResps[1])
+	if hierFmt.Returned < 1 || !strings.Contains(string(hierRaw), `"store::MemStore::Load"`) {
+		t.Fatalf("expected store::MemStore::Load implementing Reader::Load in get_hierarchy: %s", hierRaw)
+	}
+	pathRaw, _ := extractFormattedResponse(t, refResps[2])
+	if !strings.Contains(string(pathRaw), `"reachable":true`) || !strings.Contains(string(pathRaw), `"app::Run"`) {
+		t.Fatalf("expected Boot -> Run -> Reader::Load path in trace_path: %s", pathRaw)
+	}
+	orderRefsRaw, orderRefsFmt := extractFormattedResponse(t, refResps[3])
+	if orderRefsFmt.Returned < 2 || !strings.Contains(string(orderRefsRaw), `"store::MemStore::Load"`) {
+		t.Fatalf("expected type references to store::Order, got: %s", orderRefsRaw)
+	}
+	fieldRefsRaw, fieldRefsFmt := extractFormattedResponse(t, refResps[4])
+	if fieldRefsFmt.Returned < 2 || !strings.Contains(string(fieldRefsRaw), `"app::Run"`) || !strings.Contains(string(fieldRefsRaw), `"store::MemStore::Load"`) {
+		t.Fatalf("expected field references to store::Order::ID from Run and MemStore::Load, got: %s", fieldRefsRaw)
+	}
+	varRefsRaw, varRefsFmt := extractFormattedResponse(t, refResps[5])
+	if varRefsFmt.Returned < 1 || !strings.Contains(string(varRefsRaw), `"app::Run"`) {
+		t.Fatalf("expected variable reference to store::DefaultRetries from app::Run, got: %s", varRefsRaw)
+	}
 }

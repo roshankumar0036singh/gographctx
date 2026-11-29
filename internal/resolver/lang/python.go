@@ -1833,3 +1833,20 @@ func resolvePythonDecoratorTarget(rc *resolver.ResolutionContext, modScope strin
 	}
 	return graph.Node{}, 0, false
 }
+
+// ResolveReferences resolves non-call Python symbol references (type annotations,
+// attribute reads/writes, and module variable/callable value references).
+func (r *PythonResolver) ResolveReferences(
+	ctx context.Context,
+	file *parser.ParsedFile,
+	rc *resolver.ResolutionContext,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) ([]resolver.ResolvedReference, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ResolveFileReferences(file, rc, imports, types), nil
+}

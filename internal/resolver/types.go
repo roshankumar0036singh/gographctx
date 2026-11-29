@@ -402,7 +402,7 @@ func inferLocalVarType(
 	}
 
 	if lv.InitCallee != "" {
-		if retType, found := resolveCallReturnType(file, lv, tm, rc, fnReturnsByName, fnReturnsByQName); found {
+		if retType, retPkg, found := resolveCallReturnType(file, lv, tm, rc, fnReturnsByName, fnReturnsByQName); found {
 			part := PickReturnElement(retType, lv.ResultIndex)
 			elemType := ExtractContainerElementType(part)
 			base := StripTypeDecorations(part)
@@ -411,10 +411,19 @@ func inferLocalVarType(
 				elemType = ExtractContainerElementType(elemType)
 			}
 			if isUsefulInferredType(base) {
+				pkg := file.Package
+				if retPkg != "" && !strings.ContainsAny(base, ".:") {
+					pkg = retPkg
+				}
+				qname := ""
+				if pkg != "" && !strings.ContainsAny(base, ".:") {
+					qname = pkg + "::" + base
+				}
 				return TypeInfo{
 					Name:        base,
+					QName:       qname,
 					ElementType: elemType,
-					Package:     file.Package,
+					Package:     pkg,
 					Origin:      OriginReturnType,
 					Confidence:  0.88,
 					Line:        lv.Line,
@@ -559,50 +568,61 @@ func resolveCallReturnType(
 	rc *ResolutionContext,
 	fnReturnsByName map[string]string,
 	fnReturnsByQName map[string]string,
-) (string, bool) {
+) (string, string, bool) {
 	if lv.InitReceiver != "" {
 		if recvInfo, ok := tm.LookupReceiver(lv.ScopeQName, lv.InitReceiver); ok {
+			recvShort := recvInfo.Name
+			if idx := strings.LastIndexByte(recvShort, '.'); idx >= 0 {
+				recvShort = recvShort[idx+1:]
+			} else if idx := strings.LastIndex(recvShort, "::"); idx >= 0 {
+				recvShort = recvShort[idx+2:]
+			}
 			if ret, ok := fnReturnsByName[recvInfo.Name+"::"+lv.InitCallee]; ok {
-				return ret, true
+				return ret, "", true
+			}
+			if ret, ok := fnReturnsByName[recvShort+"::"+lv.InitCallee]; ok {
+				return ret, "", true
 			}
 			if nodes := rc.LookupByName(lv.InitCallee); len(nodes) > 0 {
-				var matchedRet string
+				var matchedRet, matchedPkg string
 				for _, n := range nodes {
-					if n.Kind == graph.KindFunction && StripTypeDecorations(n.Receiver) == recvInfo.Name && n.ReturnType != "" {
-						if recvInfo.Package != "" {
-							if nPkg, _, okPkg := strings.Cut(n.QName, "::"); okPkg && nPkg == recvInfo.Package {
-								return n.ReturnType, true
-							}
+					strippedRecv := StripTypeDecorations(n.Receiver)
+					if n.Kind == graph.KindFunction && (strippedRecv == recvInfo.Name || strippedRecv == recvShort) && n.ReturnType != "" {
+						nPkg, _, okPkg := strings.Cut(n.QName, "::")
+						if recvInfo.Package != "" && okPkg && nPkg == recvInfo.Package {
+							return n.ReturnType, nPkg, true
 						}
 						if matchedRet == "" {
 							matchedRet = n.ReturnType
+							matchedPkg = nPkg
 						} else if matchedRet != n.ReturnType {
 							matchedRet = ""
+							matchedPkg = ""
 							break
 						}
 					}
 				}
 				if matchedRet != "" {
-					return matchedRet, true
+					return matchedRet, matchedPkg, true
 				}
 			}
 		}
 		// Qualified package/static call such as Service.from_env() or pkg.NewClient().
 		if ret, ok := fnReturnsByName[lv.InitReceiver+"::"+lv.InitCallee]; ok {
-			return ret, true
+			return ret, "", true
 		}
 	}
 
 	if ret, ok := fnReturnsByName[lv.InitCallee]; ok {
-		return ret, true
+		return ret, "", true
 	}
 	if ret, ok := fnReturnsByQName[lv.InitCallee]; ok {
-		return ret, true
+		return ret, "", true
 	}
 	if nodes := rc.LookupByName(lv.InitCallee); len(nodes) > 0 {
 		// Prefer functions inside the current file package; allow unique non-generic global
 		// function names across packages when unambiguous (and let language resolvers handle imports).
-		var pkgRet, globalRet string
+		var pkgRet, pkgScope, globalRet, globalScope string
 		pkgMatchCount, globalMatchCount := 0, 0
 		for _, n := range nodes {
 			if n.Kind != graph.KindFunction || n.ReturnType == "" {
@@ -612,28 +632,32 @@ func resolveCallReturnType(
 			if file != nil && file.Package != "" && nPkg == file.Package {
 				if pkgMatchCount == 0 {
 					pkgRet = n.ReturnType
+					pkgScope = nPkg
 				} else if pkgRet != n.ReturnType {
 					pkgRet = ""
+					pkgScope = ""
 					break
 				}
 				pkgMatchCount++
 			} else {
 				if globalMatchCount == 0 {
 					globalRet = n.ReturnType
+					globalScope = nPkg
 				} else if globalRet != n.ReturnType {
 					globalRet = ""
+					globalScope = ""
 				}
 				globalMatchCount++
 			}
 		}
 		if pkgMatchCount > 0 && pkgRet != "" {
-			return pkgRet, true
+			return pkgRet, pkgScope, true
 		}
 		if globalMatchCount == 1 && globalRet != "" && !isCommonMethodOrFuncName(lv.InitCallee) {
-			return globalRet, true
+			return globalRet, globalScope, true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 func promoteSelfOrThisAttribute(tm *TypeMap, lv parser.ParsedLocalVar, info TypeInfo) {

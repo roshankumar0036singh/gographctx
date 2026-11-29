@@ -21,13 +21,18 @@ var (
 )
 
 const (
-	defaultToolLimit  = 50
-	maxToolLimit      = 200
-	defaultMaxDepth   = 3
-	maxImpactMaxDepth = 10
+	defaultToolLimit       = 50
+	maxToolLimit           = 200
+	defaultMaxDepth        = 3
+	maxImpactMaxDepth      = 10
+	defaultHierarchyDepth  = 5
+	defaultTracePathDepth  = 6
+	maxTracePathDepth      = 12
+	defaultTracePathLimit  = 5
+	maxTracePathLimit      = 20
 )
 
-// Handler dispatches the 7 GoGraphCtx MCP tools against a *graph.Graph and
+// Handler dispatches the GoGraphCtx MCP tools against a *graph.Graph and
 // formats responses through *Formatter.
 type Handler struct {
 	graph     *graph.Graph
@@ -113,6 +118,47 @@ type UnresolvedHints struct {
 	Samples []UnresolvedSiteSample `json:"samples,omitempty"`
 }
 
+// HierarchyItemSummary summarizes one ancestor or descendant type in get_hierarchy.
+type HierarchyItemSummary struct {
+	Symbol          SymbolSummary `json:"symbol"`
+	Depth           int           `json:"depth"`
+	Relation        string        `json:"relation"`
+	Tier            string        `json:"tier"`
+	Confidence      float32       `json:"confidence"`
+	ConfidenceLabel string        `json:"confidence_label"`
+	Direct          bool          `json:"direct"`
+}
+
+// MethodOverrideSummary summarizes an overridden/interface or implementing method in get_hierarchy.
+type MethodOverrideSummary struct {
+	Method    SymbolSummary `json:"method"`
+	OwnerType SymbolSummary `json:"owner_type"`
+	Depth     int           `json:"depth"`
+	Relation  string        `json:"relation"`
+}
+
+// PathHopSummary summarizes one hop in trace_path.
+type PathHopSummary struct {
+	From            SymbolSummary       `json:"from"`
+	To              SymbolSummary       `json:"to"`
+	EdgeKind        string              `json:"edge_kind"`
+	Tier            string              `json:"tier"`
+	Confidence      float32             `json:"confidence"`
+	ConfidenceLabel string              `json:"confidence_label"`
+	Reason          string              `json:"reason,omitempty"`
+	Sites           []graph.CallSiteRef `json:"sites,omitempty"`
+}
+
+// TracedPathSummary summarizes one complete source->target path in trace_path.
+type TracedPathSummary struct {
+	Length          int              `json:"length"`
+	EffectiveTier   string           `json:"effective_tier"`
+	Confidence      float32          `json:"confidence"`
+	ConfidenceLabel string           `json:"confidence_label"`
+	Certain         bool             `json:"certain"`
+	Hops            []PathHopSummary `json:"hops"`
+}
+
 // HandleCall validates rawArgs, executes toolName against the graph, and returns
 // token-budget-enforced JSON bytes.
 func (h *Handler) HandleCall(ctx context.Context, toolName string, rawArgs json.RawMessage) ([]byte, error) {
@@ -144,6 +190,12 @@ func (h *Handler) HandleCall(ctx context.Context, toolName string, rawArgs json.
 			payload, err = h.handleSearchCode(v, rawArgs)
 		case "repo_overview":
 			payload, err = h.handleRepoOverview(v, rawArgs)
+		case "get_hierarchy":
+			payload, err = h.handleGetHierarchy(v, rawArgs)
+		case "trace_path":
+			payload, err = h.handleTracePath(v, rawArgs)
+		case "find_references":
+			payload, err = h.handleFindReferences(v, rawArgs)
 		default:
 			err = fmt.Errorf("%w: %q", ErrUnknownTool, toolName)
 		}
@@ -740,7 +792,495 @@ func (h *Handler) handleRepoOverview(v *graph.ReadView, rawArgs json.RawMessage)
 	}, nil
 }
 
+func (h *Handler) handleGetHierarchy(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
+	var args struct {
+		Symbol    string `json:"symbol"`
+		File      string `json:"file"`
+		Direction string `json:"direction"`
+		MaxDepth  int    `json:"max_depth"`
+		Limit     int    `json:"limit"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return ToolPayload{}, err
+	}
+	if strings.TrimSpace(args.Symbol) == "" {
+		return ToolPayload{}, fmt.Errorf("%w: symbol is required", ErrInvalidArgs)
+	}
+
+	var dir graph.HierarchyDirection
+	switch strings.ToLower(strings.TrimSpace(args.Direction)) {
+	case "", "both":
+		dir = graph.HierarchyBoth
+	case "ancestors":
+		dir = graph.HierarchyAncestors
+	case "descendants":
+		dir = graph.HierarchyDescendants
+	default:
+		return ToolPayload{}, fmt.Errorf("%w: invalid direction %q (must be both, ancestors, or descendants)", ErrInvalidArgs, args.Direction)
+	}
+
+	depth := args.MaxDepth
+	if depth <= 0 {
+		depth = defaultHierarchyDepth
+	}
+	if depth > maxImpactMaxDepth {
+		depth = maxImpactMaxDepth
+	}
+	limit := clampLimit(args.Limit, defaultToolLimit, maxToolLimit)
+
+	target, candidates, err := h.resolveTargetNodeWithKinds(v, args.Symbol, args.File, []graph.NodeKind{
+		graph.KindInterface, graph.KindStruct, graph.KindClass, graph.KindEnum, graph.KindTypeAlias, graph.KindFunction,
+	})
+	if err != nil {
+		return ToolPayload{}, err
+	}
+	if len(candidates) > 1 {
+		return h.buildAmbiguousPayload(args.Symbol, candidates), nil
+	}
+	if target.UID.IsZero() {
+		return ToolPayload{
+			Summary: fmt.Sprintf("Symbol %q not found", args.Symbol),
+			BuildEnvelope: func(_ int) (int, any) {
+				return 0, map[string]any{"found": false, "symbol": args.Symbol}
+			},
+		}, nil
+	}
+
+	hr := v.Hierarchy(target.UID, graph.HierarchyOptions{
+		Direction: dir,
+		MaxDepth:  depth,
+	})
+
+	toEntry := func(e graph.HierarchyEntry) HierarchyItemSummary {
+		return HierarchyItemSummary{
+			Symbol:          h.toSymbolSummary(e.Node),
+			Depth:           e.Depth,
+			Relation:        e.Relation.String(),
+			Tier:            e.Tier.String(),
+			Confidence:      e.Tier.Confidence(),
+			ConfidenceLabel: e.Tier.Label(),
+			Direct:          e.Direct,
+		}
+	}
+	toOverride := func(m graph.MethodOverrideEntry) MethodOverrideSummary {
+		return MethodOverrideSummary{
+			Method:    h.toSymbolSummary(m.Method),
+			OwnerType: h.toSymbolSummary(m.OwnerType),
+			Depth:     m.Depth,
+			Relation:  m.Relation.String(),
+		}
+	}
+
+	ancestors := make([]HierarchyItemSummary, 0, len(hr.Ancestors))
+	descendants := make([]HierarchyItemSummary, 0, len(hr.Descendants))
+	overrides := make([]MethodOverrideSummary, 0, len(hr.Overrides))
+	impls := make([]MethodOverrideSummary, 0, len(hr.Implementations))
+	var tiers []graph.ResolutionTier
+
+	for _, a := range hr.Ancestors {
+		ancestors = append(ancestors, toEntry(a))
+		tiers = append(tiers, a.Tier)
+	}
+	for _, d := range hr.Descendants {
+		descendants = append(descendants, toEntry(d))
+		tiers = append(tiers, d.Tier)
+	}
+	for _, o := range hr.Overrides {
+		overrides = append(overrides, toOverride(o))
+	}
+	for _, im := range hr.Implementations {
+		impls = append(impls, toOverride(im))
+	}
+
+	totalItems := len(ancestors) + len(descendants)
+	if hr.IsMethod {
+		totalItems = len(overrides) + len(impls) + len(ancestors) + len(descendants)
+	}
+
+	preTruncated := false
+	capList := func(n int) (int, int, int, int) {
+		rem := min(n, limit)
+		aN := min(len(ancestors), rem)
+		rem -= aN
+		dN := min(len(descendants), rem)
+		rem -= dN
+		oN := min(len(overrides), rem)
+		rem -= oN
+		iN := min(len(impls), rem)
+		return aN, dN, oN, iN
+	}
+	maxItems := min(totalItems, limit)
+	if totalItems > limit {
+		preTruncated = true
+	}
+
+	targetSummary := h.toSymbolSummary(target)
+	var ownerSummary *SymbolSummary
+	if hr.OwnerType != nil {
+		os := h.toSymbolSummary(*hr.OwnerType)
+		ownerSummary = &os
+	}
+
+	summary := fmt.Sprintf("Hierarchy for %s: %d ancestor(s), %d descendant(s)", target.QName, len(ancestors), len(descendants))
+	if hr.IsMethod {
+		summary = fmt.Sprintf("Method hierarchy for %s: %d override(s)/interface method(s), %d implementation(s)", target.QName, len(overrides), len(impls))
+	}
+
+	return ToolPayload{
+		Summary:      summary,
+		Total:        totalItems,
+		MaxItems:     maxItems,
+		PreTruncated: preTruncated,
+		ItemTiers:    tiers,
+		BuildEnvelope: func(n int) (int, any) {
+			aN, dN, oN, iN := capList(n)
+			env := map[string]any{
+				"found":       true,
+				"target":      targetSummary,
+				"is_method":   hr.IsMethod,
+				"ancestors":   ancestors[:aN],
+				"descendants": descendants[:dN],
+			}
+			if ownerSummary != nil {
+				env["owner_type"] = ownerSummary
+			}
+			if hr.IsMethod {
+				env["overrides"] = overrides[:oN]
+				env["implementations"] = impls[:iN]
+			}
+			return aN + dN + oN + iN, env
+		},
+	}, nil
+}
+
+func (h *Handler) handleTracePath(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
+	var args struct {
+		FromSymbol    string `json:"from_symbol"`
+		ToSymbol      string `json:"to_symbol"`
+		FromFile      string `json:"from_file"`
+		ToFile        string `json:"to_file"`
+		MaxDepth      int    `json:"max_depth"`
+		MaxPaths      int    `json:"max_paths"`
+		IncludeLikely *bool  `json:"include_likely"`
+		EdgeScope     string `json:"edge_scope"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return ToolPayload{}, err
+	}
+	if strings.TrimSpace(args.FromSymbol) == "" || strings.TrimSpace(args.ToSymbol) == "" {
+		return ToolPayload{}, fmt.Errorf("%w: from_symbol and to_symbol are required", ErrInvalidArgs)
+	}
+
+	depth := args.MaxDepth
+	if depth <= 0 {
+		depth = defaultTracePathDepth
+	}
+	if depth > maxTracePathDepth {
+		depth = maxTracePathDepth
+	}
+	maxPaths := clampLimit(args.MaxPaths, defaultTracePathLimit, maxTracePathLimit)
+	includeLikely := true
+	if args.IncludeLikely != nil {
+		includeLikely = *args.IncludeLikely
+	}
+	scope := graph.PathScopeCalls
+	switch strings.ToLower(strings.TrimSpace(args.EdgeScope)) {
+	case "", "calls":
+		scope = graph.PathScopeCalls
+	case "all":
+		scope = graph.PathScopeAll
+	default:
+		return ToolPayload{}, fmt.Errorf("%w: invalid edge_scope %q (must be calls or all)", ErrInvalidArgs, args.EdgeScope)
+	}
+
+	preferKinds := []graph.NodeKind{graph.KindFunction}
+	if scope == graph.PathScopeAll {
+		preferKinds = nil
+	}
+	srcNode, srcCands, err := h.resolveTargetNodeWithKinds(v, args.FromSymbol, args.FromFile, preferKinds)
+	if err != nil {
+		return ToolPayload{}, err
+	}
+	if len(srcCands) > 1 {
+		return h.buildAmbiguousPayload(args.FromSymbol, srcCands), nil
+	}
+	if srcNode.UID.IsZero() {
+		return ToolPayload{
+			Summary: fmt.Sprintf("Source symbol %q not found", args.FromSymbol),
+			BuildEnvelope: func(_ int) (int, any) {
+				return 0, map[string]any{"found": false, "missing": "from_symbol", "from_symbol": args.FromSymbol, "to_symbol": args.ToSymbol}
+			},
+		}, nil
+	}
+
+	tgtNode, tgtCands, err := h.resolveTargetNodeWithKinds(v, args.ToSymbol, args.ToFile, preferKinds)
+	if err != nil {
+		return ToolPayload{}, err
+	}
+	if len(tgtCands) > 1 {
+		return h.buildAmbiguousPayload(args.ToSymbol, tgtCands), nil
+	}
+	if tgtNode.UID.IsZero() {
+		return ToolPayload{
+			Summary: fmt.Sprintf("Target symbol %q not found", args.ToSymbol),
+			BuildEnvelope: func(_ int) (int, any) {
+				return 0, map[string]any{"found": false, "missing": "to_symbol", "from_symbol": args.FromSymbol, "to_symbol": args.ToSymbol}
+			},
+		}, nil
+	}
+
+	pr := v.FindPath(srcNode.UID, tgtNode.UID, graph.PathOptions{
+		MaxDepth:    depth,
+		MaxPaths:    maxPaths,
+		CertainOnly: !includeLikely,
+		Scope:       scope,
+	})
+
+	paths := make([]TracedPathSummary, 0, len(pr.Paths))
+	tiers := make([]graph.ResolutionTier, 0, len(pr.Paths))
+	for _, p := range pr.Paths {
+		hops := make([]PathHopSummary, len(p.Hops))
+		for i, hop := range p.Hops {
+			hops[i] = PathHopSummary{
+				From:            h.toSymbolSummary(hop.FromNode),
+				To:              h.toSymbolSummary(hop.ToNode),
+				EdgeKind:        hop.Edge.Kind.String(),
+				Tier:            hop.Edge.Tier.String(),
+				Confidence:      hop.Edge.Confidence(),
+				ConfidenceLabel: hop.Edge.ConfidenceLabel(),
+				Reason:          hop.Edge.Label,
+				Sites:           slices.Clone(hop.Edge.Sites),
+			}
+		}
+		paths = append(paths, TracedPathSummary{
+			Length:          p.Length,
+			EffectiveTier:   p.EffectiveTier.String(),
+			Confidence:      p.EffectiveTier.Confidence(),
+			ConfidenceLabel: p.EffectiveTier.Label(),
+			Certain:         p.Certain,
+			Hops:            hops,
+		})
+		tiers = append(tiers, p.EffectiveTier)
+	}
+
+	srcSummary := h.toSymbolSummary(srcNode)
+	tgtSummary := h.toSymbolSummary(tgtNode)
+	summary := fmt.Sprintf("Found %d path(s) from %s to %s within depth %d", len(paths), srcNode.QName, tgtNode.QName, depth)
+
+	return ToolPayload{
+		Summary:      summary,
+		Total:        len(paths),
+		MaxItems:     len(paths),
+		PreTruncated: pr.Truncated,
+		ItemTiers:    tiers,
+		BuildEnvelope: func(n int) (int, any) {
+			n = min(n, len(paths))
+			return n, map[string]any{
+				"found":     true,
+				"reachable": len(paths) > 0,
+				"source":    srcSummary,
+				"target":    tgtSummary,
+				"max_depth": depth,
+				"paths":     paths[:n],
+			}
+		},
+	}, nil
+}
+
+func (h *Handler) handleFindReferences(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
+	var args struct {
+		Symbol        string `json:"symbol"`
+		File          string `json:"file"`
+		KindFilter    string `json:"kind_filter"`
+		IncludeLikely *bool  `json:"include_likely"`
+		Limit         int    `json:"limit"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return ToolPayload{}, err
+	}
+	if strings.TrimSpace(args.Symbol) == "" {
+		return ToolPayload{}, fmt.Errorf("%w: symbol is required", ErrInvalidArgs)
+	}
+	filter := strings.ToLower(strings.TrimSpace(args.KindFilter))
+	switch filter {
+	case "", "all", "calls", "references", "types", "fields", "hierarchy":
+		if filter == "" {
+			filter = "all"
+		}
+	default:
+		return ToolPayload{}, fmt.Errorf("%w: invalid kind_filter %q", ErrInvalidArgs, args.KindFilter)
+	}
+	includeLikely := true
+	if args.IncludeLikely != nil {
+		includeLikely = *args.IncludeLikely
+	}
+	limit := clampLimit(args.Limit, defaultToolLimit, maxToolLimit)
+
+	target, candidates, err := h.resolveTargetNodeWithKinds(v, args.Symbol, args.File, nil)
+	if err != nil {
+		return ToolPayload{}, err
+	}
+	if len(candidates) > 1 {
+		return h.buildAmbiguousPayload(args.Symbol, candidates), nil
+	}
+	if target.UID.IsZero() {
+		return ToolPayload{
+			Summary: fmt.Sprintf("Symbol %q not found", args.Symbol),
+			BuildEnvelope: func(_ int) (int, any) {
+				return 0, map[string]any{"found": false, "symbol": args.Symbol}
+			},
+		}, nil
+	}
+
+	incoming := v.GetIncomingEdges(target.UID)
+	type matchedEdge struct {
+		summary CallEdgeSummary
+		tier    graph.ResolutionTier
+		kind    graph.EdgeKind
+		line    uint32
+		qname   string
+	}
+	var all []matchedEdge
+	byKindCount := make(map[string]int)
+
+	filterSites := func(sites []graph.CallSiteRef, wantFn func(string) bool) []graph.CallSiteRef {
+		var out []graph.CallSiteRef
+		for _, s := range sites {
+			if wantFn(s.Label) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+
+	for _, e := range incoming {
+		if e.Kind == graph.EdgeContains || e.Kind == graph.EdgeImports {
+			continue
+		}
+		if !includeLikely && !e.Tier.IsCertain() {
+			continue
+		}
+		sites := slices.Clone(e.Sites)
+		switch filter {
+		case "calls":
+			if !e.Kind.IsCall() {
+				continue
+			}
+		case "references":
+			if e.Kind != graph.EdgeReferences {
+				continue
+			}
+		case "types":
+			if e.Kind != graph.EdgeReferences {
+				continue
+			}
+			sites = filterSites(sites, func(lbl string) bool { return lbl == "type_use" })
+			if len(sites) == 0 {
+				continue
+			}
+		case "fields":
+			if e.Kind != graph.EdgeReferences {
+				continue
+			}
+			sites = filterSites(sites, func(lbl string) bool {
+				return lbl == "field_read" || lbl == "field_write" || lbl == "composite_field"
+			})
+			if len(sites) == 0 {
+				continue
+			}
+		case "hierarchy":
+			if e.Kind != graph.EdgeInherits && e.Kind != graph.EdgeImplements && e.Kind != graph.EdgeDecoratedBy {
+				continue
+			}
+		}
+
+		srcNode, ok := v.GetNode(e.Source)
+		if !ok {
+			continue
+		}
+		var firstLine uint32
+		if len(sites) > 0 {
+			firstLine = sites[0].Line
+		}
+		byKindCount[e.Kind.String()]++
+		all = append(all, matchedEdge{
+			summary: CallEdgeSummary{
+				Symbol:          h.toSymbolSummary(srcNode),
+				EdgeKind:        e.Kind.String(),
+				Tier:            e.Tier.String(),
+				Confidence:      e.Confidence(),
+				ConfidenceLabel: e.ConfidenceLabel(),
+				Reason:          e.Label,
+				Sites:           sites,
+			},
+			tier:  e.Tier,
+			kind:  e.Kind,
+			line:  firstLine,
+			qname: srcNode.QName,
+		})
+	}
+
+	slices.SortFunc(all, func(a, b matchedEdge) int {
+		if c := cmp.Compare(a.tier, b.tier); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.kind, b.kind); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.line, b.line); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.qname, b.qname)
+	})
+
+	total := len(all)
+	cappedCount := min(total, limit)
+	preTruncated := total > limit
+	items := make([]CallEdgeSummary, cappedCount)
+	tiers := make([]graph.ResolutionTier, cappedCount)
+	for i := 0; i < cappedCount; i++ {
+		items[i] = all[i].summary
+		tiers[i] = all[i].tier
+	}
+
+	targetSummary := h.toSymbolSummary(target)
+	var hints UnresolvedHints
+	if filter == "all" || filter == "calls" {
+		hints = h.collectUnresolvedHints(v, target)
+	}
+	summary := fmt.Sprintf("%d reference(s) to %s (filter=%s)", total, target.QName, filter)
+	if hints.Count > 0 {
+		summary = fmt.Sprintf("%s (%d unresolved call site(s) might match)", summary, hints.Count)
+	}
+
+	return ToolPayload{
+		Summary:      summary,
+		Total:        total,
+		MaxItems:     len(items),
+		PreTruncated: preTruncated,
+		ItemTiers:    tiers,
+		BuildEnvelope: func(n int) (int, any) {
+			n = min(n, len(items))
+			env := map[string]any{
+				"found":       true,
+				"target":      targetSummary,
+				"kind_filter": filter,
+				"by_kind":     byKindCount,
+				"references":  items[:n],
+			}
+			if hints.Count > 0 {
+				env["unresolved_hints"] = hints
+			}
+			return n, env
+		},
+	}, nil
+}
+
 func (h *Handler) resolveTargetNode(v *graph.ReadView, symbolRef, fileHint string) (graph.Node, []SymbolSummary, error) {
+	return h.resolveTargetNodeWithKinds(v, symbolRef, fileHint, []graph.NodeKind{graph.KindFunction})
+}
+
+func (h *Handler) resolveTargetNodeWithKinds(v *graph.ReadView, symbolRef, fileHint string, preferKinds []graph.NodeKind) (graph.Node, []SymbolSummary, error) {
 	ref := strings.TrimSpace(symbolRef)
 	relHint := h.formatter.StripRepoPath(fileHint)
 
@@ -773,15 +1313,17 @@ func (h *Handler) resolveTargetNode(v *graph.ReadView, symbolRef, fileHint strin
 		return matches[0], nil, nil
 	}
 
-	// Prefer KindFunction when overloaded/shadowed across kinds, still guarding multiple funcs.
-	var fnOnly []graph.Node
-	for _, m := range matches {
-		if m.Kind == graph.KindFunction {
-			fnOnly = append(fnOnly, m)
+	// Narrow using preferred kinds when overloaded/shadowed across symbol kinds.
+	if len(preferKinds) > 0 {
+		var preferred []graph.Node
+		for _, m := range matches {
+			if slices.Contains(preferKinds, m.Kind) {
+				preferred = append(preferred, m)
+			}
 		}
-	}
-	if len(fnOnly) == 1 {
-		return fnOnly[0], nil, nil
+		if len(preferred) == 1 {
+			return preferred[0], nil, nil
+		}
 	}
 
 	cands := make([]SymbolSummary, len(matches))

@@ -1790,3 +1790,20 @@ func resolveTSDecoratorTarget(rc *resolver.ResolutionContext, modScope string, b
 	}
 	return graph.Node{}, 0, false
 }
+
+// ResolveReferences resolves non-call TypeScript/TSX/JavaScript symbol references
+// (type annotations, member accesses, and module variable/callable references).
+func (r *TypeScriptResolver) ResolveReferences(
+	ctx context.Context,
+	file *parser.ParsedFile,
+	rc *resolver.ResolutionContext,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) ([]resolver.ResolvedReference, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ResolveFileReferences(file, rc, imports, types), nil
+}

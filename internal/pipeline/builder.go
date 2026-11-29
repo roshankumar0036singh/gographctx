@@ -365,48 +365,59 @@ func BuildResolvedFragment(pf *parser.ParsedFile, fr *resolver.FileResolution, v
 		}
 	}
 
-	// 2. Materialize CALLS / LIKELY_CALLS edges coalescing repeated sites per (Source, Target, Kind).
-	type callEdgeKey struct {
+	// 2. Materialize CALLS / LIKELY_CALLS and REFERENCES edges coalescing repeated sites per (Source, Target, Kind).
+	type siteEdgeKey struct {
 		src  graph.UID
 		tgt  graph.UID
 		kind graph.EdgeKind
 	}
-	callEdgeMap := make(map[callEdgeKey]*graph.Edge)
-	for _, rc := range fr.Resolved {
-		if err := rc.Validate(); err != nil {
-			continue
+	siteEdgeMap := make(map[siteEdgeKey]*graph.Edge)
+	addSiteEdge := func(src, tgt graph.UID, kind graph.EdgeKind, tier graph.ResolutionTier, label string, line uint32, col uint16, siteLabel string) {
+		if !hasEndpoint(src) || !hasEndpoint(tgt) {
+			return
 		}
-		if !hasEndpoint(rc.CallerUID) || !hasEndpoint(rc.TargetUID) {
-			continue
-		}
-		col := rc.Column
 		if col == 0 {
 			col = 1
 		}
 		site := graph.CallSiteRef{
-			Line:   rc.Line,
+			Line:   line,
 			Column: col,
-			Tier:   rc.Tier,
+			Tier:   tier,
+			Label:  siteLabel,
 		}
-		key := callEdgeKey{src: rc.CallerUID, tgt: rc.TargetUID, kind: rc.EdgeKind}
-		if existing, exists := callEdgeMap[key]; exists {
-			if rc.Tier < existing.Tier {
-				existing.Tier = rc.Tier
-				existing.Label = rc.Method
+		key := siteEdgeKey{src: src, tgt: tgt, kind: kind}
+		if existing, exists := siteEdgeMap[key]; exists {
+			if tier < existing.Tier {
+				existing.Tier = tier
+				existing.Label = label
 			}
 			existing.Sites = append(existing.Sites, site)
-			continue
+			return
 		}
-		callEdgeMap[key] = &graph.Edge{
-			Source: rc.CallerUID,
-			Target: rc.TargetUID,
-			Kind:   rc.EdgeKind,
-			Tier:   rc.Tier,
-			Label:  rc.Method,
+		siteEdgeMap[key] = &graph.Edge{
+			Source: src,
+			Target: tgt,
+			Kind:   kind,
+			Tier:   tier,
+			Label:  label,
 			Sites:  []graph.CallSiteRef{site},
 		}
 	}
-	for _, e := range callEdgeMap {
+
+	for _, rc := range fr.Resolved {
+		if err := rc.Validate(); err != nil {
+			continue
+		}
+		addSiteEdge(rc.CallerUID, rc.TargetUID, rc.EdgeKind, rc.Tier, rc.Method, rc.Line, rc.Column, "")
+	}
+	for _, rr := range fr.References {
+		if err := rr.Validate(); err != nil {
+			continue
+		}
+		addSiteEdge(rr.SourceUID, rr.TargetUID, graph.EdgeReferences, rr.Tier, rr.Method, rr.Line, rr.Column, rr.RefKind)
+	}
+
+	for _, e := range siteEdgeMap {
 		slices.SortFunc(e.Sites, func(a, b graph.CallSiteRef) int {
 			if c := cmp.Compare(a.Line, b.Line); c != 0 {
 				return c
@@ -414,7 +425,10 @@ func BuildResolvedFragment(pf *parser.ParsedFile, fr *resolver.FileResolution, v
 			if c := cmp.Compare(a.Column, b.Column); c != 0 {
 				return c
 			}
-			return cmp.Compare(a.Tier, b.Tier)
+			if c := cmp.Compare(a.Tier, b.Tier); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Label, b.Label)
 		})
 		frag.Edges = append(frag.Edges, *e)
 	}

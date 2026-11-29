@@ -24,6 +24,18 @@ type ParsedFile struct {
 	Variables       []ParsedVariable  `json:"variables,omitempty"`
 	TypeAliases     []ParsedTypeAlias `json:"type_aliases,omitempty"`
 	LocalVars       []ParsedLocalVar  `json:"local_vars,omitempty"`
+	References      []ParsedReference `json:"references,omitempty"`
+}
+
+// ParsedReference records a non-call reference site (type annotation, struct/class
+// field read/write, composite literal field, or package/module value read/write).
+type ParsedReference struct {
+	EnclosingQName string `json:"enclosing_qname"`
+	Name           string `json:"name"`
+	ReceiverName   string `json:"receiver_name,omitempty"`
+	RefKind        string `json:"ref_kind"`
+	Line           uint32 `json:"line"`
+	Col            uint32 `json:"col,omitempty"`
 }
 
 // ParsedLocalVar records an in-function variable/attribute binding extracted
@@ -203,6 +215,7 @@ func (p *ParsedFile) Clone() *ParsedFile {
 	cp.Calls = slices.Clone(p.Calls)
 	cp.Variables = slices.Clone(p.Variables)
 	cp.LocalVars = slices.Clone(p.LocalVars)
+	cp.References = slices.Clone(p.References)
 
 	if p.Functions != nil {
 		cp.Functions = make([]ParsedFunction, len(p.Functions))

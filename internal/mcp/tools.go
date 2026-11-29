@@ -8,7 +8,7 @@ type ToolDefinition struct {
 }
 
 // AllToolDefinitions returns the canonical, deterministically ordered definitions
-// and JSON schemas for all 7 GoGraphCtx MCP tools.
+// and JSON schemas for all GoGraphCtx MCP tools.
 func AllToolDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		{
@@ -228,6 +228,124 @@ func AllToolDefinitions() []ToolDefinition {
 						"minimum":     1,
 						"maximum":     50,
 						"description": "Maximum top complex functions to include (default 10).",
+					},
+				},
+			},
+		},
+		{
+			Name:        "get_hierarchy",
+			Description: "Return type inheritance/interface hierarchy (ancestors and descendants) for a class, struct, or interface, and overridden/implementing methods for a method.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"symbol"},
+				"properties": map[string]any{
+					"symbol": map[string]any{
+						"type":        "string",
+						"description": "Target type or method name, qualified_name (e.g. pkg::Type or pkg::Type::Method), or 32-char UID hex.",
+					},
+					"file": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path to disambiguate common short names.",
+					},
+					"direction": map[string]any{
+						"type":        "string",
+						"enum":        []string{"both", "ancestors", "descendants"},
+						"description": "Hierarchy traversal direction (default both).",
+					},
+					"max_depth": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     10,
+						"description": "Maximum traversal depth (default 5).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"description": "Maximum entries to return (default 50).",
+					},
+				},
+			},
+		},
+		{
+			Name:        "trace_path",
+			Description: "Trace shortest directed paths between two symbols through call or dependency edges with hop-by-hop line sites and confidence tiers.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"from_symbol", "to_symbol"},
+				"properties": map[string]any{
+					"from_symbol": map[string]any{
+						"type":        "string",
+						"description": "Source symbol name, qualified_name, or 32-char UID hex.",
+					},
+					"to_symbol": map[string]any{
+						"type":        "string",
+						"description": "Target symbol name, qualified_name, or 32-char UID hex.",
+					},
+					"from_file": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path to disambiguate from_symbol.",
+					},
+					"to_file": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path to disambiguate to_symbol.",
+					},
+					"max_depth": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     12,
+						"description": "Maximum hops between from_symbol and to_symbol (default 6).",
+					},
+					"max_paths": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     20,
+						"description": "Maximum paths to return (default 5).",
+					},
+					"include_likely": map[string]any{
+						"type":        "boolean",
+						"description": "Include Tier 7 LIKELY_CALLS edges (default true).",
+					},
+					"edge_scope": map[string]any{
+						"type":        "string",
+						"enum":        []string{"calls", "all"},
+						"description": "Edge scope to traverse: 'calls' (CALLS/LIKELY_CALLS, default) or 'all' (all dependency edges).",
+					},
+				},
+			},
+		},
+		{
+			Name:        "find_references",
+			Description: "Find all references to a symbol across calls, type annotations, struct/class field reads/writes, variable uses, and inheritance/interface implementations.",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"symbol"},
+				"properties": map[string]any{
+					"symbol": map[string]any{
+						"type":        "string",
+						"description": "Target symbol name, qualified_name (e.g. pkg::Type, pkg::Type::Field, pkg::Func), or 32-char UID hex.",
+					},
+					"file": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path to disambiguate common short names.",
+					},
+					"kind_filter": map[string]any{
+						"type":        "string",
+						"enum":        []string{"all", "calls", "references", "types", "fields", "hierarchy"},
+						"description": "Reference category filter (default all).",
+					},
+					"include_likely": map[string]any{
+						"type":        "boolean",
+						"description": "Include Tier 7 LIKELY_CALLS and type-narrowed references (default true).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"description": "Maximum references to return (default 50).",
 					},
 				},
 			},

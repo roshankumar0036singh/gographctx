@@ -374,6 +374,7 @@ func (e *rustExtractor) extractStruct(node *gotreesitter.Node, scopeQName string
 			var ftype string
 			if tNode := fd.ChildByFieldName("type", e.lang); tNode != nil {
 				ftype = CollapseWhitespace(tNode.Text(e.src))
+				e.collectRustTypeRefs(tNode, qname)
 			}
 			fDecs, fDoc := collectRustAttributesAndDocs(fd, e.src, e.lang)
 			cls.Fields = append(cls.Fields, parser.ParsedField{
@@ -568,13 +569,15 @@ func (e *rustExtractor) extractTypeItem(node *gotreesitter.Node, scopeQName stri
 		return
 	}
 	var underlying string
-	if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+	tNode := node.ChildByFieldName("type", e.lang)
+	if tNode != nil {
 		underlying = CollapseWhitespace(tNode.Text(e.src))
 	}
+	qname := JoinQName(scopeQName, name)
 	_, doc := collectRustAttributesAndDocs(node, e.src, e.lang)
 	e.out.TypeAliases = append(e.out.TypeAliases, parser.ParsedTypeAlias{
 		Name:           name,
-		QName:          JoinQName(scopeQName, name),
+		QName:          qname,
 		UnderlyingType: underlying,
 		StartLine:      NodeStartLine(node),
 		EndLine:        NodeEndLine(node),
@@ -582,6 +585,9 @@ func (e *rustExtractor) extractTypeItem(node *gotreesitter.Node, scopeQName stri
 		TypeParams:     e.extractRustTypeParams(node.ChildByFieldName("type_parameters", e.lang)),
 		Docstring:      doc,
 	})
+	if tNode != nil {
+		e.collectRustTypeRefs(tNode, qname)
+	}
 }
 
 func (e *rustExtractor) extractConstOrStatic(node *gotreesitter.Node, scopeQName string, isConst bool) {
@@ -594,13 +600,15 @@ func (e *rustExtractor) extractConstOrStatic(node *gotreesitter.Node, scopeQName
 		return
 	}
 	var typeStr string
-	if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+	tNode := node.ChildByFieldName("type", e.lang)
+	if tNode != nil {
 		typeStr = CollapseWhitespace(tNode.Text(e.src))
 	}
+	qname := JoinQName(scopeQName, name)
 	_, doc := collectRustAttributesAndDocs(node, e.src, e.lang)
 	e.out.Variables = append(e.out.Variables, parser.ParsedVariable{
 		Name:      name,
-		QName:     JoinQName(scopeQName, name),
+		QName:     qname,
 		Type:      typeStr,
 		StartLine: NodeStartLine(node),
 		EndLine:   NodeEndLine(node),
@@ -608,6 +616,9 @@ func (e *rustExtractor) extractConstOrStatic(node *gotreesitter.Node, scopeQName
 		IsConst:   isConst,
 		Docstring: doc,
 	})
+	if tNode != nil {
+		e.collectRustTypeRefs(tNode, qname)
+	}
 }
 
 func (e *rustExtractor) extractFunction(node *gotreesitter.Node, scopeQName, implTarget, implTrait string, isTraitSig bool) {
@@ -667,6 +678,9 @@ func (e *rustExtractor) extractFunction(node *gotreesitter.Node, scopeQName, imp
 		Complexity:    computeRustComplexity(body, e.lang, e.src),
 	})
 
+	e.collectRustTypeRefs(node.ChildByFieldName("parameters", e.lang), qname)
+	e.collectRustTypeRefs(node.ChildByFieldName("return_type", e.lang), qname)
+
 	if body != nil {
 		e.collectCalls(body, qname)
 	}
@@ -719,27 +733,212 @@ func (e *rustExtractor) extractRustTypeParams(tpNode *gotreesitter.Node) []strin
 }
 
 func (e *rustExtractor) collectCalls(node *gotreesitter.Node, callerQName string) {
+	e.walkRustBody(node, callerQName, false, false)
+}
+
+func (e *rustExtractor) walkRustBody(node *gotreesitter.Node, callerQName string, inWrite, isCallFunc bool) {
 	if node == nil {
 		return
 	}
 	switch node.Type(e.lang) {
 	case "let_declaration":
 		e.recordRustLocalVar(node, callerQName)
+		if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+			e.collectRustTypeRefs(tNode, callerQName)
+		}
+		if val := node.ChildByFieldName("value", e.lang); val != nil {
+			e.walkRustBody(val, callerQName, false, false)
+		}
+		return
 	case "let_condition":
 		e.recordRustLetCondition(node, callerQName)
+		if val := node.ChildByFieldName("value", e.lang); val != nil {
+			e.walkRustBody(val, callerQName, false, false)
+		}
+		return
 	case "for_expression":
 		e.recordRustForExpression(node, callerQName)
 	case "match_expression":
 		e.recordRustMatchArms(node, callerQName)
+	case "assignment_expression", "compound_assignment_expr":
+		if left := node.ChildByFieldName("left", e.lang); left != nil {
+			e.walkRustBody(left, callerQName, true, false)
+		}
+		if right := node.ChildByFieldName("right", e.lang); right != nil {
+			e.walkRustBody(right, callerQName, false, false)
+		}
+		return
 	case "call_expression":
 		e.recordRustCall(node, callerQName)
+		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
+			e.walkRustBody(fnNode, callerQName, false, true)
+		}
+		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
+			e.walkRustBody(args, callerQName, false, false)
+		}
+		return
 	case "macro_invocation":
 		e.recordRustMacroCall(node, callerQName)
+	case "struct_expression":
+		nameNode := node.ChildByFieldName("name", e.lang)
+		var structName string
+		if nameNode != nil {
+			e.collectRustTypeRefs(nameNode, callerQName)
+			structName = CollapseWhitespace(nameNode.Text(e.src))
+		}
+		if body := node.ChildByFieldName("body", e.lang); body != nil {
+			for i := 0; i < body.NamedChildCount(); i++ {
+				ch := body.NamedChild(i)
+				if ch == nil {
+					continue
+				}
+				if ch.Type(e.lang) == "field_initializer" {
+					fNode := ch.ChildByFieldName("field", e.lang)
+					vNode := ch.ChildByFieldName("value", e.lang)
+					if fNode != nil && structName != "" {
+						e.out.References = append(e.out.References, parser.ParsedReference{
+							EnclosingQName: callerQName,
+							Name:           strings.TrimSpace(fNode.Text(e.src)),
+							ReceiverName:   structName,
+							RefKind:        "composite_field",
+							Line:           NodeStartLine(fNode),
+							Col:            NodeStartCol(fNode),
+						})
+					}
+					if vNode != nil {
+						e.walkRustBody(vNode, callerQName, false, false)
+					}
+				} else {
+					e.walkRustBody(ch, callerQName, false, false)
+				}
+			}
+		}
+		return
+	case "field_expression":
+		val := node.ChildByFieldName("value", e.lang)
+		fld := node.ChildByFieldName("field", e.lang)
+		if !isCallFunc && val != nil && fld != nil {
+			recv := CollapseWhitespace(val.Text(e.src))
+			name := strings.TrimSpace(fld.Text(e.src))
+			if recv != "" && name != "" {
+				kind := "field_read"
+				if inWrite {
+					kind = "field_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					ReceiverName:   recv,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		if val != nil {
+			e.walkRustBody(val, callerQName, false, false)
+		}
+		return
+	case "scoped_identifier":
+		if !isCallFunc {
+			pNode := node.ChildByFieldName("path", e.lang)
+			nNode := node.ChildByFieldName("name", e.lang)
+			if pNode != nil && nNode != nil {
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           strings.TrimSpace(nNode.Text(e.src)),
+					ReceiverName:   CollapseWhitespace(pNode.Text(e.src)),
+					RefKind:        "field_read",
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		return
+	case "type_identifier", "scoped_type_identifier":
+		e.collectRustTypeRefs(node, callerQName)
+		return
+	case "identifier":
+		if !isCallFunc {
+			name := strings.TrimSpace(node.Text(e.src))
+			if name != "" && !isRustIgnoredIdent(name) {
+				kind := "value_read"
+				if inWrite {
+					kind = "value_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		return
 	}
 	count := node.NamedChildCount()
 	for i := 0; i < count; i++ {
-		e.collectCalls(node.NamedChild(i), callerQName)
+		e.walkRustBody(node.NamedChild(i), callerQName, false, false)
 	}
+}
+
+func (e *rustExtractor) collectRustTypeRefs(node *gotreesitter.Node, enclosingQName string) {
+	if node == nil || enclosingQName == "" {
+		return
+	}
+	switch node.Type(e.lang) {
+	case "scoped_type_identifier":
+		pNode := node.ChildByFieldName("path", e.lang)
+		nNode := node.ChildByFieldName("name", e.lang)
+		if pNode != nil && nNode != nil {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           strings.TrimSpace(nNode.Text(e.src)),
+				ReceiverName:   CollapseWhitespace(pNode.Text(e.src)),
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
+	case "type_identifier":
+		name := strings.TrimSpace(node.Text(e.src))
+		if name != "" && !isRustIgnoredTypeIdent(name) {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           name,
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
+	}
+	for i := 0; i < node.NamedChildCount(); i++ {
+		e.collectRustTypeRefs(node.NamedChild(i), enclosingQName)
+	}
+}
+
+func isRustIgnoredTypeIdent(name string) bool {
+	switch name {
+	case "Self", "String", "str", "Vec", "Option", "Result", "Box", "Rc", "Arc",
+		"bool", "char", "i8", "i16", "i32", "i64", "i128", "isize",
+		"u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64":
+		return true
+	}
+	return false
+}
+
+func isRustIgnoredIdent(name string) bool {
+	if isRustIgnoredTypeIdent(name) {
+		return true
+	}
+	switch name {
+	case "_", "self", "true", "false", "Some", "None", "Ok", "Err":
+		return true
+	}
+	return false
 }
 
 func (e *rustExtractor) recordRustLocalVar(decl *gotreesitter.Node, scopeQName string) {

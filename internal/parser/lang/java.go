@@ -502,6 +502,7 @@ func (e *javaExtractor) extractField(cls *parser.ParsedClass, fieldNode *gotrees
 	var typeStr string
 	if tNode := fieldNode.ChildByFieldName("type", e.lang); tNode != nil {
 		typeStr = CollapseWhitespace(tNode.Text(e.src))
+		e.collectJavaTypeRefs(tNode, cls.QName)
 	}
 	doc := LeadingDocComment(fieldNode, e.src, e.lang)
 	isStatic := isInterface || mods["static"]
@@ -588,6 +589,9 @@ func (e *javaExtractor) extractMethod(cls *parser.ParsedClass, mNode *gotreesitt
 		Complexity:   computeJavaComplexity(body, e.lang, e.src),
 	})
 
+	e.collectJavaTypeRefs(mNode.ChildByFieldName("type", e.lang), qname)
+	e.collectJavaTypeRefs(mNode.ChildByFieldName("parameters", e.lang), qname)
+
 	if body != nil {
 		e.collectCalls(body, qname)
 	}
@@ -625,6 +629,8 @@ func (e *javaExtractor) extractConstructor(cls *parser.ParsedClass, cNode *gotre
 		Docstring:     LeadingDocComment(cNode, e.src, e.lang),
 		Complexity:    computeJavaComplexity(body, e.lang, e.src),
 	})
+
+	e.collectJavaTypeRefs(cNode.ChildByFieldName("parameters", e.lang), qname)
 
 	if body != nil {
 		e.collectCalls(body, qname)
@@ -756,31 +762,175 @@ func (e *javaExtractor) extractModifiers(node *gotreesitter.Node) (decorators []
 // lambda expressions and anonymous class bodies intentionally roll into the
 // enclosing callerQName so inline callbacks connect directly in the call graph.
 func (e *javaExtractor) collectCalls(node *gotreesitter.Node, callerQName string) {
+	e.walkJavaBody(node, callerQName, false)
+}
+
+func (e *javaExtractor) walkJavaBody(node *gotreesitter.Node, callerQName string, inWrite bool) {
 	if node == nil {
 		return
 	}
 	switch node.Type(e.lang) {
 	case "local_variable_declaration":
 		e.recordJavaLocalVar(node, callerQName)
+		if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+			e.collectJavaTypeRefs(tNode, callerQName)
+		}
+		for i := 0; i < node.NamedChildCount(); i++ {
+			vd := node.NamedChild(i)
+			if vd != nil && vd.Type(e.lang) == "variable_declarator" {
+				if val := vd.ChildByFieldName("value", e.lang); val != nil {
+					e.walkJavaBody(val, callerQName, false)
+				}
+			}
+		}
+		return
 	case "resource":
 		e.recordJavaResource(node, callerQName)
+		e.collectJavaTypeRefs(node.ChildByFieldName("type", e.lang), callerQName)
 	case "enhanced_for_statement":
 		e.recordJavaEnhancedFor(node, callerQName)
+		e.collectJavaTypeRefs(node.ChildByFieldName("type", e.lang), callerQName)
 	case "assignment_expression":
 		e.recordJavaLocalAssign(node, callerQName)
+		if left := node.ChildByFieldName("left", e.lang); left != nil {
+			e.walkJavaBody(left, callerQName, true)
+		}
+		if right := node.ChildByFieldName("right", e.lang); right != nil {
+			e.walkJavaBody(right, callerQName, false)
+		}
+		return
 	case "method_invocation":
 		e.recordJavaMethodCall(node, callerQName)
+		if obj := node.ChildByFieldName("object", e.lang); obj != nil {
+			e.walkJavaBody(obj, callerQName, false)
+		}
+		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
+			e.walkJavaBody(args, callerQName, false)
+		}
+		return
 	case "object_creation_expression":
 		e.recordJavaConstructorCall(node, callerQName)
+		if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+			e.collectJavaTypeRefs(tNode, callerQName)
+		}
+		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
+			e.walkJavaBody(args, callerQName, false)
+		}
+		return
 	case "explicit_constructor_invocation":
 		e.recordJavaExplicitCtorCall(node, callerQName)
 	case "method_reference":
 		e.recordJavaMethodRef(node, callerQName)
+	case "field_access":
+		obj := node.ChildByFieldName("object", e.lang)
+		fld := node.ChildByFieldName("field", e.lang)
+		if obj != nil && fld != nil {
+			recv := CollapseWhitespace(obj.Text(e.src))
+			name := strings.TrimSpace(fld.Text(e.src))
+			if recv != "" && name != "" {
+				kind := "field_read"
+				if inWrite {
+					kind = "field_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					ReceiverName:   recv,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		if obj != nil {
+			e.walkJavaBody(obj, callerQName, false)
+		}
+		return
+	case "type_identifier", "scoped_type_identifier":
+		e.collectJavaTypeRefs(node, callerQName)
+		return
+	case "identifier":
+		name := strings.TrimSpace(node.Text(e.src))
+		if name != "" && !isJavaIgnoredIdent(name) {
+			kind := "value_read"
+			if inWrite {
+				kind = "value_write"
+			}
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: callerQName,
+				Name:           name,
+				RefKind:        kind,
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
 	}
 	count := node.NamedChildCount()
 	for i := 0; i < count; i++ {
-		e.collectCalls(node.NamedChild(i), callerQName)
+		e.walkJavaBody(node.NamedChild(i), callerQName, false)
 	}
+}
+
+func (e *javaExtractor) collectJavaTypeRefs(node *gotreesitter.Node, enclosingQName string) {
+	if node == nil || enclosingQName == "" {
+		return
+	}
+	switch node.Type(e.lang) {
+	case "scoped_type_identifier":
+		var parts []string
+		for i := 0; i < node.NamedChildCount(); i++ {
+			if ch := node.NamedChild(i); ch != nil {
+				parts = append(parts, strings.TrimSpace(ch.Text(e.src)))
+			}
+		}
+		if len(parts) >= 2 {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           parts[len(parts)-1],
+				ReceiverName:   strings.Join(parts[:len(parts)-1], "."),
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
+	case "type_identifier":
+		name := strings.TrimSpace(node.Text(e.src))
+		if name != "" && !isJavaIgnoredTypeIdent(name) {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           name,
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
+	}
+	for i := 0; i < node.NamedChildCount(); i++ {
+		e.collectJavaTypeRefs(node.NamedChild(i), enclosingQName)
+	}
+}
+
+func isJavaIgnoredTypeIdent(name string) bool {
+	switch name {
+	case "String", "Object", "Integer", "Long", "Double", "Float", "Boolean",
+		"List", "Map", "Set", "Optional", "Stream", "Collection", "Iterable", "Override":
+		return true
+	}
+	return false
+}
+
+func isJavaIgnoredIdent(name string) bool {
+	if isJavaIgnoredTypeIdent(name) {
+		return true
+	}
+	switch name {
+	case "this", "super", "null", "true", "false", "System":
+		return true
+	}
+	return false
 }
 
 func (e *javaExtractor) recordJavaLocalVar(decl *gotreesitter.Node, scopeQName string) {

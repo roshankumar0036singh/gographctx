@@ -1202,3 +1202,20 @@ func lookupGoClassNode(rc *resolver.ResolutionContext, qname string) (graph.Node
 	}
 	return graph.Node{}, false
 }
+
+// ResolveReferences resolves non-call Go symbol references (type uses, struct field
+// reads/writes, composite literal fields, and package var/const/func value uses).
+func (r *GoResolver) ResolveReferences(
+	ctx context.Context,
+	file *parser.ParsedFile,
+	rc *resolver.ResolutionContext,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) ([]resolver.ResolvedReference, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ResolveFileReferences(file, rc, imports, types), nil
+}

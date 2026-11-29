@@ -1078,3 +1078,20 @@ func (r *JavaResolver) ResolveLinks(ctx context.Context, file *parser.ParsedFile
 
 	return DedupeResolvedLinks(links), nil
 }
+
+// ResolveReferences resolves non-call Java symbol references (type annotations,
+// field accesses, and static member references).
+func (r *JavaResolver) ResolveReferences(
+	ctx context.Context,
+	file *parser.ParsedFile,
+	rc *resolver.ResolutionContext,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) ([]resolver.ResolvedReference, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return ResolveFileReferences(file, rc, imports, types), nil
+}

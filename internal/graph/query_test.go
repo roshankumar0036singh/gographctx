@@ -457,3 +457,101 @@ func TestRepoStatsAndReadViewParity(t *testing.T) {
 		}
 	})
 }
+
+func TestHierarchyAndMethodOverrides(t *testing.T) {
+	g := New()
+	mustNode := func(n Node) UID {
+		t.Helper()
+		n.UID = ComputeNodeUID(n)
+		if _, err := g.AddNode(n); err != nil {
+			t.Fatalf("AddNode(%q) failed: %v", n.QName, err)
+		}
+		return n.UID
+	}
+	mustEdge := func(e Edge) {
+		t.Helper()
+		if err := g.AddEdge(e); err != nil {
+			t.Fatalf("AddEdge(%s->%s) failed: %v", e.Source, e.Target, err)
+		}
+	}
+
+	iface := mustNode(Node{Kind: KindInterface, Name: "Reader", QName: "pkg::Reader", File: "pkg/iface.go", StartLine: 5, EndLine: 7, Language: "go"})
+	ifaceMethod := mustNode(Node{Kind: KindFunction, Name: "Read", QName: "pkg::Reader::Read", Receiver: "Reader", File: "pkg/iface.go", StartLine: 6, EndLine: 6, Language: "go"})
+	base := mustNode(Node{Kind: KindStruct, Name: "BaseStore", QName: "pkg::BaseStore", File: "pkg/base.go", StartLine: 10, EndLine: 12, Language: "go"})
+	baseMethod := mustNode(Node{Kind: KindFunction, Name: "Read", QName: "pkg::BaseStore::Read", Receiver: "BaseStore", File: "pkg/base.go", StartLine: 14, EndLine: 16, Language: "go"})
+	child := mustNode(Node{Kind: KindStruct, Name: "CachedStore", QName: "pkg::CachedStore", File: "pkg/cached.go", StartLine: 20, EndLine: 22, Language: "go"})
+	childMethod := mustNode(Node{Kind: KindFunction, Name: "Read", QName: "pkg::CachedStore::Read", Receiver: "CachedStore", File: "pkg/cached.go", StartLine: 24, EndLine: 26, Language: "go"})
+
+	mustEdge(Edge{Source: iface, Target: ifaceMethod, Kind: EdgeContains, Tier: TierStructural})
+	mustEdge(Edge{Source: base, Target: baseMethod, Kind: EdgeContains, Tier: TierStructural})
+	mustEdge(Edge{Source: child, Target: childMethod, Kind: EdgeContains, Tier: TierStructural})
+	mustEdge(Edge{Source: base, Target: iface, Kind: EdgeImplements, Tier: TierStructural})
+	mustEdge(Edge{Source: child, Target: base, Kind: EdgeInherits, Tier: TierStructural})
+
+	// Type hierarchy lookup on interface
+	ifaceH := g.Hierarchy(iface, HierarchyOptions{Direction: HierarchyBoth})
+	if !ifaceH.Found || len(ifaceH.Ancestors) != 0 || len(ifaceH.Descendants) != 2 {
+		t.Fatalf("unexpected interface hierarchy: %+v", ifaceH)
+	}
+	if ifaceH.Descendants[0].Node.UID != base || !ifaceH.Descendants[0].Direct || ifaceH.Descendants[0].Relation != EdgeImplements {
+		t.Fatalf("unexpected direct implementor: %+v", ifaceH.Descendants[0])
+	}
+	if ifaceH.Descendants[1].Node.UID != child || ifaceH.Descendants[1].Depth != 2 {
+		t.Fatalf("unexpected transitive descendant: %+v", ifaceH.Descendants[1])
+	}
+
+	// Method override / implementation lookup on ifaceMethod
+	mH := g.Hierarchy(ifaceMethod, HierarchyOptions{Direction: HierarchyBoth})
+	if !mH.Found || !mH.IsMethod || mH.OwnerType == nil || mH.OwnerType.UID != iface {
+		t.Fatalf("expected method owner Reader: %+v", mH)
+	}
+	if len(mH.Implementations) != 2 {
+		t.Fatalf("expected 2 implementing/overriding Read methods, got %d: %+v", len(mH.Implementations), mH.Implementations)
+	}
+
+	// Upward override lookup on childMethod
+	cmH := g.Hierarchy(childMethod, HierarchyOptions{Direction: HierarchyAncestors})
+	if len(cmH.Overrides) != 2 || len(cmH.Implementations) != 0 {
+		t.Fatalf("unexpected childMethod overrides: %+v", cmH)
+	}
+}
+
+func TestFindPathShortestAndFiltered(t *testing.T) {
+	g, uids := buildQueryTestGraph(t)
+
+	// main -> audit -> execSQL (2 hops, likely)
+	// main -> handleReq -> saveUser -> execSQL (3 hops, certain)
+	// main -> handleAdm -> audit -> execSQL (3 hops, likely)
+	allPaths := g.FindPath(uids["main"], uids["execSQL"], PathOptions{MaxDepth: 5, MaxPaths: 5})
+	if !allPaths.Found || len(allPaths.Paths) != 3 {
+		t.Fatalf("expected 3 paths from main to execSQL, got %+v", allPaths)
+	}
+	if allPaths.Paths[0].Length != 2 || allPaths.Paths[0].Certain {
+		t.Fatalf("expected shortest path length 2 (likely), got len=%d certain=%v", allPaths.Paths[0].Length, allPaths.Paths[0].Certain)
+	}
+	if allPaths.Paths[1].Length != 3 || !allPaths.Paths[1].Certain {
+		t.Fatalf("expected 2nd path length 3 (certain), got len=%d certain=%v", allPaths.Paths[1].Length, allPaths.Paths[1].Certain)
+	}
+
+	// CertainOnly excludes audit -> execSQL (LIKELY_CALLS)
+	certainPaths := g.FindPath(uids["main"], uids["execSQL"], PathOptions{MaxDepth: 5, MaxPaths: 5, CertainOnly: true})
+	if len(certainPaths.Paths) != 1 || certainPaths.Paths[0].Length != 3 || !certainPaths.Paths[0].Certain {
+		t.Fatalf("unexpected CertainOnly paths: %+v", certainPaths)
+	}
+
+	// Self cycle: cycleA -> cycleA (1 hop) and cycleA -> cycleB -> cycleA (2 hops)
+	cycPaths := g.FindPath(uids["cycleA"], uids["cycleA"], PathOptions{MaxDepth: 3, MaxPaths: 5})
+	if len(cycPaths.Paths) < 2 || cycPaths.Paths[0].Length != 1 || cycPaths.Paths[1].Length != 2 {
+		t.Fatalf("unexpected cycle paths: %+v", cycPaths)
+	}
+
+	// Scope=PathScopeAll allows IMPLEMENTS edges: cachedStore -> baseStore -> iface
+	scopeCalls := g.FindPath(uids["cachedStore"], uids["iface"], PathOptions{MaxDepth: 3, Scope: PathScopeCalls})
+	if len(scopeCalls.Paths) != 0 {
+		t.Fatalf("calls-only scope should not traverse IMPLEMENTS: %+v", scopeCalls)
+	}
+	scopeAll := g.FindPath(uids["cachedStore"], uids["iface"], PathOptions{MaxDepth: 3, Scope: PathScopeAll})
+	if len(scopeAll.Paths) != 2 || scopeAll.Paths[0].Length != 1 || scopeAll.Paths[1].Length != 3 {
+		t.Fatalf("expected 2 paths (len 1 direct IMPLEMENTS and len 3 via INHERITS) cachedStore->iface, got %+v", scopeAll)
+	}
+}

@@ -271,18 +271,22 @@ func (e *goExtractor) extractValueSpec(spec *gotreesitter.Node, isConst bool, de
 	}
 
 	var typeStr string
-	if typeNode := spec.ChildByFieldName("type", e.lang); typeNode != nil {
+	typeNode := spec.ChildByFieldName("type", e.lang)
+	if typeNode != nil {
 		typeStr = CollapseWhitespace(typeNode.Text(e.src))
 	}
 
+	var varQNames []string
 	for _, id := range names {
 		name := strings.TrimSpace(id.Text(e.src))
 		if name == "" || name == "_" {
 			continue
 		}
+		vq := JoinQName(e.scope, name)
+		varQNames = append(varQNames, vq)
 		e.out.Variables = append(e.out.Variables, parser.ParsedVariable{
 			Name:      name,
-			QName:     JoinQName(e.scope, name),
+			QName:     vq,
 			Type:      typeStr,
 			StartLine: NodeStartLine(spec),
 			EndLine:   NodeEndLine(spec),
@@ -291,12 +295,19 @@ func (e *goExtractor) extractValueSpec(spec *gotreesitter.Node, isConst bool, de
 			Docstring: doc,
 		})
 	}
+	if typeNode != nil {
+		enc := e.pkgInitCaller
+		if len(varQNames) == 1 {
+			enc = varQNames[0]
+		}
+		e.collectGoTypeRefs(typeNode, enc)
+	}
 
 	if valueNode := spec.ChildByFieldName("value", e.lang); valueNode != nil {
 		if !isConst {
 			e.recordGoLocalVarSpec(spec, "")
 		}
-		e.collectCalls(valueNode, e.pkgInitCaller)
+		e.walkGoBody(valueNode, e.pkgInitCaller, false, false)
 	}
 }
 
@@ -338,12 +349,14 @@ func (e *goExtractor) extractTypeAlias(spec *gotreesitter.Node, doc string) {
 		return
 	}
 	var underlying string
-	if typeNode := spec.ChildByFieldName("type", e.lang); typeNode != nil {
+	typeNode := spec.ChildByFieldName("type", e.lang)
+	if typeNode != nil {
 		underlying = CollapseWhitespace(typeNode.Text(e.src))
 	}
+	qname := JoinQName(e.scope, name)
 	e.out.TypeAliases = append(e.out.TypeAliases, parser.ParsedTypeAlias{
 		Name:           name,
-		QName:          JoinQName(e.scope, name),
+		QName:          qname,
 		UnderlyingType: underlying,
 		StartLine:      NodeStartLine(spec),
 		EndLine:        NodeEndLine(spec),
@@ -351,6 +364,9 @@ func (e *goExtractor) extractTypeAlias(spec *gotreesitter.Node, doc string) {
 		TypeParams:     e.extractTypeParams(spec.ChildByFieldName("type_parameters", e.lang)),
 		Docstring:      doc,
 	})
+	if typeNode != nil {
+		e.collectGoTypeRefs(typeNode, qname)
+	}
 }
 
 func (e *goExtractor) extractTypeSpec(spec *gotreesitter.Node, doc string) {
@@ -380,6 +396,7 @@ func (e *goExtractor) extractTypeSpec(spec *gotreesitter.Node, doc string) {
 		}
 		e.populateStructMembers(&cls, typeNode)
 		e.out.Classes = append(e.out.Classes, cls)
+		e.collectGoTypeRefs(typeNode, qname)
 
 	case "interface_type":
 		cls := parser.ParsedClass{
@@ -394,6 +411,7 @@ func (e *goExtractor) extractTypeSpec(spec *gotreesitter.Node, doc string) {
 		}
 		e.populateInterfaceMembers(&cls, typeNode)
 		e.out.Classes = append(e.out.Classes, cls)
+		e.collectGoTypeRefs(typeNode, qname)
 
 	default:
 		e.out.TypeAliases = append(e.out.TypeAliases, parser.ParsedTypeAlias{
@@ -406,6 +424,7 @@ func (e *goExtractor) extractTypeSpec(spec *gotreesitter.Node, doc string) {
 			TypeParams:     typeParams,
 			Docstring:      doc,
 		})
+		e.collectGoTypeRefs(typeNode, qname)
 	}
 }
 
@@ -562,6 +581,10 @@ func (e *goExtractor) extractFunction(fnNode *gotreesitter.Node) {
 		Complexity: computeGoComplexity(body, e.lang, e.src),
 	})
 
+	e.collectGoTypeRefs(fnNode.ChildByFieldName("type_parameters", e.lang), qname)
+	e.collectGoTypeRefs(fnNode.ChildByFieldName("parameters", e.lang), qname)
+	e.collectGoTypeRefs(fnNode.ChildByFieldName("result", e.lang), qname)
+
 	if body != nil {
 		e.collectCalls(body, qname)
 	}
@@ -608,6 +631,10 @@ func (e *goExtractor) extractMethod(mNode *gotreesitter.Node) {
 		Docstring:    LeadingDocComment(mNode, e.src, e.lang),
 		Complexity:   computeGoComplexity(body, e.lang, e.src),
 	})
+
+	e.collectGoTypeRefs(mNode.ChildByFieldName("receiver", e.lang), qname)
+	e.collectGoTypeRefs(mNode.ChildByFieldName("parameters", e.lang), qname)
+	e.collectGoTypeRefs(mNode.ChildByFieldName("result", e.lang), qname)
 
 	if body != nil {
 		e.collectCalls(body, qname)
@@ -723,39 +750,302 @@ func (e *goExtractor) extractTypeParams(tpList *gotreesitter.Node) []string {
 }
 
 func (e *goExtractor) collectCalls(node *gotreesitter.Node, callerQName string) {
+	e.walkGoBody(node, callerQName, false, false)
+}
+
+func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, inWrite, isCallFunc bool) {
 	if node == nil {
 		return
 	}
 	switch node.Type(e.lang) {
-	case "short_var_declaration", "assignment_statement":
+	case "short_var_declaration":
 		if callerQName != e.pkgInitCaller {
 			e.recordGoLocalAssign(node, callerQName)
 		}
+		if right := node.ChildByFieldName("right", e.lang); right != nil {
+			e.walkGoBody(right, callerQName, false, false)
+		}
+		return
+
+	case "assignment_statement":
+		if callerQName != e.pkgInitCaller {
+			e.recordGoLocalAssign(node, callerQName)
+		}
+		if left := node.ChildByFieldName("left", e.lang); left != nil {
+			e.walkGoBody(left, callerQName, true, false)
+		}
+		if right := node.ChildByFieldName("right", e.lang); right != nil {
+			e.walkGoBody(right, callerQName, false, false)
+		}
+		return
+
+	case "inc_statement", "dec_statement":
+		for i := 0; i < node.NamedChildCount(); i++ {
+			e.walkGoBody(node.NamedChild(i), callerQName, true, false)
+		}
+		return
+
 	case "var_declaration":
 		if callerQName != e.pkgInitCaller {
 			e.recordGoLocalVarDecl(node, callerQName)
 		}
+		e.walkGoVarDeclRefs(node, callerQName)
+		return
+
 	case "range_clause":
 		if callerQName != e.pkgInitCaller {
 			e.recordGoRangeClause(node, callerQName)
 		}
+		if right := node.ChildByFieldName("right", e.lang); right != nil {
+			e.walkGoBody(right, callerQName, false, false)
+		}
+		return
+
 	case "type_switch_statement":
 		if callerQName != e.pkgInitCaller {
 			e.recordGoTypeSwitchCases(node, callerQName)
 		}
+
+	case "parameter_declaration", "variadic_parameter_declaration":
+		e.collectGoTypeRefs(node.ChildByFieldName("type", e.lang), callerQName)
+		return
+
+	case "composite_literal":
+		e.recordGoCompositeLiteralRefs(node, callerQName)
+		return
+
 	case "call_expression":
 		e.recordCallExpression(node, callerQName)
+		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
+			e.walkGoBody(fnNode, callerQName, false, true)
+		}
+		if argsNode := node.ChildByFieldName("arguments", e.lang); argsNode != nil {
+			e.walkGoBody(argsNode, callerQName, false, false)
+		}
+		return
+
 	case "type_conversion_expression":
 		// tree-sitter-go parses single-argument generic calls (e.g. pkg.Decode[T](x))
 		// as type_conversion_expression wrapping a generic_type.
 		if typeNode := node.ChildByFieldName("type", e.lang); typeNode != nil && typeNode.Type(e.lang) == "generic_type" {
 			e.recordGenericConversionCall(node, typeNode, callerQName)
 		}
+		e.collectGoTypeRefs(node.ChildByFieldName("type", e.lang), callerQName)
+		if op := node.ChildByFieldName("operand", e.lang); op != nil {
+			e.walkGoBody(op, callerQName, false, false)
+		}
+		return
+
+	case "qualified_type", "type_identifier":
+		e.collectGoTypeRefs(node, callerQName)
+		return
+
+	case "selector_expression":
+		op := node.ChildByFieldName("operand", e.lang)
+		field := node.ChildByFieldName("field", e.lang)
+		if !isCallFunc && op != nil && field != nil {
+			recv := CollapseWhitespace(op.Text(e.src))
+			name := strings.TrimSpace(field.Text(e.src))
+			if recv != "" && name != "" {
+				kind := "field_read"
+				if inWrite {
+					kind = "field_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					ReceiverName:   recv,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		if op != nil {
+			e.walkGoBody(op, callerQName, false, false)
+		}
+		return
+
+	case "identifier":
+		if !isCallFunc {
+			name := strings.TrimSpace(node.Text(e.src))
+			if name != "" && !isGoIgnoredValueIdent(name) {
+				kind := "value_read"
+				if inWrite {
+					kind = "value_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		return
+	}
+
+	count := node.NamedChildCount()
+	for i := 0; i < count; i++ {
+		e.walkGoBody(node.NamedChild(i), callerQName, false, false)
+	}
+}
+
+func (e *goExtractor) walkGoVarDeclRefs(decl *gotreesitter.Node, callerQName string) {
+	walkSpec := func(spec *gotreesitter.Node) {
+		if spec == nil {
+			return
+		}
+		e.collectGoTypeRefs(spec.ChildByFieldName("type", e.lang), callerQName)
+		if val := spec.ChildByFieldName("value", e.lang); val != nil {
+			e.walkGoBody(val, callerQName, false, false)
+		}
+	}
+	for i := 0; i < decl.NamedChildCount(); i++ {
+		c := decl.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		switch c.Type(e.lang) {
+		case "var_spec":
+			walkSpec(c)
+		case "var_spec_list":
+			for j := 0; j < c.NamedChildCount(); j++ {
+				if sc := c.NamedChild(j); sc != nil && sc.Type(e.lang) == "var_spec" {
+					walkSpec(sc)
+				}
+			}
+		}
+	}
+}
+
+func (e *goExtractor) recordGoCompositeLiteralRefs(lit *gotreesitter.Node, callerQName string) {
+	typeNode := lit.ChildByFieldName("type", e.lang)
+	var typeName string
+	if typeNode != nil {
+		e.collectGoTypeRefs(typeNode, callerQName)
+		typeName = CollapseWhitespace(typeNode.Text(e.src))
+	}
+	body := lit.ChildByFieldName("body", e.lang)
+	if body == nil {
+		return
+	}
+	for i := 0; i < body.NamedChildCount(); i++ {
+		el := body.NamedChild(i)
+		if el == nil {
+			continue
+		}
+		if el.Type(e.lang) != "keyed_element" {
+			e.walkGoBody(el, callerQName, false, false)
+			continue
+		}
+		keyNode := el.ChildByFieldName("key", e.lang)
+		valNode := el.ChildByFieldName("value", e.lang)
+		if keyNode == nil && el.NamedChildCount() >= 2 {
+			keyNode = el.NamedChild(0)
+			valNode = el.NamedChild(1)
+		}
+		recordedField := false
+		if keyNode != nil && typeName != "" {
+			var fieldName string
+			switch keyNode.Type(e.lang) {
+			case "identifier":
+				fieldName = strings.TrimSpace(keyNode.Text(e.src))
+			case "literal_element":
+				if keyNode.NamedChildCount() == 1 {
+					if ch := keyNode.NamedChild(0); ch != nil && ch.Type(e.lang) == "identifier" {
+						fieldName = strings.TrimSpace(ch.Text(e.src))
+					}
+				}
+			}
+			if fieldName != "" {
+				recordedField = true
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           fieldName,
+					ReceiverName:   typeName,
+					RefKind:        "composite_field",
+					Line:           NodeStartLine(keyNode),
+					Col:            NodeStartCol(keyNode),
+				})
+			}
+		}
+		if !recordedField && keyNode != nil {
+			e.walkGoBody(keyNode, callerQName, false, false)
+		}
+		if valNode != nil {
+			e.walkGoBody(valNode, callerQName, false, false)
+		}
+	}
+}
+
+func (e *goExtractor) collectGoTypeRefs(node *gotreesitter.Node, enclosingQName string) {
+	if node == nil || enclosingQName == "" {
+		return
+	}
+	switch node.Type(e.lang) {
+	case "qualified_type":
+		var pkg, name string
+		if pNode := node.ChildByFieldName("package", e.lang); pNode != nil {
+			pkg = strings.TrimSpace(pNode.Text(e.src))
+		}
+		if nNode := node.ChildByFieldName("name", e.lang); nNode != nil {
+			name = strings.TrimSpace(nNode.Text(e.src))
+		}
+		if pkg == "" && node.NamedChildCount() >= 2 {
+			pkg = strings.TrimSpace(node.NamedChild(0).Text(e.src))
+			name = strings.TrimSpace(node.NamedChild(1).Text(e.src))
+		}
+		if name != "" {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           name,
+				ReceiverName:   pkg,
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
+	case "type_identifier":
+		name := strings.TrimSpace(node.Text(e.src))
+		if name != "" && !isGoBuiltinType(name) {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           name,
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
 	}
 	count := node.NamedChildCount()
 	for i := 0; i < count; i++ {
-		e.collectCalls(node.NamedChild(i), callerQName)
+		e.collectGoTypeRefs(node.NamedChild(i), enclosingQName)
 	}
+}
+
+func isGoBuiltinType(name string) bool {
+	switch name {
+	case "bool", "byte", "complex64", "complex128", "error", "float32", "float64",
+		"int", "int8", "int16", "int32", "int64", "rune", "string",
+		"uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any", "comparable":
+		return true
+	}
+	return false
+}
+
+func isGoIgnoredValueIdent(name string) bool {
+	if isGoBuiltinType(name) {
+		return true
+	}
+	switch name {
+	case "_", "true", "false", "nil", "iota":
+		return true
+	}
+	return false
 }
 
 func (e *goExtractor) recordGoLocalVarDecl(decl *gotreesitter.Node, scopeQName string) {

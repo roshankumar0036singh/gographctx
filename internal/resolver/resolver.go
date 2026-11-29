@@ -110,7 +110,39 @@ func (l ResolvedLink) Validate() error {
 	return nil
 }
 
-// FileResolution aggregates imports, inferred types, call outcomes, and semantic links for one file.
+// ResolvedReference represents a resolved non-call symbol reference (type use,
+// struct/class field access, or package/module variable/constant access).
+type ResolvedReference struct {
+	SourceUID   graph.UID            `json:"source_uid"`
+	SourceQName string               `json:"source_qname"`
+	TargetUID   graph.UID            `json:"target_uid"`
+	TargetQName string               `json:"target_qname"`
+	RefKind     string               `json:"ref_kind"`
+	Tier        graph.ResolutionTier `json:"tier"`
+	Line        uint32               `json:"line"`
+	Column      uint16               `json:"column,omitempty"`
+	Method      string               `json:"method,omitempty"`
+}
+
+// Validate enforces structural invariants for a ResolvedReference before Edge emission.
+func (r ResolvedReference) Validate() error {
+	if r.SourceUID.IsZero() {
+		return fmt.Errorf("%w: resolved reference missing source UID", ErrInvalidResolver)
+	}
+	if r.TargetUID.IsZero() {
+		return fmt.Errorf("%w: resolved reference missing target UID", ErrInvalidResolver)
+	}
+	if !r.Tier.IsValid() || r.Tier > TierTypeNarrowed {
+		return fmt.Errorf("%w: invalid reference tier %d", ErrInvalidResolver, r.Tier)
+	}
+	if r.Line == 0 {
+		return fmt.Errorf("%w: resolved reference line must be > 0", ErrInvalidResolver)
+	}
+	return nil
+}
+
+// FileResolution aggregates imports, inferred types, call outcomes, semantic links,
+// and non-call symbol references for one file.
 type FileResolution struct {
 	Path       string              `json:"path"`
 	Language   string              `json:"language"`
@@ -119,6 +151,7 @@ type FileResolution struct {
 	Resolved   []ResolvedCall      `json:"resolved,omitempty"`
 	Unresolved []UnresolvedCall    `json:"unresolved,omitempty"`
 	Links      []ResolvedLink      `json:"links,omitempty"`
+	References []ResolvedReference `json:"references,omitempty"`
 }
 
 // ResolutionContext supplies read-only access to the indexed symbol graph and
@@ -199,6 +232,12 @@ type LanguageResolver interface {
 // semantic relationships: INHERITS, IMPLEMENTS, and DECORATED_BY edges.
 type LinkResolver interface {
 	ResolveLinks(ctx context.Context, file *parser.ParsedFile, rc *ResolutionContext, imports []ResolvedImport) ([]ResolvedLink, error)
+}
+
+// ReferenceResolver is an optional extension interface for LanguageResolver that resolves
+// non-call symbol references (type uses, field accesses, variable/constant reads/writes).
+type ReferenceResolver interface {
+	ResolveReferences(ctx context.Context, file *parser.ParsedFile, rc *ResolutionContext, imports []ResolvedImport, types map[string]TypeInfo) ([]ResolvedReference, error)
 }
 
 // Registry stores registered LanguageResolver implementations keyed by canonical language.
@@ -319,6 +358,14 @@ func (r *Registry) ResolveFile(ctx context.Context, file *parser.ParsedFile, rc 
 		}
 	}
 
+	var refs []ResolvedReference
+	if refRes, ok := lr.(ReferenceResolver); ok {
+		refs, err = refRes.ResolveReferences(ctx, file, rc, imports, types)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &FileResolution{
 		Path:       file.Path,
 		Language:   parser.NormalizeLanguage(file.Language),
@@ -327,5 +374,6 @@ func (r *Registry) ResolveFile(ctx context.Context, file *parser.ParsedFile, rc 
 		Resolved:   resolved,
 		Unresolved: unresolved,
 		Links:      links,
+		References: refs,
 	}, nil
 }

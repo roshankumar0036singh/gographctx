@@ -78,13 +78,13 @@ func TestServerStdioProtocolRouting(t *testing.T) {
 		t.Fatalf("unexpected ping resp: %+v err=%v", pingResp, err)
 	}
 
-	// 3. tools/list response contains all 7 tools
+	// 3. tools/list response contains all tools
 	var listResp mcp.RPCResponse
 	if err := json.Unmarshal([]byte(lines[2]), &listResp); err != nil || listResp.Error != nil {
 		t.Fatalf("unexpected tools/list resp: %+v err=%v", listResp, err)
 	}
 	listJSON, _ := json.Marshal(listResp.Result)
-	for _, toolName := range []string{"find_symbol", "get_callers", "get_callees", "get_impact", "file_outline", "search_code", "repo_overview"} {
+	for _, toolName := range []string{"find_symbol", "get_callers", "get_callees", "get_impact", "file_outline", "search_code", "repo_overview", "get_hierarchy", "trace_path", "find_references"} {
 		if !strings.Contains(string(listJSON), `"`+toolName+`"`) {
 			t.Fatalf("tools/list missing %q: %s", toolName, listJSON)
 		}

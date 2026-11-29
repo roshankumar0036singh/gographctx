@@ -567,6 +567,7 @@ func (e *jstsExtractor) extractInterface(ifaceNode *gotreesitter.Node, scopeQNam
 				var ptype string
 				if tNode := member.ChildByFieldName("type", e.lang); tNode != nil {
 					ptype = cleanTSTypeAnnotation(tNode.Text(e.src))
+					e.collectJSTSTypeRefs(tNode, qname)
 				}
 				cls.Fields = append(cls.Fields, parser.ParsedField{
 					Name:      pname,
@@ -625,12 +626,14 @@ func (e *jstsExtractor) extractTypeAlias(node *gotreesitter.Node, scopeQName str
 		return
 	}
 	var underlying string
-	if valNode := node.ChildByFieldName("value", e.lang); valNode != nil {
+	valNode := node.ChildByFieldName("value", e.lang)
+	if valNode != nil {
 		underlying = CollapseWhitespace(valNode.Text(e.src))
 	}
+	qname := JoinQName(scopeQName, name)
 	e.out.TypeAliases = append(e.out.TypeAliases, parser.ParsedTypeAlias{
 		Name:           name,
-		QName:          JoinQName(scopeQName, name),
+		QName:          qname,
 		UnderlyingType: underlying,
 		StartLine:      NodeStartLine(node),
 		EndLine:        NodeEndLine(node),
@@ -638,6 +641,9 @@ func (e *jstsExtractor) extractTypeAlias(node *gotreesitter.Node, scopeQName str
 		TypeParams:     e.extractTSTypeParams(node.ChildByFieldName("type_parameters", e.lang)),
 		Docstring:      doc,
 	})
+	if valNode != nil {
+		e.collectJSTSTypeRefs(valNode, qname)
+	}
 }
 
 func (e *jstsExtractor) extractEnum(node *gotreesitter.Node, scopeQName string, exported bool, doc string) {
@@ -808,6 +814,7 @@ func (e *jstsExtractor) extractClassField(cls *parser.ParsedClass, fieldNode *go
 	var ftype string
 	if typeNode := fieldNode.ChildByFieldName("type", e.lang); typeNode != nil {
 		ftype = cleanTSTypeAnnotation(typeNode.Text(e.src))
+		e.collectJSTSTypeRefs(typeNode, cls.QName)
 	}
 	fieldDecs := append([]string(nil), decs...)
 	if isPrivate {
@@ -890,6 +897,9 @@ func (e *jstsExtractor) extractClassMethod(cls *parser.ParsedClass, mNode *gotre
 		ReturnExprs:   e.extractJSReturnExprs(body),
 	})
 
+	e.collectJSTSTypeRefs(mNode.ChildByFieldName("parameters", e.lang), qname)
+	e.collectJSTSTypeRefs(mNode.ChildByFieldName("return_type", e.lang), qname)
+
 	if body != nil {
 		e.collectCalls(body, qname)
 	}
@@ -935,6 +945,9 @@ func (e *jstsExtractor) extractFunctionValue(fnNode *gotreesitter.Node, name, sc
 		Complexity:  computeJSComplexity(body, e.lang, e.src),
 		ReturnExprs: e.extractJSReturnExprs(body),
 	})
+
+	e.collectJSTSTypeRefs(fnNode.ChildByFieldName("parameters", e.lang), qname)
+	e.collectJSTSTypeRefs(fnNode.ChildByFieldName("return_type", e.lang), qname)
 
 	if body != nil {
 		e.collectCalls(body, qname)
@@ -1295,6 +1308,10 @@ func (e *jstsExtractor) extractTSTypeParams(tpNode *gotreesitter.Node) []string 
 // Nested anonymous callbacks (arrow_function, function_expression) roll their
 // call sites into the enclosing callerQName so callback invocations connect directly.
 func (e *jstsExtractor) collectCalls(node *gotreesitter.Node, callerQName string) {
+	e.walkJSTSBody(node, callerQName, false, false)
+}
+
+func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string, inWrite, isCallFunc bool) {
 	if node == nil {
 		return
 	}
@@ -1303,23 +1320,185 @@ func (e *jstsExtractor) collectCalls(node *gotreesitter.Node, callerQName string
 		if callerQName != e.moduleCaller {
 			e.recordJSTSLocalVarDecl(node, callerQName)
 		}
-	case "assignment_expression":
-		if callerQName != e.moduleCaller {
+		for i := 0; i < node.NamedChildCount(); i++ {
+			vd := node.NamedChild(i)
+			if vd == nil || vd.Type(e.lang) != "variable_declarator" {
+				continue
+			}
+			e.collectJSTSTypeRefs(vd.ChildByFieldName("type", e.lang), callerQName)
+			if val := vd.ChildByFieldName("value", e.lang); val != nil {
+				e.walkJSTSBody(val, callerQName, false, false)
+			}
+		}
+		return
+
+	case "assignment_expression", "augmented_assignment_expression":
+		if callerQName != e.moduleCaller && node.Type(e.lang) == "assignment_expression" {
 			e.recordJSTSLocalAssign(node, callerQName)
 		}
+		if left := node.ChildByFieldName("left", e.lang); left != nil {
+			e.walkJSTSBody(left, callerQName, true, false)
+		}
+		if right := node.ChildByFieldName("right", e.lang); right != nil {
+			e.walkJSTSBody(right, callerQName, false, false)
+		}
+		return
+
 	case "call_expression":
 		e.recordJSCall(node, callerQName)
+		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
+			e.walkJSTSBody(fnNode, callerQName, false, true)
+		}
+		if ta := node.ChildByFieldName("type_arguments", e.lang); ta != nil {
+			e.collectJSTSTypeRefs(ta, callerQName)
+		}
+		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
+			e.walkJSTSBody(args, callerQName, false, false)
+		}
+		return
+
 	case "new_expression":
 		e.recordJSNewCall(node, callerQName)
+		if ctor := node.ChildByFieldName("constructor", e.lang); ctor != nil {
+			e.collectJSTSTypeRefs(ctor, callerQName)
+		}
+		if ta := node.ChildByFieldName("type_arguments", e.lang); ta != nil {
+			e.collectJSTSTypeRefs(ta, callerQName)
+		}
+		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
+			e.walkJSTSBody(args, callerQName, false, false)
+		}
+		return
+
 	case "jsx_opening_element", "jsx_self_closing_element":
 		if e.cfg.supportsJSX {
 			e.recordJSXComponentCall(node, callerQName)
 		}
+
+	case "type_annotation", "type_arguments", "type_identifier", "nested_type_identifier":
+		e.collectJSTSTypeRefs(node, callerQName)
+		return
+
+	case "member_expression":
+		obj := node.ChildByFieldName("object", e.lang)
+		prop := node.ChildByFieldName("property", e.lang)
+		if !isCallFunc && obj != nil && prop != nil {
+			recv := CollapseWhitespace(obj.Text(e.src))
+			name := strings.TrimSpace(prop.Text(e.src))
+			if recv != "" && name != "" {
+				kind := "field_read"
+				if inWrite {
+					kind = "field_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					ReceiverName:   recv,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		if obj != nil {
+			e.walkJSTSBody(obj, callerQName, false, false)
+		}
+		return
+
+	case "identifier":
+		if !isCallFunc {
+			name := strings.TrimSpace(node.Text(e.src))
+			if name != "" && !isJSTSIgnoredIdent(name) {
+				kind := "value_read"
+				if inWrite {
+					kind = "value_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		return
 	}
 	count := node.NamedChildCount()
 	for i := 0; i < count; i++ {
-		e.collectCalls(node.NamedChild(i), callerQName)
+		e.walkJSTSBody(node.NamedChild(i), callerQName, false, false)
 	}
+}
+
+func (e *jstsExtractor) collectJSTSTypeRefs(node *gotreesitter.Node, enclosingQName string) {
+	if node == nil || enclosingQName == "" {
+		return
+	}
+	switch node.Type(e.lang) {
+	case "required_parameter", "optional_parameter":
+		if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+			e.collectJSTSTypeRefs(tNode, enclosingQName)
+		}
+		return
+	case "nested_type_identifier":
+		modNode := node.ChildByFieldName("module", e.lang)
+		nameNode := node.ChildByFieldName("name", e.lang)
+		if modNode == nil && node.NamedChildCount() >= 2 {
+			modNode = node.NamedChild(0)
+			nameNode = node.NamedChild(1)
+		}
+		if modNode != nil && nameNode != nil {
+			recv := CollapseWhitespace(modNode.Text(e.src))
+			name := strings.TrimSpace(nameNode.Text(e.src))
+			if recv != "" && name != "" {
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: enclosingQName,
+					Name:           name,
+					ReceiverName:   recv,
+					RefKind:        "type_use",
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		return
+	case "type_identifier", "identifier":
+		name := strings.TrimSpace(node.Text(e.src))
+		if name != "" && !isJSTSIgnoredTypeIdent(name) {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           name,
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
+	}
+	for i := 0; i < node.NamedChildCount(); i++ {
+		e.collectJSTSTypeRefs(node.NamedChild(i), enclosingQName)
+	}
+}
+
+func isJSTSIgnoredTypeIdent(name string) bool {
+	switch name {
+	case "string", "number", "boolean", "void", "never", "unknown", "any", "object",
+		"null", "undefined", "symbol", "bigint", "Promise", "Array", "Record",
+		"Partial", "Required", "Readonly", "Pick", "Omit", "Map", "Set", "Error", "Date":
+		return true
+	}
+	return false
+}
+
+func isJSTSIgnoredIdent(name string) bool {
+	if isJSTSIgnoredTypeIdent(name) {
+		return true
+	}
+	switch name {
+	case "this", "super", "true", "false", "console", "window", "document", "globalThis", "Math", "JSON", "Object":
+		return true
+	}
+	return false
 }
 
 func (e *jstsExtractor) recordJSTSLocalVarDecl(decl *gotreesitter.Node, scopeQName string) {

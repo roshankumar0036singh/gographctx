@@ -549,6 +549,9 @@ func (e *pythonExtractor) extractFunction(fnNode *gotreesitter.Node, decorators 
 	e.out.Functions = append(e.out.Functions, fn)
 	fnIdx := len(e.out.Functions) - 1
 
+	e.collectPythonTypeRefs(fnNode.ChildByFieldName("parameters", e.lang), qname)
+	e.collectPythonTypeRefs(fnNode.ChildByFieldName("return_type", e.lang), qname)
+
 	if body != nil {
 		// Walk body statements for nested functions/classes, return exprs, and calls.
 		e.walkFunctionBody(body, qname, fnIdx)
@@ -1055,11 +1058,13 @@ func (e *pythonExtractor) extractAssignment(stmt *gotreesitter.Node, scopeQName 
 		return
 	}
 	var typeStr string
-	if typeNode := stmt.ChildByFieldName("type", e.lang); typeNode != nil {
+	typeNode := stmt.ChildByFieldName("type", e.lang)
+	if typeNode != nil {
 		typeStr = CollapseWhitespace(typeNode.Text(e.src))
 	}
 
 	targets := collectPythonAssignTargets(leftNode, e.lang, e.src)
+	var encQName string
 	for _, name := range targets {
 		if name == "" || name == "_" {
 			continue
@@ -1074,17 +1079,27 @@ func (e *pythonExtractor) extractAssignment(stmt *gotreesitter.Node, scopeQName 
 				Exported:  isPythonExported(name),
 				IsStatic:  true,
 			})
+			if encQName == "" {
+				encQName = enclosingClass.QName
+			}
 			continue
+		}
+		vq := JoinQName(scopeQName, name)
+		if encQName == "" {
+			encQName = vq
 		}
 		e.out.Variables = append(e.out.Variables, parser.ParsedVariable{
 			Name:      name,
-			QName:     JoinQName(scopeQName, name),
+			QName:     vq,
 			Type:      typeStr,
 			StartLine: NodeStartLine(stmt),
 			EndLine:   NodeEndLine(stmt),
 			Exported:  isPythonExported(name),
 			IsConst:   isPythonAllCaps(name),
 		})
+	}
+	if typeNode != nil && encQName != "" {
+		e.collectPythonTypeRefs(typeNode, encQName)
 	}
 }
 
@@ -1107,16 +1122,163 @@ func collectPythonAssignTargets(node *gotreesitter.Node, lang *gotreesitter.Lang
 }
 
 func (e *pythonExtractor) collectCalls(node *gotreesitter.Node, callerQName string) {
+	e.walkPythonBody(node, callerQName, false, false)
+}
+
+func (e *pythonExtractor) walkPythonBody(node *gotreesitter.Node, callerQName string, inWrite, isCallFunc bool) {
 	if node == nil {
 		return
 	}
-	if node.Type(e.lang) == "call" {
+	switch node.Type(e.lang) {
+	case "call":
 		e.recordPythonCall(node, callerQName)
+		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
+			e.walkPythonBody(fnNode, callerQName, false, true)
+		}
+		if argsNode := node.ChildByFieldName("arguments", e.lang); argsNode != nil {
+			e.walkPythonBody(argsNode, callerQName, false, false)
+		}
+		return
+
+	case "assignment", "augmented_assignment":
+		if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+			e.collectPythonTypeRefs(tNode, callerQName)
+		}
+		if left := node.ChildByFieldName("left", e.lang); left != nil {
+			e.walkPythonBody(left, callerQName, true, false)
+		}
+		if right := node.ChildByFieldName("right", e.lang); right != nil {
+			e.walkPythonBody(right, callerQName, false, false)
+		}
+		return
+
+	case "keyword_argument":
+		if val := node.ChildByFieldName("value", e.lang); val != nil {
+			e.walkPythonBody(val, callerQName, false, false)
+		}
+		return
+
+	case "attribute":
+		obj := node.ChildByFieldName("object", e.lang)
+		attr := node.ChildByFieldName("attribute", e.lang)
+		if !isCallFunc && obj != nil && attr != nil {
+			recv := CollapseWhitespace(obj.Text(e.src))
+			name := strings.TrimSpace(attr.Text(e.src))
+			if recv != "" && name != "" {
+				kind := "field_read"
+				if inWrite {
+					kind = "field_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					ReceiverName:   recv,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		if obj != nil {
+			e.walkPythonBody(obj, callerQName, false, false)
+		}
+		return
+
+	case "identifier":
+		if !isCallFunc {
+			name := strings.TrimSpace(node.Text(e.src))
+			if name != "" && !isPythonIgnoredIdent(name) {
+				kind := "value_read"
+				if inWrite {
+					kind = "value_write"
+				}
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: callerQName,
+					Name:           name,
+					RefKind:        kind,
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		return
 	}
+
 	count := node.NamedChildCount()
 	for i := 0; i < count; i++ {
-		e.collectCalls(node.NamedChild(i), callerQName)
+		e.walkPythonBody(node.NamedChild(i), callerQName, false, false)
 	}
+}
+
+func (e *pythonExtractor) collectPythonTypeRefs(node *gotreesitter.Node, enclosingQName string) {
+	if node == nil || enclosingQName == "" {
+		return
+	}
+	switch node.Type(e.lang) {
+	case "typed_parameter", "typed_default_parameter":
+		if tNode := node.ChildByFieldName("type", e.lang); tNode != nil {
+			e.collectPythonTypeRefs(tNode, enclosingQName)
+		}
+		return
+	case "default_parameter", "list_splat_pattern", "dictionary_splat_pattern":
+		return
+	case "attribute":
+		obj := node.ChildByFieldName("object", e.lang)
+		attr := node.ChildByFieldName("attribute", e.lang)
+		if obj != nil && attr != nil {
+			recv := CollapseWhitespace(obj.Text(e.src))
+			name := strings.TrimSpace(attr.Text(e.src))
+			if recv != "" && name != "" {
+				e.out.References = append(e.out.References, parser.ParsedReference{
+					EnclosingQName: enclosingQName,
+					Name:           name,
+					ReceiverName:   recv,
+					RefKind:        "type_use",
+					Line:           NodeStartLine(node),
+					Col:            NodeStartCol(node),
+				})
+			}
+		}
+		return
+	case "identifier":
+		name := strings.TrimSpace(node.Text(e.src))
+		if name != "" && !isPythonIgnoredTypeIdent(name) {
+			e.out.References = append(e.out.References, parser.ParsedReference{
+				EnclosingQName: enclosingQName,
+				Name:           name,
+				RefKind:        "type_use",
+				Line:           NodeStartLine(node),
+				Col:            NodeStartCol(node),
+			})
+		}
+		return
+	}
+	for i := 0; i < node.NamedChildCount(); i++ {
+		e.collectPythonTypeRefs(node.NamedChild(i), enclosingQName)
+	}
+}
+
+func isPythonIgnoredTypeIdent(name string) bool {
+	switch name {
+	case "str", "int", "float", "bool", "bytes", "bytearray", "object", "type",
+		"list", "dict", "set", "frozenset", "tuple", "None", "Any", "Union",
+		"Optional", "Callable", "Sequence", "Mapping", "MutableMapping", "Iterable",
+		"Iterator", "Generator", "Type", "Literal", "Final", "ClassVar", "Self", "Protocol", "ABC":
+		return true
+	}
+	return false
+}
+
+func isPythonIgnoredIdent(name string) bool {
+	if isPythonIgnoredTypeIdent(name) {
+		return true
+	}
+	switch name {
+	case "_", "self", "cls", "True", "False", "len", "range", "enumerate",
+		"zip", "print", "isinstance", "issubclass", "hasattr", "getattr", "setattr", "super":
+		return true
+	}
+	return false
 }
 
 func (e *pythonExtractor) recordPythonCall(callNode *gotreesitter.Node, callerQName string) {

@@ -1313,3 +1313,536 @@ func DedupeResolvedLinks(links []resolver.ResolvedLink) []resolver.ResolvedLink 
 	})
 	return out
 }
+
+// ResolveEnclosingSymbolUID resolves an enclosing function, type, variable, or module
+// QName to its canonical graph.UID.
+func ResolveEnclosingSymbolUID(rc *resolver.ResolutionContext, file *parser.ParsedFile, enclosingQName string, line uint32) graph.UID {
+	if rc != nil && rc.View != nil && enclosingQName != "" && !isSyntheticModuleCaller(enclosingQName) {
+		nodes := rc.View.GetByQName(enclosingQName)
+		if len(nodes) == 1 {
+			return nodes[0].UID
+		}
+		if len(nodes) > 1 {
+			for _, n := range nodes {
+				if line >= n.StartLine && (n.EndLine == 0 || line <= n.EndLine) {
+					return n.UID
+				}
+			}
+			return nodes[0].UID
+		}
+	}
+	return ResolveCallerUIDForFile(rc, file, enclosingQName, line)
+}
+
+// ResolveFileReferences resolves ParsedReference entries (type uses, field reads/writes,
+// composite literal fields, and package/module variable/constant references) using
+// resolved imports, scoped type inference, and rc.View.
+func ResolveFileReferences(
+	file *parser.ParsedFile,
+	rc *resolver.ResolutionContext,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) []resolver.ResolvedReference {
+	if file == nil || len(file.References) == 0 {
+		return nil
+	}
+	if rc == nil {
+		rc = &resolver.ResolutionContext{}
+	}
+
+	fileScope := file.Package
+	if len(file.Functions) > 0 {
+		if p := PackageScopePrefix(file.Functions[0].QName); p != "" {
+			fileScope = p
+		}
+	} else if len(file.Classes) > 0 {
+		if p := PackageScopePrefix(file.Classes[0].QName); p != "" {
+			fileScope = p
+		}
+	}
+
+	type namedImportBinding struct {
+		imp        resolver.ResolvedImport
+		targetName string
+	}
+	impByAlias := make(map[string]resolver.ResolvedImport, len(imports))
+	impByNamed := make(map[string]namedImportBinding)
+	var dotImports []resolver.ResolvedImport
+	for _, imp := range imports {
+		if imp.Alias != "" && imp.Alias != "." && imp.Alias != "_" && imp.Alias != "*" {
+			impByAlias[imp.Alias] = imp
+		}
+		if imp.IsWildcard && !imp.IsExternal {
+			dotImports = append(dotImports, imp)
+		}
+		if len(imp.ImportedNames) == 1 && imp.Alias != "" && imp.Alias != imp.ImportedNames[0] {
+			impByNamed[imp.Alias] = namedImportBinding{imp: imp, targetName: imp.ImportedNames[0]}
+		}
+		for _, name := range imp.ImportedNames {
+			if name != "" {
+				impByNamed[name] = namedImportBinding{imp: imp, targetName: name}
+			}
+		}
+	}
+
+	localClassByQName := make(map[string]parser.ParsedClass, len(file.Classes))
+	localClassByName := make(map[string]parser.ParsedClass, len(file.Classes))
+	for _, cls := range file.Classes {
+		localClassByQName[cls.QName] = cls
+		localClassByName[cls.Name] = cls
+	}
+	localAliasByName := make(map[string]parser.ParsedTypeAlias, len(file.TypeAliases))
+	for _, ta := range file.TypeAliases {
+		localAliasByName[ta.Name] = ta
+	}
+	localVarByName := make(map[string]parser.ParsedVariable, len(file.Variables))
+	for _, v := range file.Variables {
+		localVarByName[v.Name] = v
+	}
+	localFuncByName := make(map[string]parser.ParsedFunction, len(file.Functions))
+	for _, fn := range file.Functions {
+		if !fn.IsMethod {
+			localFuncByName[fn.Name] = fn
+		}
+	}
+
+	isTypeKind := func(k graph.NodeKind) bool {
+		return k == graph.KindClass || k == graph.KindStruct || k == graph.KindInterface ||
+			k == graph.KindEnum || k == graph.KindTypeAlias
+	}
+
+	lookupNodeInViewByPkgOrFile := func(imp resolver.ResolvedImport, name string, matchKind func(graph.NodeKind) bool) (graph.Node, bool) {
+		if rc.View == nil || imp.IsExternal || name == "" {
+			return graph.Node{}, false
+		}
+		if imp.TargetPackage != "" {
+			if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByQName(imp.TargetPackage+"::"+name), func(n graph.Node) bool {
+				return matchKind(n.Kind)
+			}); ok {
+				return n, true
+			}
+		}
+		if imp.TargetFile != "" {
+			if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByFile(imp.TargetFile), func(n graph.Node) bool {
+				return n.Name == name && matchKind(n.Kind)
+			}); ok {
+				return n, true
+			}
+		}
+		return graph.Node{}, false
+	}
+
+	resolveLocalOrViewNode := func(qname string, kind graph.NodeKind, fallbackNode graph.Node) graph.Node {
+		if rc.View != nil && qname != "" {
+			for _, n := range rc.View.GetByQName(qname) {
+				if n.Kind == kind && (n.File == "" || n.File == file.Path) {
+					return n
+				}
+			}
+		}
+		fallbackNode.UID = graph.ComputeNodeUID(fallbackNode)
+		return fallbackNode
+	}
+
+	resolveTypeRef := func(rawRecv, rawName string) (graph.Node, graph.ResolutionTier, string, bool) {
+		name := resolver.StripTypeDecorations(rawName)
+		recv := strings.TrimSpace(rawRecv)
+		if recv == "" {
+			if idx := strings.LastIndex(name, "::"); idx >= 0 {
+				recv = strings.TrimSpace(name[:idx])
+				name = strings.TrimSpace(name[idx+2:])
+			} else if idx := strings.LastIndexByte(name, '.'); idx >= 0 {
+				recv = strings.TrimSpace(name[:idx])
+				name = strings.TrimSpace(name[idx+1:])
+			}
+		}
+		if name == "" {
+			return graph.Node{}, 0, "", false
+		}
+
+		if recv != "" {
+			if imp, ok := impByAlias[recv]; ok {
+				if imp.IsExternal {
+					return graph.Node{}, 0, "", false
+				}
+				if n, found := lookupNodeInViewByPkgOrFile(imp, name, isTypeKind); found {
+					return n, resolver.TierQualifiedImport, "qualified import type: " + n.QName, true
+				}
+			}
+			// Handle qualified module path like crate::pkg::Type or mod/sub::Type
+			if rc.View != nil {
+				normScope := strings.ReplaceAll(recv, "::", "/")
+				if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByQName(normScope+"::"+name), func(n graph.Node) bool {
+					return isTypeKind(n.Kind)
+				}); ok {
+					return n, resolver.TierQualifiedImport, "qualified type: " + n.QName, true
+				}
+			}
+			return graph.Node{}, 0, "", false
+		}
+
+		// Local class/struct/interface/enum or type alias in same file
+		if cls, ok := localClassByName[name]; ok {
+			n := resolveLocalOrViewNode(cls.QName, cls.EffectiveKind(), graph.Node{
+				Kind:      cls.EffectiveKind(),
+				Name:      cls.Name,
+				QName:     cls.QName,
+				File:      file.Path,
+				StartLine: cls.StartLine,
+				EndLine:   cls.EndLine,
+				Language:  file.Language,
+			})
+			return n, resolver.TierLocal, "local type: " + n.QName, true
+		}
+		if ta, ok := localAliasByName[name]; ok {
+			n := resolveLocalOrViewNode(ta.QName, graph.KindTypeAlias, graph.Node{
+				Kind:      graph.KindTypeAlias,
+				Name:      ta.Name,
+				QName:     ta.QName,
+				File:      file.Path,
+				StartLine: ta.StartLine,
+				EndLine:   ta.EndLine,
+				Language:  file.Language,
+			})
+			return n, resolver.TierLocal, "local type alias: " + n.QName, true
+		}
+
+		// Same package / scope
+		if fileScope != "" && rc.View != nil {
+			if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByQName(fileScope+"::"+name), func(n graph.Node) bool {
+				return isTypeKind(n.Kind)
+			}); ok {
+				return n, resolver.TierSamePackage, "same-package type: " + n.QName, true
+			}
+		}
+
+		// Explicitly named import or dot import
+		if nb, ok := impByNamed[name]; ok && !nb.imp.IsExternal {
+			if n, found := lookupNodeInViewByPkgOrFile(nb.imp, nb.targetName, isTypeKind); found {
+				return n, resolver.TierQualifiedImport, "named import type: " + n.QName, true
+			}
+		}
+		for _, dotImp := range dotImports {
+			if n, found := lookupNodeInViewByPkgOrFile(dotImp, name, isTypeKind); found {
+				return n, resolver.TierQualifiedImport, "wildcard import type: " + n.QName, true
+			}
+		}
+
+		// Unique cross-file exported type match
+		if rc.View != nil {
+			if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByName(name), func(n graph.Node) bool {
+				if !isTypeKind(n.Kind) {
+					return false
+				}
+				return n.Exported || PackageScopePrefix(n.QName) == fileScope
+			}); ok {
+				return n, resolver.TierModuleUnique, "unique type: " + n.QName, true
+			}
+		}
+		return graph.Node{}, 0, "", false
+	}
+
+	resolveFieldOnType := func(pkgHint, typeName, typeQName, fieldName string) (graph.Node, bool) {
+		cleanType := resolver.StripTypeDecorations(typeName)
+		if idx := strings.LastIndexByte(cleanType, '.'); idx >= 0 {
+			alias := cleanType[:idx]
+			cleanType = cleanType[idx+1:]
+			if imp, ok := impByAlias[alias]; ok && !imp.IsExternal && imp.TargetPackage != "" {
+				pkgHint = imp.TargetPackage
+				typeQName = pkgHint + "::" + cleanType
+			}
+		}
+		if typeQName == "" && pkgHint != "" && cleanType != "" {
+			typeQName = pkgHint + "::" + cleanType
+		}
+
+		// BFS across embedded / inherited Bases to find KindProperty (or fallback KindFunction method value).
+		visited := make(map[string]struct{}, 4)
+		type qItem struct {
+			qname string
+			name  string
+			pkg   string
+		}
+		queue := []qItem{{qname: typeQName, name: cleanType, pkg: pkgHint}}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			key := cur.qname
+			if key == "" {
+				key = cur.pkg + "::" + cur.name
+			}
+			if _, seen := visited[key]; seen {
+				continue
+			}
+			visited[key] = struct{}{}
+
+			// Check same-file parsed fields
+			if cls, ok := localClassByQName[cur.qname]; ok {
+				for _, f := range cls.Fields {
+					if f.Name == fieldName {
+						n := resolveLocalOrViewNode(f.QName, graph.KindProperty, graph.Node{
+							Kind:      graph.KindProperty,
+							Name:      f.Name,
+							QName:     f.QName,
+							File:      file.Path,
+							StartLine: f.StartLine,
+							EndLine:   f.EndLine,
+							Language:  file.Language,
+							Type:      f.Type,
+							Receiver:  cls.Name,
+						})
+						return n, true
+					}
+				}
+			}
+
+			// Check rc.View for <typeQName>::<fieldName>
+			if rc.View != nil && cur.qname != "" {
+				candQ := cur.qname + "::" + fieldName
+				if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByQName(candQ), func(n graph.Node) bool {
+					return n.Kind == graph.KindProperty || n.Kind == graph.KindVariable
+				}); ok {
+					return n, true
+				}
+				if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByQName(candQ), func(n graph.Node) bool {
+					return n.Kind == graph.KindFunction
+				}); ok {
+					return n, true
+				}
+			}
+
+			// Enqueue Bases
+			var bases []string
+			if cls, ok := localClassByQName[cur.qname]; ok {
+				bases = cls.Bases
+			} else if rc.View != nil && cur.qname != "" {
+				for _, n := range rc.View.GetByQName(cur.qname) {
+					if isTypeKind(n.Kind) && len(n.Bases) > 0 {
+						bases = n.Bases
+						break
+					}
+				}
+			}
+			for _, base := range bases {
+				bPkg, bName := cur.pkg, resolver.StripTypeDecorations(base)
+				if idx := strings.LastIndexByte(bName, '.'); idx >= 0 {
+					alias := bName[:idx]
+					bName = bName[idx+1:]
+					if imp, ok := impByAlias[alias]; ok && !imp.IsExternal && imp.TargetPackage != "" {
+						bPkg = imp.TargetPackage
+					}
+				}
+				bQ := bName
+				if bPkg != "" {
+					bQ = bPkg + "::" + bName
+				}
+				queue = append(queue, qItem{qname: bQ, name: bName, pkg: bPkg})
+			}
+		}
+		return graph.Node{}, false
+	}
+
+	isMemberKind := func(k graph.NodeKind) bool {
+		return k == graph.KindVariable || k == graph.KindProperty || k == graph.KindFunction || isTypeKind(k)
+	}
+
+	type refDedupeKey struct {
+		src  graph.UID
+		tgt  graph.UID
+		kind string
+		line uint32
+		col  uint16
+	}
+	seen := make(map[refDedupeKey]struct{}, len(file.References))
+	sourceUIDCache := make(map[string]graph.UID, 16)
+	var out []resolver.ResolvedReference
+
+	for _, ref := range file.References {
+		if ref.Name == "" || ref.Line == 0 {
+			continue
+		}
+		sourceUID, cachedSrc := sourceUIDCache[ref.EnclosingQName]
+		if !cachedSrc {
+			sourceUID = ResolveEnclosingSymbolUID(rc, file, ref.EnclosingQName, ref.Line)
+			sourceUIDCache[ref.EnclosingQName] = sourceUID
+		}
+		if sourceUID.IsZero() {
+			continue
+		}
+
+		var target graph.Node
+		var tier graph.ResolutionTier
+		var method string
+		var matched bool
+
+		switch ref.RefKind {
+		case "type_use":
+			target, tier, method, matched = resolveTypeRef(ref.ReceiverName, ref.Name)
+
+		case "composite_field":
+			if typeNode, _, _, ok := resolveTypeRef("", ref.ReceiverName); ok {
+				if fld, okF := resolveFieldOnType(PackageScopePrefix(typeNode.QName), typeNode.Name, typeNode.QName, ref.Name); okF {
+					target = fld
+					tier = resolver.TierReceiverType
+					if typeNode.File == file.Path {
+						tier = resolver.TierLocal
+					}
+					method = "composite field: " + fld.QName
+					matched = true
+				}
+			}
+
+		case "field_read", "field_write":
+			enclosingCls := FindEnclosingClass(ref.EnclosingQName, localClassByQName, rc)
+			if recvType, ok := LookupScopedReceiverType(rc, ref.EnclosingQName, enclosingCls.QName, ref.ReceiverName, types, localClassByQName); ok {
+				pkgHint := recvType.Package
+				if pkgHint == "" || pkgHint == file.Package {
+					pkgHint = fileScope
+				}
+				if fld, okF := resolveFieldOnType(pkgHint, recvType.Name, recvType.QName, ref.Name); okF {
+					target = fld
+					tier = resolver.TierReceiverType
+					if resolver.IsSelfOrSuperReceiver(ref.ReceiverName) {
+						tier = resolver.TierSelf
+					}
+					method = ref.RefKind + ": " + fld.QName
+					matched = true
+				}
+			}
+			// Check imported package member (`pkg.Var` or `pkg.FuncVal`) or static enum/type member (`Type.Member`).
+			if !matched && ref.ReceiverName != "" {
+				if imp, hasImp := impByAlias[ref.ReceiverName]; hasImp {
+					if !imp.IsExternal {
+						if n, found := lookupNodeInViewByPkgOrFile(imp, ref.Name, isMemberKind); found {
+							target = n
+							tier = resolver.TierQualifiedImport
+							method = "qualified import " + ref.RefKind + ": " + n.QName
+							matched = true
+						}
+					}
+				} else if rc.View != nil && strings.Contains(ref.ReceiverName, "::") {
+					normScope := strings.ReplaceAll(ref.ReceiverName, "::", "/")
+					if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByQName(normScope+"::"+ref.Name), func(n graph.Node) bool {
+						return isMemberKind(n.Kind)
+					}); ok {
+						target = n
+						tier = resolver.TierQualifiedImport
+						method = "qualified path " + ref.RefKind + ": " + n.QName
+						matched = true
+					}
+				}
+				if !matched {
+					if typeNode, _, _, okT := resolveTypeRef("", ref.ReceiverName); okT {
+						if fld, okF := resolveFieldOnType(PackageScopePrefix(typeNode.QName), typeNode.Name, typeNode.QName, ref.Name); okF {
+							target = fld
+							tier = resolver.TierReceiverType
+							method = "static/type member " + ref.RefKind + ": " + fld.QName
+							matched = true
+						}
+					}
+				}
+			}
+
+		case "value_read", "value_write":
+			// Guard precision: never map local variables or parameters to global symbols of the same name.
+			if _, isLocal := resolver.LookupFlat(types, ref.EnclosingQName, ref.Name); isLocal {
+				continue
+			}
+			if v, ok := localVarByName[ref.Name]; ok {
+				target = resolveLocalOrViewNode(v.QName, graph.KindVariable, graph.Node{
+					Kind:      graph.KindVariable,
+					Name:      v.Name,
+					QName:     v.QName,
+					File:      file.Path,
+					StartLine: v.StartLine,
+					EndLine:   v.EndLine,
+					Language:  file.Language,
+					Type:      v.Type,
+				})
+				tier = resolver.TierLocal
+				method = "local variable: " + target.QName
+				matched = true
+			} else if fn, ok := localFuncByName[ref.Name]; ok {
+				target = nodeForParsedFunc(rc, file.Path, file.Language, fn)
+				tier = resolver.TierLocal
+				method = "local function value: " + target.QName
+				matched = true
+			} else if cls, ok := localClassByName[ref.Name]; ok {
+				target = resolveLocalOrViewNode(cls.QName, cls.EffectiveKind(), graph.Node{
+					Kind:      cls.EffectiveKind(),
+					Name:      cls.Name,
+					QName:     cls.QName,
+					File:      file.Path,
+					StartLine: cls.StartLine,
+					EndLine:   cls.EndLine,
+					Language:  file.Language,
+				})
+				tier = resolver.TierLocal
+				method = "local type value: " + target.QName
+				matched = true
+			} else if fileScope != "" && rc.View != nil {
+				if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByQName(fileScope+"::"+ref.Name), func(n graph.Node) bool {
+					return n.Kind == graph.KindVariable || n.Kind == graph.KindFunction || isTypeKind(n.Kind)
+				}); ok {
+					target = n
+					tier = resolver.TierSamePackage
+					method = "same-package value: " + n.QName
+					matched = true
+				}
+			}
+			if !matched {
+				if nb, ok := impByNamed[ref.Name]; ok && !nb.imp.IsExternal {
+					if n, found := lookupNodeInViewByPkgOrFile(nb.imp, nb.targetName, isMemberKind); found {
+						target = n
+						tier = resolver.TierQualifiedImport
+						method = "named import value: " + n.QName
+						matched = true
+					}
+				}
+			}
+			if !matched {
+				for _, dotImp := range dotImports {
+					if n, found := lookupNodeInViewByPkgOrFile(dotImp, ref.Name, isMemberKind); found {
+						target = n
+						tier = resolver.TierQualifiedImport
+						method = "wildcard import value: " + n.QName
+						matched = true
+						break
+					}
+				}
+			}
+		}
+
+		if !matched || target.UID.IsZero() {
+			continue
+		}
+		col := uint16(ref.Col)
+		dk := refDedupeKey{src: sourceUID, tgt: target.UID, kind: ref.RefKind, line: ref.Line, col: col}
+		if _, dup := seen[dk]; dup {
+			continue
+		}
+		seen[dk] = struct{}{}
+		out = append(out, resolver.ResolvedReference{
+			SourceUID:   sourceUID,
+			SourceQName: ref.EnclosingQName,
+			TargetUID:   target.UID,
+			TargetQName: target.QName,
+			RefKind:     ref.RefKind,
+			Tier:        tier,
+			Line:        ref.Line,
+			Column:      col,
+			Method:      method,
+		})
+	}
+
+	slices.SortFunc(out, func(a, b resolver.ResolvedReference) int {
+		if c := cmp.Compare(a.Line, b.Line); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Column, b.Column); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.TargetQName, b.TargetQName)
+	})
+	return out
+}

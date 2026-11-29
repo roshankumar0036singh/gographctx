@@ -289,4 +289,38 @@ func main() {
 	if !sawSatisfaction {
 		t.Fatalf("expected MemoryRepo -> ReaderStore interface satisfaction, got %+v", sats)
 	}
+
+	// Verify ResolveReferences resolves non-call Go references:
+	// - service.go -> store::Order (type_use from Fetch return type)
+	// - service.go -> OrderService::repo (field_read from s.repo.Load())
+	// - store.go -> Order::ID (composite_field from &Order{ID: id})
+	hasRef := func(fr *resolver.FileResolution, targetQName, refKind string) bool {
+		for _, rr := range fr.References {
+			if rr.TargetQName == targetQName && (refKind == "" || rr.RefKind == refKind) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasRef(serviceRes, "internal/store::Order", "type_use") {
+		t.Fatalf("expected type_use reference to internal/store::Order in service.go, got: %+v", serviceRes.References)
+	}
+	if !hasRef(serviceRes, "internal/service::OrderService::repo", "field_read") {
+		t.Fatalf("expected field_read reference to OrderService::repo in service.go, got: %+v", serviceRes.References)
+	}
+	var storeRes *resolver.FileResolution
+	g.View(func(view *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: view, NameIndex: batch.NameIndex, RepoRoot: repoDir}
+		for _, pf := range batch.Files {
+			if pf.Path == "internal/store/store.go" {
+				storeRes, err = resReg.ResolveFile(context.Background(), pf, rc)
+				if err != nil {
+					t.Fatalf("ResolveFile(store.go) failed: %v", err)
+				}
+			}
+		}
+	})
+	if !hasRef(storeRes, "internal/store::Order::ID", "composite_field") {
+		t.Fatalf("expected composite_field reference to Order::ID in store.go, got: %+v", storeRes.References)
+	}
 }

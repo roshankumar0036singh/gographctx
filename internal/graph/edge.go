@@ -18,6 +18,7 @@ const (
 	EdgeInherits
 	EdgeImplements
 	EdgeDecoratedBy
+	EdgeReferences
 	numEdgeKinds
 )
 
@@ -30,6 +31,7 @@ var edgeKindNames = [numEdgeKinds]string{
 	EdgeInherits:    "INHERITS",
 	EdgeImplements:  "IMPLEMENTS",
 	EdgeDecoratedBy: "DECORATED_BY",
+	EdgeReferences:  "REFERENCES",
 }
 
 // AllEdgeKinds returns all defined valid EdgeKind values in canonical order.
@@ -203,7 +205,7 @@ func (e Edge) Validate() error {
 	if e.Target.IsZero() {
 		return fmt.Errorf("%w: empty target UID", ErrInvalidEdge)
 	}
-	if e.Source == e.Target && !e.Kind.IsCall() {
+	if e.Source == e.Target && !e.Kind.IsCall() && e.Kind != EdgeReferences {
 		return fmt.Errorf("%w: self-loop is not allowed for %s edges", ErrInvalidEdge, e.Kind)
 	}
 	if err := validateTierForKind(e.Kind, e.Tier); err != nil {
@@ -214,7 +216,7 @@ func (e Edge) Validate() error {
 			return fmt.Errorf("%w: call site line must be > 0", ErrInvalidEdge)
 		}
 		siteTier := s.Tier
-		if siteTier == 0 && e.Kind.IsCall() {
+		if siteTier == 0 && (e.Kind.IsCall() || e.Kind == EdgeReferences) {
 			siteTier = e.Tier
 		}
 		if err := validateTierForKind(e.Kind, siteTier); err != nil {
@@ -240,6 +242,10 @@ func validateTierForKind(kind EdgeKind, tier ResolutionTier) error {
 	case EdgeContains:
 		if tier != TierStructural {
 			return fmt.Errorf("%w: %s requires structural tier %d, got %d", ErrInvalidEdge, kind, TierStructural, tier)
+		}
+	case EdgeReferences:
+		if tier > TierTypeNarrowed {
+			return fmt.Errorf("%w: %s cannot have unresolved tier %d", ErrInvalidEdge, kind, tier)
 		}
 	default:
 		if tier > TierSamePackage {

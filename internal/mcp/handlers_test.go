@@ -187,3 +187,111 @@ func TestGetCallersAndImpactSurfaceUnresolvedHints(t *testing.T) {
 		t.Fatalf("expected unresolved_hints in get_impact output, got: %s", rawImpact)
 	}
 }
+
+func TestHandlerGetHierarchyAndTracePath(t *testing.T) {
+	g := graph.New()
+	addN := func(n graph.Node) graph.UID {
+		t.Helper()
+		n.UID = graph.ComputeNodeUID(n)
+		if _, err := g.AddNode(n); err != nil {
+			t.Fatalf("AddNode(%q): %v", n.QName, err)
+		}
+		return n.UID
+	}
+	addE := func(e graph.Edge) {
+		t.Helper()
+		if err := g.AddEdge(e); err != nil {
+			t.Fatalf("AddEdge: %v", err)
+		}
+	}
+
+	iface := addN(graph.Node{Kind: graph.KindInterface, Name: "Saver", QName: "pkg::Saver", File: "pkg/store.go", StartLine: 5, Language: "go"})
+	ifaceSave := addN(graph.Node{Kind: graph.KindFunction, Name: "Save", QName: "pkg::Saver::Save", Receiver: "Saver", File: "pkg/store.go", StartLine: 6, Language: "go"})
+	impl := addN(graph.Node{Kind: graph.KindStruct, Name: "PGStore", QName: "pkg::PGStore", File: "pkg/pg.go", StartLine: 10, Language: "go"})
+	implSave := addN(graph.Node{Kind: graph.KindFunction, Name: "Save", QName: "pkg::PGStore::Save", Receiver: "PGStore", File: "pkg/pg.go", StartLine: 15, Language: "go"})
+	entry := addN(graph.Node{Kind: graph.KindFunction, Name: "Handle", QName: "api::Handle", File: "api/handler.go", StartLine: 10, Language: "go"})
+	execSQL := addN(graph.Node{Kind: graph.KindFunction, Name: "ExecSQL", QName: "pkg::ExecSQL", File: "pkg/pg.go", StartLine: 30, Language: "go"})
+
+	addE(graph.Edge{Source: iface, Target: ifaceSave, Kind: graph.EdgeContains, Tier: graph.TierStructural})
+	addE(graph.Edge{Source: impl, Target: implSave, Kind: graph.EdgeContains, Tier: graph.TierStructural})
+	addE(graph.Edge{Source: impl, Target: iface, Kind: graph.EdgeImplements, Tier: graph.TierStructural})
+	addE(graph.Edge{Source: entry, Target: implSave, Kind: graph.EdgeCalls, Tier: graph.TierReceiverType, Sites: []graph.CallSiteRef{{Line: 14}}})
+	addE(graph.Edge{Source: implSave, Target: execSQL, Kind: graph.EdgeCalls, Tier: graph.TierLocal, Sites: []graph.CallSiteRef{{Line: 20}}})
+
+	h := mcp.NewHandler(g, mcp.FormatterConfig{
+		RepoName:       "demo",
+		FixedTimestamp: "2026-11-28T00:00:00Z",
+	})
+
+	// 1. get_hierarchy on interface
+	hTypeRaw, err := h.HandleCall(context.Background(), "get_hierarchy", json.RawMessage(`{"symbol":"Saver"}`))
+	if err != nil {
+		t.Fatalf("get_hierarchy(Saver) failed: %v", err)
+	}
+	if !strings.Contains(string(hTypeRaw), `"pkg::PGStore"`) || !strings.Contains(string(hTypeRaw), `"IMPLEMENTS"`) {
+		t.Fatalf("expected PGStore IMPLEMENTS in get_hierarchy output: %s", hTypeRaw)
+	}
+
+	// 2. get_hierarchy on method -> shows implementation Save on PGStore
+	hMethRaw, err := h.HandleCall(context.Background(), "get_hierarchy", json.RawMessage(`{"symbol":"pkg::Saver::Save"}`))
+	if err != nil {
+		t.Fatalf("get_hierarchy(Saver::Save) failed: %v", err)
+	}
+	if !strings.Contains(string(hMethRaw), `"is_method":true`) || !strings.Contains(string(hMethRaw), `"pkg::PGStore::Save"`) {
+		t.Fatalf("expected method implementation PGStore::Save in output: %s", hMethRaw)
+	}
+
+	// 3. trace_path Handle -> ExecSQL
+	pathRaw, err := h.HandleCall(context.Background(), "trace_path", json.RawMessage(`{"from_symbol":"api::Handle","to_symbol":"pkg::ExecSQL"}`))
+	if err != nil {
+		t.Fatalf("trace_path failed: %v", err)
+	}
+	if !strings.Contains(string(pathRaw), `"reachable":true`) || !strings.Contains(string(pathRaw), `"length":2`) || !strings.Contains(string(pathRaw), `"pkg::PGStore::Save"`) {
+		t.Fatalf("unexpected trace_path output: %s", pathRaw)
+	}
+
+	// 4. find_references across calls, hierarchy, types, and fields
+	orderStruct := addN(graph.Node{Kind: graph.KindStruct, Name: "Order", QName: "pkg::Order", File: "pkg/order.go", StartLine: 1, Language: "go"})
+	orderID := addN(graph.Node{Kind: graph.KindProperty, Name: "ID", QName: "pkg::Order::ID", Receiver: "Order", File: "pkg/order.go", StartLine: 2, Language: "go"})
+	addE(graph.Edge{Source: orderStruct, Target: orderID, Kind: graph.EdgeContains, Tier: graph.TierStructural})
+	addE(graph.Edge{
+		Source: entry,
+		Target: orderStruct,
+		Kind:   graph.EdgeReferences,
+		Tier:   graph.TierQualifiedImport,
+		Label:  "type_use",
+		Sites:  []graph.CallSiteRef{{Line: 10, Column: 15, Tier: graph.TierQualifiedImport, Label: "type_use"}},
+	})
+	addE(graph.Edge{
+		Source: entry,
+		Target: orderID,
+		Kind:   graph.EdgeReferences,
+		Tier:   graph.TierReceiverType,
+		Label:  "field_read",
+		Sites:  []graph.CallSiteRef{{Line: 12, Column: 10, Tier: graph.TierReceiverType, Label: "field_read"}},
+	})
+
+	refTypeRaw, err := h.HandleCall(context.Background(), "find_references", json.RawMessage(`{"symbol":"pkg::Order","kind_filter":"types"}`))
+	if err != nil {
+		t.Fatalf("find_references(Order, types) failed: %v", err)
+	}
+	if !strings.Contains(string(refTypeRaw), `"api::Handle"`) || !strings.Contains(string(refTypeRaw), `"type_use"`) {
+		t.Fatalf("unexpected find_references(Order, types) output: %s", refTypeRaw)
+	}
+
+	refFieldRaw, err := h.HandleCall(context.Background(), "find_references", json.RawMessage(`{"symbol":"pkg::Order::ID","kind_filter":"fields"}`))
+	if err != nil {
+		t.Fatalf("find_references(Order::ID, fields) failed: %v", err)
+	}
+	if !strings.Contains(string(refFieldRaw), `"api::Handle"`) || !strings.Contains(string(refFieldRaw), `"field_read"`) {
+		t.Fatalf("unexpected find_references(Order::ID, fields) output: %s", refFieldRaw)
+	}
+
+	refIfaceRaw, err := h.HandleCall(context.Background(), "find_references", json.RawMessage(`{"symbol":"pkg::Saver","kind_filter":"hierarchy"}`))
+	if err != nil {
+		t.Fatalf("find_references(Saver, hierarchy) failed: %v", err)
+	}
+	if !strings.Contains(string(refIfaceRaw), `"pkg::PGStore"`) || !strings.Contains(string(refIfaceRaw), `"IMPLEMENTS"`) {
+		t.Fatalf("unexpected find_references(Saver, hierarchy) output: %s", refIfaceRaw)
+	}
+}
