@@ -1,0 +1,93 @@
+name: Publish to npm & GitHub Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+jobs:
+  publish-github-packages:
+    name: Publish to GitHub Packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@roshankumar0036singh"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build scoped npm packages
+        run: |
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          python3 scripts/build_npm_packages.py \
+            --version "$TAG" \
+            --out-dir dist/npm-gh \
+            --scope "@roshankumar0036singh" \
+            --registry "https://npm.pkg.github.com"
+
+      - name: Publish to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for dir in dist/npm-gh/gographctx-*; do
+            npm publish "$dir"
+          done
+          npm publish dist/npm-gh/main
+
+  publish-npmjs:
+    name: Publish to npmjs.org
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build unscoped npm packages
+        run: |
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          python3 scripts/build_npm_packages.py \
+            --version "$TAG" \
+            --out-dir dist/npm-public
+
+      - name: Publish to npmjs.org
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not set; skipping npmjs.org publish."
+            exit 0
+          fi
+          for dir in dist/npm-public/gographctx-*; do
+            npm publish "$dir" --access public --provenance
+          done
+          npm publish dist/npm-public/main --access public --provenance
