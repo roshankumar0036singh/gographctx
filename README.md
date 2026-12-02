@@ -20,6 +20,7 @@
 </p>
 
 <p>
+  <a href="https://mcprush.com/to/gographctx-mcp?ref=badge"><img height="20" src="https://mcprush.com/badge/gographctx-mcp/score.svg" alt="GoGraphCtx MCP on mcprush" /></a>
   <a href="https://m8ven.ai/mcp/roshankumar0036singh-gographctx-8guk9w?s=readme"><img src="https://m8ven.ai/badge/mcp/roshankumar0036singh-gographctx-8guk9w?v=dd88a7ba9bd13a16b4f7c9a81a71be13" alt="M8ven Score" height="20"></a>
   <a href="https://github.com/roshankumar0036singh/gographctx/actions/workflows/unit-tests.yml"><img src="https://github.com/roshankumar0036singh/gographctx/actions/workflows/unit-tests.yml/badge.svg" alt="Unit Tests"></a>
   <a href="https://github.com/roshankumar0036singh/gographctx/actions/workflows/lint-security.yml"><img src="https://github.com/roshankumar0036singh/gographctx/actions/workflows/lint-security.yml/badge.svg" alt="Lint & Security"></a>
