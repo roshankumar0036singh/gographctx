@@ -196,6 +196,12 @@ func (h *Handler) HandleCall(ctx context.Context, toolName string, rawArgs json.
 			payload, err = h.handleTracePath(v, rawArgs)
 		case "find_references":
 			payload, err = h.handleFindReferences(v, rawArgs)
+		case "find_dead_code":
+			payload, err = h.handleFindDeadCode(v, rawArgs)
+		case "get_dependencies":
+			payload, err = h.handleGetDependencies(v, rawArgs)
+		case "get_symbol_source":
+			payload, err = h.handleGetSymbolSource(v, rawArgs)
 		default:
 			err = fmt.Errorf("%w: %q", ErrUnknownTool, toolName)
 		}

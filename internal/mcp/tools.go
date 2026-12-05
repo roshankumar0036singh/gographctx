@@ -471,5 +471,126 @@ func AllToolDefinitions() []ToolDefinition {
 			},
 			OutputSchema: envelopeOutputSchema("Object with found, target symbol, and references array (symbol, edge_kind, category, tier, confidence, sites)."),
 		},
+		{
+			Name:        "find_dead_code",
+			Title:       "Find Potentially Unused Code",
+			Description: "Find indexed symbols with zero incoming calls, references, or inheritance/interface edges, ordered by file and start line. Excludes exported symbols (exclude_exported=true default) and entrypoints/tests/decorators unless include_entrypoints=true, and truncates under token budget (truncated=true). Use for dead-code cleanup; use find_references to inspect callers/uses of a specific symbol.",
+			Annotations: readOnlyAnnotations("Find Potentially Unused Code"),
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"file_pattern": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path or glob pattern (* / ? / substring).",
+					},
+					"kinds": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "Optional list of node kinds to inspect (Function, Class, Struct, Interface, Enum, TypeAlias, Variable).",
+					},
+					"exclude_exported": map[string]any{
+						"type":        "boolean",
+						"default":     true,
+						"description": "When true, skip exported/public symbols to avoid flagging public APIs (default true).",
+					},
+					"include_entrypoints": map[string]any{
+						"type":        "boolean",
+						"default":     false,
+						"description": "When true, include entrypoints, tests, and decorated handlers (default false).",
+					},
+					"include_likely": map[string]any{
+						"type":        "boolean",
+						"default":     true,
+						"description": "Treat Tier 7 LIKELY_CALLS edges as live references (default true).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"default":     50,
+						"description": "Maximum unused symbols to return (default 50).",
+					},
+				},
+			},
+			OutputSchema: envelopeOutputSchema("Object containing symbols array of unreferenced SymbolSummary entries."),
+		},
+		{
+			Name:        "get_dependencies",
+			Title:       "File & Package Dependencies",
+			Description: "Return incoming and outgoing file/package IMPORTS edges for a file path, directory prefix, or '*' (repo-wide), plus optional import cycle detection. Returns found=false if target matches no indexed files, filters external packages when include_external=false, and truncates under limit/token budget. Use for module boundaries and circular imports; use file_outline for symbols in one file or get_impact for symbol call chains.",
+			Annotations: readOnlyAnnotations("File & Package Dependencies"),
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"target": map[string]any{
+						"type":        "string",
+						"default":     "*",
+						"description": "Repo-relative file path, directory/package prefix, or '*' for all files (default '*').",
+					},
+					"direction": map[string]any{
+						"type":        "string",
+						"enum":        []string{"both", "imports", "importers"},
+						"default":     "both",
+						"description": "Dependency direction: outgoing imports, incoming importers, or both (default both).",
+					},
+					"include_external": map[string]any{
+						"type":        "boolean",
+						"default":     true,
+						"description": "Include external/stdlib/third-party package imports (default true).",
+					},
+					"detect_cycles": map[string]any{
+						"type":        "boolean",
+						"default":     false,
+						"description": "Detect internal circular import chains (defaults to true when target is '*').",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"default":     50,
+						"description": "Maximum dependency edges to return (default 50).",
+					},
+				},
+			},
+			OutputSchema: envelopeOutputSchema("Object with found, target, matched_files, imports, importers, and optional cycles array."),
+		},
+		{
+			Name:        "get_symbol_source",
+			Title:       "Read Symbol Source Slice",
+			Description: "Read only the source code lines [start_line, end_line] (plus optional context_lines) for a specific indexed symbol from disk. Returns found=false if symbol or file is missing, ambiguous=true with candidates if short name matches multiple symbols (pass file to disambiguate), and caps output at max_lines (truncated=true). Use to inspect one function or type without reading the whole file; use file_outline for a file's symbol map.",
+			Annotations: readOnlyAnnotations("Read Symbol Source Slice"),
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"symbol"},
+				"properties": map[string]any{
+					"symbol": map[string]any{
+						"type":        "string",
+						"description": "Target symbol name, qualified_name (e.g. pkg::Type::Method), or 32-char UID hex.",
+					},
+					"file": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path to disambiguate common short names.",
+					},
+					"context_lines": map[string]any{
+						"type":        "integer",
+						"minimum":     0,
+						"maximum":     50,
+						"default":     0,
+						"description": "Extra lines to include before start_line and after end_line (default 0).",
+					},
+					"max_lines": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     500,
+						"default":     200,
+						"description": "Maximum source lines to return (default 200).",
+					},
+				},
+			},
+			OutputSchema: envelopeOutputSchema("Object with found, symbol, file, start_line, end_line, source text, and numbered lines array."),
+		},
 	}
 }

@@ -84,9 +84,18 @@ func TestServerStdioProtocolRouting(t *testing.T) {
 		t.Fatalf("unexpected tools/list resp: %+v err=%v", listResp, err)
 	}
 	listJSON, _ := json.Marshal(listResp.Result)
-	for _, toolName := range []string{"find_symbol", "get_callers", "get_callees", "get_impact", "file_outline", "search_code", "repo_overview", "get_hierarchy", "trace_path", "find_references"} {
+	for _, toolName := range []string{
+		"find_symbol", "get_callers", "get_callees", "get_impact", "file_outline",
+		"search_code", "repo_overview", "get_hierarchy", "trace_path", "find_references",
+		"find_dead_code", "get_dependencies", "get_symbol_source",
+	} {
 		if !strings.Contains(string(listJSON), `"`+toolName+`"`) {
 			t.Fatalf("tools/list missing %q: %s", toolName, listJSON)
+		}
+	}
+	for _, td := range mcp.AllToolDefinitions() {
+		if td.Title == "" || td.Annotations == nil || !td.Annotations.ReadOnlyHint || len(td.OutputSchema) == 0 {
+			t.Fatalf("tool %q missing TDQS Grade-A metadata (title=%q annotations=%+v hasOutput=%v)", td.Name, td.Title, td.Annotations, len(td.OutputSchema) > 0)
 		}
 	}
 
