@@ -1529,10 +1529,6 @@ func resolveTSSymbolTypeOrReexport(rc *resolver.ResolutionContext, targetPkg, ta
 	return graph.Node{}, "", false
 }
 
-func inferTSTargetReturnOrClass(rc *resolver.ResolutionContext, target graph.Node, modPkg string, bindings *tsBindings, modScope string) (graph.Node, string, bool) {
-	return inferTSTargetReturnOrClassWithCache(rc, target, modPkg, bindings, modScope, nil)
-}
-
 func inferTSTargetReturnOrClassWithCache(rc *resolver.ResolutionContext, target graph.Node, modPkg string, bindings *tsBindings, modScope string, cache map[string]*tsBindings) (graph.Node, string, bool) {
 	if target.UID.IsZero() {
 		return graph.Node{}, "", false
@@ -1780,14 +1776,6 @@ func resolveTSBaseRef(
 	return curPkg, clean
 }
 
-func resolveTSImportTarget(rc *resolver.ResolutionContext, cfg TSConfig, fileDir, spec string) (targetFile, targetScope string, isNodeModules, found bool) {
-	var meta *tsRepoMeta
-	if rc != nil && rc.RepoRoot != "" {
-		meta = getTSRepoMeta(rc.RepoRoot)
-	}
-	return resolveTSImportTargetWithMeta(rc, meta, cfg, fileDir, spec)
-}
-
 func resolveTSImportTargetWithMeta(rc *resolver.ResolutionContext, meta *tsRepoMeta, cfg TSConfig, fileDir, spec string) (targetFile, targetScope string, isNodeModules, found bool) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
@@ -1914,14 +1902,6 @@ func applyTSBaseURL(baseURL, target string) string {
 	return path.Clean(path.Join(baseURL, cleaned))
 }
 
-func probeTSPath(rc *resolver.ResolutionContext, cand string) (targetFile, targetScope string, found bool) {
-	var meta *tsRepoMeta
-	if rc != nil && rc.RepoRoot != "" {
-		meta = getTSRepoMeta(rc.RepoRoot)
-	}
-	return probeTSPathWithMeta(rc, meta, cand)
-}
-
 func probeTSPathWithMeta(rc *resolver.ResolutionContext, meta *tsRepoMeta, cand string) (targetFile, targetScope string, found bool) {
 	cleaned := strings.TrimPrefix(path.Clean(cand), "./")
 	if cleaned == "" {
@@ -2031,16 +2011,6 @@ func tsFileInMemoryExists(rc *resolver.ResolutionContext, slashPath string) bool
 	return false
 }
 
-func resolveNodeModulesImport(rc *resolver.ResolutionContext, startDir, spec string) (targetFile, targetScope string, found bool) {
-	var meta *tsRepoMeta
-	var cfg TSConfig
-	if rc != nil && rc.RepoRoot != "" {
-		meta = getTSRepoMeta(rc.RepoRoot)
-		cfg = meta.cfg
-	}
-	return resolveNodeModulesImportWithMeta(rc, meta, cfg, startDir, spec)
-}
-
 func resolveNodeModulesImportWithMeta(rc *resolver.ResolutionContext, meta *tsRepoMeta, cfg TSConfig, startDir, spec string) (targetFile, targetScope string, found bool) {
 	pkgName, subPath := splitNodePackageSpecifier(spec)
 	if pkgName == "" {
@@ -2091,10 +2061,6 @@ func resolveNodeModulesImportWithMeta(rc *resolver.ResolutionContext, meta *tsRe
 	}
 
 	return "", "", false
-}
-
-func pickPackageEntry(pkg PackageJSON, subKey string) string {
-	return pickPackageEntryWithConditions(pkg, subKey, nil)
 }
 
 func pickPackageEntryWithConditions(pkg PackageJSON, subKey string, conditions []string) string {
@@ -2165,34 +2131,6 @@ func splitNodePackageSpecifier(spec string) (pkgName, subPath string) {
 		subPath = strings.Join(parts[1:], "/")
 	}
 	return pkgName, subPath
-}
-
-func tsFileExists(rc *resolver.ResolutionContext, slashPath string) bool {
-	if rc == nil || slashPath == "" {
-		return false
-	}
-	if rc.LookupFile(slashPath) != nil {
-		return true
-	}
-	if rc.View != nil && len(rc.View.GetByFile(slashPath)) > 0 {
-		return true
-	}
-	if rc.NameIndex != nil {
-		scope := stripTSExt(slashPath)
-		if files := rc.NameIndex.FilesForPackage(scope); len(files) > 0 {
-			for _, f := range files {
-				if normalizeTSPath(f) == slashPath {
-					return true
-				}
-			}
-		}
-	}
-	if rc.RepoRoot != "" {
-		if st, err := os.Stat(filepath.Join(rc.RepoRoot, filepath.FromSlash(slashPath))); err == nil && !st.IsDir() {
-			return true
-		}
-	}
-	return false
 }
 
 func tsModuleScope(file *parser.ParsedFile) string {

@@ -1084,15 +1084,6 @@ func resolveRustSymbolOrReexport(rc *resolver.ResolutionContext, modScope, symNa
 	return graph.Node{}, "", false
 }
 
-func resolveRustAssociatedTarget(
-	rc *resolver.ResolutionContext,
-	b *rustBindings,
-	modScope, recvPath, callee string,
-	cargoInfo CargoInfo,
-) (graph.Node, string, bool) {
-	return resolveRustAssociatedTargetWithContext(rc, b, modScope, "", recvPath, callee, cargoInfo, "", nil)
-}
-
 func resolveRustAssociatedTargetWithContext(
 	rc *resolver.ResolutionContext,
 	b *rustBindings,
@@ -1212,10 +1203,6 @@ func resolveRustAssociatedTargetWithContext(
 	}
 
 	return graph.Node{}, "", false
-}
-
-func resolveRustTypeMethod(rc *resolver.ResolutionContext, modScope, typeName, methodName string) (node graph.Node, viaTrait string, ok bool) {
-	return resolveRustTypeMethodWithContext(rc, modScope, typeName, methodName, nil, "", "", nil)
 }
 
 func resolveRustTypeMethodWithContext(
