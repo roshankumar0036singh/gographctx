@@ -275,3 +275,113 @@ fn caller() -> Result<(), ()> {
 		t.Fatalf("turbofish calls mismatch: %+v", pf.Calls)
 	}
 }
+
+func TestRustParserMutableParamsNestedItemsImplBoundsAndQualifiedCalls(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	rp, err := NewRustParser(mgr)
+	if err != nil {
+		t.Fatalf("NewRustParser failed: %v", err)
+	}
+
+	src := []byte(`pub trait Worker {
+    fn work(&self);
+}
+
+pub struct MyBuf {
+    data: *mut u8,
+}
+
+impl<'a> IntoIterator for &'a MyBuf {
+    type Item = u8;
+    fn into_iter(self) {}
+}
+
+impl Deref for MyBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &[] }
+}
+
+impl<T: Worker> MyBuf {
+    fn run<U: super::Worker>(&self, mut dst: &mut [u8], u: U) {
+        fn inner_helper() {}
+        struct LocalImpl;
+        impl Worker for LocalImpl {
+            fn work(&self) {}
+        }
+        let v = vec![1u8, 2u8];
+        let (a, b) = dst.split_at(1);
+        let _ = <[u8] as PartialOrd<[u8]>>::partial_cmp(a, b);
+        inner_helper();
+        let _ = v.len();
+    }
+}
+`)
+
+	pf, err := rp.Parse(context.Background(), "src/buf.rs", src)
+	if err != nil || pf.HasErrors() {
+		t.Fatalf("Parse failed: err=%v errs=%v", err, pf.ParseErrors)
+	}
+
+	fnByQName := make(map[string]parser.ParsedFunction, len(pf.Functions))
+	for _, fn := range pf.Functions {
+		fnByQName[fn.QName] = fn
+	}
+
+	if _, ok := fnByQName["src::buf::MyBuf::into_iter"]; !ok {
+		t.Fatalf("expected &'a MyBuf impl normalized to src::buf::MyBuf::into_iter, got %+v", pf.Functions)
+	}
+
+	runFn, ok := fnByQName["src::buf::MyBuf::run"]
+	if !ok {
+		t.Fatalf("missing src::buf::MyBuf::run")
+	}
+	if len(runFn.Params) < 1 || runFn.Params[0].Name != "dst" {
+		t.Fatalf("expected mutable param name 'dst', got %+v", runFn.Params)
+	}
+	if !slices.Contains(runFn.Decorators, "rust:bound:T:Worker") || !slices.Contains(runFn.Decorators, "rust:bound:U:super::Worker") {
+		t.Fatalf("expected generic impl/fn bounds in Decorators, got %v", runFn.Decorators)
+	}
+
+	if _, ok := fnByQName["src::buf::MyBuf::run::inner_helper"]; !ok {
+		t.Fatalf("missing nested fn src::buf::MyBuf::run::inner_helper")
+	}
+	if _, ok := fnByQName["src::buf::MyBuf::run::LocalImpl::work"]; !ok {
+		t.Fatalf("missing nested impl method src::buf::MyBuf::run::LocalImpl::work")
+	}
+
+	var sawVec, sawTupleA, sawTupleB bool
+	for _, lv := range pf.LocalVars {
+		switch lv.Name {
+		case "v":
+			if lv.ExplicitType == "Vec" {
+				sawVec = true
+			}
+		case "a":
+			if lv.InitCallee == "split_at" && lv.ResultIndex == 0 {
+				sawTupleA = true
+			}
+		case "b":
+			if lv.InitCallee == "split_at" && lv.ResultIndex == 1 {
+				sawTupleB = true
+			}
+		}
+	}
+	if !sawVec || !sawTupleA || !sawTupleB {
+		t.Fatalf("LocalVars vec/tuple mismatch: %+v", pf.LocalVars)
+	}
+
+	var sawQual bool
+	for _, c := range pf.Calls {
+		if c.CalleeName == "partial_cmp" && c.ReceiverName == "[u8]" && c.Qualifier == "PartialOrd<[u8]>" {
+			sawQual = true
+		}
+	}
+	if !sawQual {
+		t.Fatalf("expected qualified trait call partial_cmp on [u8], got %+v", pf.Calls)
+	}
+}
