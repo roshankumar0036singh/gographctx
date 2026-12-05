@@ -24,7 +24,7 @@ import (
 )
 
 // Version is injected at build time via -ldflags; defaults to dev version.
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 type commonFlags struct {
 	configPath string

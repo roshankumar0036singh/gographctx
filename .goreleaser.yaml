@@ -49,12 +49,10 @@ changelog:
   sort: asc
   use: github
   filters:
-    exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore:"
-      - "Merge pull request"
-      - "Merge branch"
+    include:
+      - '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      - '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      - '^.*?perf(\([[:word:]]+\))??!?:.+$'
   groups:
     - title: "Features"
       regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
@@ -65,8 +63,6 @@ changelog:
     - title: "Performance"
       regexp: '^.*?perf(\([[:word:]]+\))??!?:.+$'
       order: 2
-    - title: "Other Improvements"
-      order: 999
 
 release:
   github:
