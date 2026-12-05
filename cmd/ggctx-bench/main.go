@@ -56,12 +56,9 @@ func runBenchCLI(ctx context.Context, args []string) int {
 		}
 	}
 
-	// Run GoGraphCtx core SLA benchmark suite.
-	flaskOverride := ""
-	if *corpus == "custom" && *repoPath != "" {
-		flaskOverride = *repoPath
-	}
-	perfRes, err := bench.RunPerfSuite(ctx, workDir, resolvedCLI, flaskOverride)
+	// Run GoGraphCtx core SLA benchmark suite against synthetic reference corpora.
+	// Custom --repo targets are evaluated by the comparator suite below without mutating their files.
+	perfRes, err := bench.RunPerfSuite(ctx, workDir, resolvedCLI, "")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "perf suite failed: %v\n", err)
 		return 1

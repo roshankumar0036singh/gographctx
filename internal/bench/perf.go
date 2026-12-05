@@ -139,13 +139,15 @@ func RunPerfSuite(ctx context.Context, workDir, cliBinary, flaskRepoDir string) 
 	}
 	res.Flask = flaskMetric
 
-	// 2. Incremental body + export benchmarks on the indexed Flask repo
-	bodyLat, exportLat, err := measureIncrementalLatencies(ctx, flaskDir)
-	if err != nil {
-		return res, fmt.Errorf("benchmark incremental updates: %w", err)
+	// 2. Incremental body + export benchmarks when synthetic app/helpers.py is present.
+	if _, statErr := os.Stat(filepath.Join(flaskDir, "app", "helpers.py")); statErr == nil {
+		bodyLat, exportLat, err := measureIncrementalLatencies(ctx, flaskDir)
+		if err != nil {
+			return res, fmt.Errorf("benchmark incremental updates: %w", err)
+		}
+		res.IncrementalBody = bodyLat
+		res.IncrementalExport = exportLat
 	}
-	res.IncrementalBody = bodyLat
-	res.IncrementalExport = exportLat
 
 	// 3. MCP tool latency benchmark against the live Flask graph
 	res.MCPQueries = measureMCPLatency(ctx, flaskDir, flaskGraph)
