@@ -66,6 +66,22 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build & Attach MCPB Bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          python3 scripts/build_mcpb_bundles.py \
+            --version "$TAG" \
+            --archives-dir dist \
+            --out-dir dist/mcpb
+          gh release upload "$TAG" dist/mcpb/*.mcpb --clobber
+
       - name: Attest Release Checksums & Archives
         uses: actions/attest-build-provenance@v2
         with:
@@ -73,3 +89,4 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.txt
+            dist/mcpb/*.mcpb
