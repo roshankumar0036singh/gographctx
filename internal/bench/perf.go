@@ -121,6 +121,11 @@ func RunPerfSuite(ctx context.Context, workDir, cliBinary, flaskRepoDir string) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if cliBinary != "" && (filepath.IsAbs(cliBinary) || strings.ContainsAny(cliBinary, `/\`)) {
+		if absCLI, err := filepath.Abs(cliBinary); err == nil {
+			cliBinary = absCLI
+		}
+	}
 	res := PerfSuiteResult{
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	}

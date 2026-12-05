@@ -45,7 +45,7 @@ func runBenchCLI(ctx context.Context, args []string) int {
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
-	resolvedCLI := *cliBin
+	resolvedCLI := strings.TrimSpace(*cliBin)
 	if resolvedCLI == "auto" {
 		built, berr := buildStrippedBinary(ctx, workDir)
 		if berr != nil {
@@ -53,6 +53,10 @@ func runBenchCLI(ctx context.Context, args []string) int {
 			resolvedCLI = ""
 		} else {
 			resolvedCLI = built
+		}
+	} else if resolvedCLI != "" {
+		if absCLI, aerr := resolveCLIBinaryPath(resolvedCLI); aerr == nil {
+			resolvedCLI = absCLI
 		}
 	}
 
@@ -166,6 +170,26 @@ func runBenchCLI(ctx context.Context, args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func resolveCLIBinaryPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if filepath.IsAbs(trimmed) {
+		return filepath.Clean(trimmed), nil
+	}
+	if strings.ContainsAny(trimmed, `/\`) {
+		return filepath.Abs(trimmed)
+	}
+	if _, err := os.Stat(trimmed); err == nil {
+		return filepath.Abs(trimmed)
+	}
+	if found, err := exec.LookPath(trimmed); err == nil {
+		return filepath.Abs(found)
+	}
+	return filepath.Abs(trimmed)
 }
 
 func buildStrippedBinary(ctx context.Context, outDir string) (string, error) {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -44,5 +46,43 @@ func TestCompareBaselineAndMarkdownReport(t *testing.T) {
 		if !strings.Contains(md, want) {
 			t.Fatalf("expected %q in rendered markdown report:\n%s", want, md)
 		}
+	}
+}
+
+func TestResolveCLIBinaryPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "artifacts")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir artifacts: %v", err)
+	}
+	binFile := filepath.Join(binDir, "gographctx")
+	if err := os.WriteFile(binFile, []byte("stub"), 0o755); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	resolved, err := resolveCLIBinaryPath("." + string(filepath.Separator) + filepath.Join("artifacts", "gographctx"))
+	if err != nil {
+		t.Fatalf("resolveCLIBinaryPath returned error: %v", err)
+	}
+	if !filepath.IsAbs(resolved) {
+		t.Fatalf("expected absolute path, got %q", resolved)
+	}
+	wantAbs, err := filepath.Abs(binFile)
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	if resolved != wantAbs {
+		t.Fatalf("got %q, want %q", resolved, wantAbs)
 	}
 }
