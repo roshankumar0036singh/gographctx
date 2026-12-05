@@ -3,6 +3,7 @@ package lang
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -352,6 +353,31 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 	if srcNode := stmt.ChildByFieldName("source", e.lang); srcNode != nil {
 		modPath := unquoteJSString(srcNode.Text(e.src))
 		isRel := isJSRelativePath(modPath)
+		var nsAlias string
+		for i := 0; i < stmt.NamedChildCount(); i++ {
+			c := stmt.NamedChild(i)
+			if c != nil && c.Type(e.lang) == "namespace_export" {
+				for j := 0; j < c.NamedChildCount(); j++ {
+					if id := c.NamedChild(j); id != nil && id.Type(e.lang) == "identifier" {
+						nsAlias = strings.TrimSpace(id.Text(e.src))
+						break
+					}
+				}
+				break
+			}
+		}
+		if nsAlias != "" {
+			e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+				Path:       modPath,
+				Alias:      nsAlias,
+				Line:       line,
+				IsWildcard: true,
+				IsTypeOnly: isTypeOnly,
+				IsRelative: isRel,
+				Exported:   true,
+			})
+			return
+		}
 		if isStar {
 			e.out.Imports = append(e.out.Imports, parser.ParsedImport{
 				Path:       modPath,
@@ -453,13 +479,38 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 		e.extractVariableDecl(decl, scopeQName, callerQName, true, doc)
 	case "identifier":
 		if isDefault {
-			e.exportedNames[strings.TrimSpace(decl.Text(e.src))] = struct{}{}
+			ident := strings.TrimSpace(decl.Text(e.src))
+			e.exportedNames[ident] = struct{}{}
+			e.reexportImportedBinding(ident, "default", line, isTypeOnly)
 		}
 	case "export_clause":
 		for i := 0; i < decl.NamedChildCount(); i++ {
 			if spec := decl.NamedChild(i); spec != nil && spec.Type(e.lang) == "export_specifier" {
-				if nameNode := spec.ChildByFieldName("name", e.lang); nameNode != nil {
-					e.exportedNames[strings.TrimSpace(nameNode.Text(e.src))] = struct{}{}
+				nameNode := spec.ChildByFieldName("name", e.lang)
+				aliasNode := spec.ChildByFieldName("alias", e.lang)
+				var origName, aliasName string
+				if nameNode != nil {
+					origName = strings.TrimSpace(nameNode.Text(e.src))
+				}
+				if aliasNode != nil {
+					aliasName = strings.TrimSpace(aliasNode.Text(e.src))
+				}
+				if origName == "" {
+					continue
+				}
+				e.exportedNames[origName] = struct{}{}
+				exportedAs := origName
+				if aliasName != "" {
+					exportedAs = aliasName
+				}
+				matchedImp := e.reexportImportedBinding(origName, exportedAs, line, isTypeOnly)
+				if !matchedImp && e.cfg.supportsTypes && aliasName != "" && aliasName != origName {
+					e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+						ScopeQName: JoinQName(e.scope, "<export>"),
+						Name:       aliasName,
+						InitAlias:  origName,
+						Line:       line,
+					})
 				}
 			}
 		}
@@ -603,6 +654,29 @@ func (e *jstsExtractor) extractInterface(ifaceNode *gotreesitter.Node, scopeQNam
 					Params:       params,
 					ReturnType:   retType,
 					Signature:    formatJSSignature(false, mname, params, retType),
+					TypeParams:   e.extractTSTypeParams(member.ChildByFieldName("type_parameters", e.lang)),
+					Exported:     true,
+					IsMethod:     true,
+					Decorators:   []string{"ts:interface_method"},
+					Docstring:    LeadingDocComment(member, e.src, e.lang),
+				})
+			case "call_signature":
+				params, _ := e.extractJSParams(member.ChildByFieldName("parameters", e.lang), member)
+				var retType string
+				if rNode := member.ChildByFieldName("return_type", e.lang); rNode != nil {
+					retType = cleanTSTypeAnnotation(rNode.Text(e.src))
+				}
+				e.out.Functions = append(e.out.Functions, parser.ParsedFunction{
+					Name:         "<call>",
+					QName:        JoinQName(qname, "<call>"),
+					Kind:         graph.KindFunction,
+					Receiver:     name,
+					ReceiverType: name,
+					StartLine:    NodeStartLine(member),
+					EndLine:      NodeEndLine(member),
+					Params:       params,
+					ReturnType:   retType,
+					Signature:    formatJSSignature(false, "<call>", params, retType),
 					TypeParams:   e.extractTSTypeParams(member.ChildByFieldName("type_parameters", e.lang)),
 					Exported:     true,
 					IsMethod:     true,
@@ -821,6 +895,65 @@ func (e *jstsExtractor) extractClassField(cls *parser.ParsedClass, fieldNode *go
 		fieldDecs = append(fieldDecs, "js:private")
 	}
 
+	valNode := fieldNode.ChildByFieldName("value", e.lang)
+	if e.cfg.supportsTypes && valNode != nil {
+		if fnVal := e.unwrapTSExprNode(valNode); fnVal != nil && (fnVal.Type(e.lang) == "arrow_function" || fnVal.Type(e.lang) == "function_expression" || fnVal.Type(e.lang) == "generator_function") {
+			isAsync := hasUnnamedChildToken(fnVal, e.src, "async")
+			params, _ := e.extractJSParams(fnVal.ChildByFieldName("parameters", e.lang), fnVal)
+			var retType string
+			if rNode := fnVal.ChildByFieldName("return_type", e.lang); rNode != nil {
+				retType = cleanTSTypeAnnotation(rNode.Text(e.src))
+			}
+			if retType == "" && ftype != "" {
+				if sigRet, sigParams := parseTSFunctionTypeSignature(ftype); sigRet != "" {
+					retType = sigRet
+					if len(sigParams) > 0 && len(params) > 0 {
+						for pi := 0; pi < len(params) && pi < len(sigParams); pi++ {
+							if params[pi].Type == "" && sigParams[pi] != "" {
+								params[pi].Type = sigParams[pi]
+							}
+						}
+					}
+				}
+			}
+			mDecs := append([]string(nil), decs...)
+			if isPrivate {
+				mDecs = append(mDecs, "js:private")
+			}
+			if isStatic {
+				mDecs = append(mDecs, "js:static")
+			}
+			body := fnVal.ChildByFieldName("body", e.lang)
+			qname := JoinQName(cls.QName, fname)
+			e.out.Functions = append(e.out.Functions, parser.ParsedFunction{
+				Name:         fname,
+				QName:        qname,
+				Kind:         graph.KindFunction,
+				Receiver:     cls.Name,
+				ReceiverType: cls.Name,
+				StartLine:    NodeStartLine(fieldNode),
+				EndLine:      NodeEndLine(fieldNode),
+				Params:       params,
+				ReturnType:   retType,
+				Signature:    formatJSSignature(isAsync, fname, params, retType),
+				TypeParams:   e.extractTSTypeParams(fnVal.ChildByFieldName("type_parameters", e.lang)),
+				Exported:     !isPrivate,
+				IsMethod:     true,
+				IsAsync:      isAsync,
+				Decorators:   mDecs,
+				Docstring:    LeadingDocComment(fieldNode, e.src, e.lang),
+				Complexity:   computeJSComplexity(body, e.lang, e.src),
+				ReturnExprs:  e.extractJSReturnExprs(body),
+			})
+			e.collectJSTSTypeRefs(fnVal.ChildByFieldName("parameters", e.lang), qname)
+			e.collectJSTSTypeRefs(fnVal.ChildByFieldName("return_type", e.lang), qname)
+			if body != nil {
+				e.collectCalls(body, qname)
+			}
+			return
+		}
+	}
+
 	cls.Fields = append(cls.Fields, parser.ParsedField{
 		Name:       fname,
 		QName:      JoinQName(cls.QName, fname),
@@ -833,7 +966,7 @@ func (e *jstsExtractor) extractClassField(cls *parser.ParsedClass, fieldNode *go
 		Docstring:  LeadingDocComment(fieldNode, e.src, e.lang),
 	})
 
-	if valNode := fieldNode.ChildByFieldName("value", e.lang); valNode != nil {
+	if valNode != nil {
 		e.collectCalls(valNode, callerQName)
 	}
 }
@@ -874,6 +1007,10 @@ func (e *jstsExtractor) extractClassMethod(cls *parser.ParsedClass, mNode *gotre
 
 	body := mNode.ChildByFieldName("body", e.lang)
 	qname := JoinQName(cls.QName, mname)
+	doc := LeadingDocComment(mNode, e.src, e.lang)
+	if !e.cfg.supportsTypes && doc != "" {
+		params, retType = applyJSDocFunctionTypes(doc, params, retType)
+	}
 
 	e.out.Functions = append(e.out.Functions, parser.ParsedFunction{
 		Name:          mname,
@@ -892,13 +1029,16 @@ func (e *jstsExtractor) extractClassMethod(cls *parser.ParsedClass, mNode *gotre
 		IsAsync:       isAsync,
 		IsConstructor: isConstructor,
 		Decorators:    mDecs,
-		Docstring:     LeadingDocComment(mNode, e.src, e.lang),
+		Docstring:     doc,
 		Complexity:    computeJSComplexity(body, e.lang, e.src),
 		ReturnExprs:   e.extractJSReturnExprs(body),
 	})
 
 	e.collectJSTSTypeRefs(mNode.ChildByFieldName("parameters", e.lang), qname)
 	e.collectJSTSTypeRefs(mNode.ChildByFieldName("return_type", e.lang), qname)
+	if !e.cfg.supportsTypes && doc != "" {
+		e.collectJSDocTypeRefs(doc, qname, NodeStartLine(mNode))
+	}
 
 	if body != nil {
 		e.collectCalls(body, qname)
@@ -926,6 +1066,9 @@ func (e *jstsExtractor) extractFunctionValue(fnNode *gotreesitter.Node, name, sc
 	if rNode := fnNode.ChildByFieldName("return_type", e.lang); rNode != nil {
 		retType = cleanTSTypeAnnotation(rNode.Text(e.src))
 	}
+	if !e.cfg.supportsTypes && doc != "" {
+		params, retType = applyJSDocFunctionTypes(doc, params, retType)
+	}
 	body := fnNode.ChildByFieldName("body", e.lang)
 
 	e.out.Functions = append(e.out.Functions, parser.ParsedFunction{
@@ -948,6 +1091,9 @@ func (e *jstsExtractor) extractFunctionValue(fnNode *gotreesitter.Node, name, sc
 
 	e.collectJSTSTypeRefs(fnNode.ChildByFieldName("parameters", e.lang), qname)
 	e.collectJSTSTypeRefs(fnNode.ChildByFieldName("return_type", e.lang), qname)
+	if !e.cfg.supportsTypes && doc != "" {
+		e.collectJSDocTypeRefs(doc, qname, NodeStartLine(fnNode))
+	}
 
 	if body != nil {
 		e.collectCalls(body, qname)
@@ -1004,16 +1150,39 @@ func (e *jstsExtractor) extractVariableDecl(decl *gotreesitter.Node, scopeQName,
 		if typeNode != nil {
 			typeStr = cleanTSTypeAnnotation(typeNode.Text(e.src))
 		}
-
-		// Handle CommonJS: const x = require("..."); or const { a, b: alias } = require("...");
-		if valNode != nil && isRequireCall(valNode, e.lang, e.src) {
-			e.recordCommonJSRequire(nameNode, valNode, line)
+		if typeStr == "" && !e.cfg.supportsTypes && doc != "" {
+			_, _, typeStr = parseJSDocTypes(doc)
 		}
 
-		if valNode != nil && (valNode.Type(e.lang) == "arrow_function" || valNode.Type(e.lang) == "function_expression" || valNode.Type(e.lang) == "generator_function") && nameNode != nil && nameNode.Type(e.lang) == "identifier" {
+		// Handle CommonJS: const x = require("..."), require("...").Prop, or require("...")(...).
+		if valNode != nil {
+			if reqCall, prop := unwrapRequireCall(valNode, e.lang, e.src); reqCall != nil {
+				e.recordCommonJSRequireProp(nameNode, reqCall, prop, line)
+			}
+		}
+
+		fnVal := valNode
+		if e.cfg.supportsTypes && valNode != nil {
+			fnVal = e.unwrapTSExprNode(valNode)
+		}
+		if fnVal != nil && (fnVal.Type(e.lang) == "arrow_function" || fnVal.Type(e.lang) == "function_expression" || fnVal.Type(e.lang) == "generator_function") && nameNode != nil && nameNode.Type(e.lang) == "identifier" {
 			fnName := strings.TrimSpace(nameNode.Text(e.src))
 			if fnName != "" {
-				e.extractFunctionValue(valNode, fnName, scopeQName, exported, doc, nil)
+				beforeCount := len(e.out.Functions)
+				e.extractFunctionValue(fnVal, fnName, scopeQName, exported, doc, nil)
+				if e.cfg.supportsTypes && typeStr != "" && len(e.out.Functions) > beforeCount {
+					fn := &e.out.Functions[beforeCount]
+					if sigRet, sigParams := parseTSFunctionTypeSignature(typeStr); sigRet != "" {
+						if fn.ReturnType == "" {
+							fn.ReturnType = sigRet
+						}
+						for pi := 0; pi < len(fn.Params) && pi < len(sigParams); pi++ {
+							if fn.Params[pi].Type == "" && sigParams[pi] != "" {
+								fn.Params[pi].Type = sigParams[pi]
+							}
+						}
+					}
+				}
 				continue
 			}
 		}
@@ -1042,7 +1211,7 @@ func (e *jstsExtractor) extractVariableDecl(decl *gotreesitter.Node, scopeQName,
 
 		if valNode != nil {
 			if callerQName == e.moduleCaller && !isRequireCall(valNode, e.lang, e.src) {
-				e.recordJSTSBindingDeclarator("", typeStr, line, nameNode, valNode)
+				e.recordJSTSBindingDeclarator(callerQName, typeStr, line, nameNode, valNode)
 			}
 			e.collectCalls(valNode, callerQName)
 		}
@@ -1058,11 +1227,47 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 		return
 	}
 	if expr.Type(e.lang) == "assignment_expression" {
-		left := expr.ChildByFieldName("left", e.lang)
-		right := expr.ChildByFieldName("right", e.lang)
+		// Unwrap chained assignments such as `exports = module.exports = createApplication`
+		// or `res.set = res.header = function header(...) {}`.
+		cur := expr
+		var leftNodes []*gotreesitter.Node
+		var sawModuleExports bool
+		for cur != nil && cur.Type(e.lang) == "assignment_expression" {
+			l := cur.ChildByFieldName("left", e.lang)
+			r := cur.ChildByFieldName("right", e.lang)
+			if l != nil {
+				leftNodes = append(leftNodes, l)
+				if CollapseWhitespace(l.Text(e.src)) == "module.exports" {
+					sawModuleExports = true
+				}
+			}
+			if r != nil && r.Type(e.lang) == "assignment_expression" {
+				cur = r
+				continue
+			}
+			break
+		}
+		left := cur.ChildByFieldName("left", e.lang)
+		right := cur.ChildByFieldName("right", e.lang)
 		if left != nil && right != nil {
 			leftTxt := CollapseWhitespace(left.Text(e.src))
-			if leftTxt == "module.exports" {
+			if leftTxt == "module.exports" || sawModuleExports {
+				if reqCall, prop := unwrapRequireCall(right, e.lang, e.src); reqCall != nil {
+					if modPath := extractRequirePath(reqCall, e.lang, e.src); modPath != "" {
+						imp := parser.ParsedImport{
+							Path:       modPath,
+							Line:       NodeStartLine(stmt),
+							IsRelative: isJSRelativePath(modPath),
+							IsWildcard: prop == "",
+							Exported:   true,
+						}
+						if prop != "" {
+							imp.Names = []string{prop}
+						}
+						e.out.Imports = append(e.out.Imports, imp)
+						return
+					}
+				}
 				switch right.Type(e.lang) {
 				case "class", "class_declaration":
 					e.extractClass(right, scopeQName, callerQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
@@ -1106,6 +1311,22 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 				}
 			} else if strings.HasPrefix(leftTxt, "module.exports.") || strings.HasPrefix(leftTxt, "exports.") {
 				exportName := leftTxt[strings.LastIndexByte(leftTxt, '.')+1:]
+				if reqCall, prop := unwrapRequireCall(right, e.lang, e.src); reqCall != nil {
+					if modPath := extractRequirePath(reqCall, e.lang, e.src); modPath != "" {
+						imp := parser.ParsedImport{
+							Path:       modPath,
+							Alias:      exportName,
+							Line:       NodeStartLine(stmt),
+							IsRelative: isJSRelativePath(modPath),
+							Exported:   true,
+						}
+						if prop != "" {
+							imp.Names = []string{prop}
+						}
+						e.out.Imports = append(e.out.Imports, imp)
+						return
+					}
+				}
 				switch right.Type(e.lang) {
 				case "function_expression", "arrow_function", "generator_function":
 					e.extractFunctionValue(right, exportName, scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
@@ -1114,13 +1335,153 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 					e.extractClass(right, scopeQName, callerQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
 					return
 				case "identifier":
-					e.exportedNames[strings.TrimSpace(right.Text(e.src))] = struct{}{}
+					ident := strings.TrimSpace(right.Text(e.src))
+					e.exportedNames[ident] = struct{}{}
+					for _, prevImp := range e.out.Imports {
+						if prevImp.Alias == ident && len(prevImp.Names) == 0 {
+							e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+								Path:       prevImp.Path,
+								Alias:      exportName,
+								Line:       NodeStartLine(stmt),
+								IsRelative: prevImp.IsRelative,
+								Exported:   true,
+							})
+							break
+						}
+					}
 					return
+				case "member_expression":
+					if obj := right.ChildByFieldName("object", e.lang); obj != nil {
+						objIdent := strings.TrimSpace(obj.Text(e.src))
+						propNode := right.ChildByFieldName("property", e.lang)
+						var propName string
+						if propNode != nil {
+							propName = strings.TrimSpace(propNode.Text(e.src))
+						}
+						for _, prevImp := range e.out.Imports {
+							if prevImp.Alias == objIdent && len(prevImp.Names) == 0 && propName != "" {
+								e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+									Path:       prevImp.Path,
+									Names:      []string{propName},
+									Alias:      exportName,
+									Line:       NodeStartLine(stmt),
+									IsRelative: prevImp.IsRelative,
+									Exported:   true,
+								})
+								break
+							}
+						}
+					}
+				}
+			} else if strings.Contains(leftTxt, ".prototype.") {
+				// Handle Foo.prototype.bar = function(...) {}
+				parts := strings.SplitN(leftTxt, ".prototype.", 2)
+				if len(parts) == 2 && isSimpleJSIdent(parts[0]) && isSimpleJSIdent(parts[1]) {
+					switch right.Type(e.lang) {
+					case "function_expression", "arrow_function", "generator_function":
+						classQName := scopeQName + "::" + parts[0]
+						e.extractFunctionValue(right, parts[1], classQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
+						return
+					}
+				}
+			} else if dotIdx := strings.LastIndexByte(leftTxt, '.'); dotIdx > 0 && dotIdx < len(leftTxt)-1 {
+				// Handle obj.method = function(...) {} and chained `res.set = res.header = function(...) {}`
+				recvName := leftTxt[:dotIdx]
+				methName := leftTxt[dotIdx+1:]
+				if isSimpleJSIdent(recvName) && isSimpleJSIdent(methName) {
+					switch right.Type(e.lang) {
+					case "function_expression", "arrow_function", "generator_function":
+						// Record earlier chained LHS aliases (e.g. `res.set` in `res.set = res.header = fn`) without re-walking body.
+						for _, ln := range leftNodes[:len(leftNodes)-1] {
+							lTxt := CollapseWhitespace(ln.Text(e.src))
+							if d := strings.LastIndexByte(lTxt, '.'); d > 0 && d < len(lTxt)-1 {
+								rN, mN := lTxt[:d], lTxt[d+1:]
+								if isSimpleJSIdent(rN) && isSimpleJSIdent(mN) && mN != methName {
+									e.out.Functions = append(e.out.Functions, parser.ParsedFunction{
+										Name:      mN,
+										QName:     JoinQName(scopeQName, mN),
+										Kind:      graph.KindFunction,
+										StartLine: NodeStartLine(right),
+										EndLine:   NodeEndLine(right),
+										Exported:  true,
+									})
+								}
+							}
+						}
+						e.extractFunctionValue(right, methName, scopeQName, false, LeadingDocComment(stmt, e.src, e.lang), nil)
+						return
+					}
 				}
 			}
 		}
 	}
 	e.collectCalls(stmt, callerQName)
+}
+
+func isSimpleJSIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9' && i > 0) || c == '_' || c == '$') {
+			return false
+		}
+	}
+	return true
+}
+
+func unwrapRequireCall(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (*gotreesitter.Node, string) {
+	if node == nil {
+		return nil, ""
+	}
+	if isRequireCall(node, lang, src) {
+		return node, ""
+	}
+	if node.Type(lang) == "member_expression" {
+		obj := node.ChildByFieldName("object", lang)
+		prop := node.ChildByFieldName("property", lang)
+		if isRequireCall(obj, lang, src) && prop != nil {
+			return obj, strings.TrimSpace(prop.Text(src))
+		}
+	}
+	if node.Type(lang) == "call_expression" {
+		fn := node.ChildByFieldName("function", lang)
+		if isRequireCall(fn, lang, src) {
+			return fn, ""
+		}
+	}
+	return nil, ""
+}
+
+func extractRequirePath(callNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	args := callNode.ChildByFieldName("arguments", lang)
+	if args == nil || args.NamedChildCount() == 0 {
+		return ""
+	}
+	firstArg := args.NamedChild(0)
+	if firstArg == nil || firstArg.Type(lang) != "string" {
+		return ""
+	}
+	return unquoteJSString(firstArg.Text(src))
+}
+
+func (e *jstsExtractor) recordCommonJSRequireProp(bindingNode, callNode *gotreesitter.Node, prop string, line uint32) {
+	if prop == "" || bindingNode == nil || bindingNode.Type(e.lang) != "identifier" {
+		e.recordCommonJSRequire(bindingNode, callNode, line)
+		return
+	}
+	modPath := extractRequirePath(callNode, e.lang, e.src)
+	if modPath == "" {
+		return
+	}
+	e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+		Path:       modPath,
+		Names:      []string{prop},
+		Alias:      strings.TrimSpace(bindingNode.Text(e.src)),
+		Line:       line,
+		IsRelative: isJSRelativePath(modPath),
+	})
 }
 
 func isRequireCall(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
@@ -1316,24 +1677,30 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 		return
 	}
 	switch node.Type(e.lang) {
+	case "function_declaration", "generator_function_declaration":
+		e.extractFunctionDecl(node, callerQName, false, LeadingDocComment(node, e.src, e.lang), nil)
+		return
+
 	case "lexical_declaration", "variable_declaration":
-		if callerQName != e.moduleCaller {
-			e.recordJSTSLocalVarDecl(node, callerQName)
-		}
+		e.recordJSTSLocalVarDecl(node, callerQName)
 		for i := 0; i < node.NamedChildCount(); i++ {
 			vd := node.NamedChild(i)
 			if vd == nil || vd.Type(e.lang) != "variable_declarator" {
 				continue
 			}
+			nameNode := vd.ChildByFieldName("name", e.lang)
 			e.collectJSTSTypeRefs(vd.ChildByFieldName("type", e.lang), callerQName)
 			if val := vd.ChildByFieldName("value", e.lang); val != nil {
+				if reqCall, prop := unwrapRequireCall(val, e.lang, e.src); reqCall != nil {
+					e.recordCommonJSRequireProp(nameNode, reqCall, prop, NodeStartLine(vd))
+				}
 				e.walkJSTSBody(val, callerQName, false, false)
 			}
 		}
 		return
 
 	case "assignment_expression", "augmented_assignment_expression":
-		if callerQName != e.moduleCaller && node.Type(e.lang) == "assignment_expression" {
+		if node.Type(e.lang) == "assignment_expression" {
 			e.recordJSTSLocalAssign(node, callerQName)
 		}
 		if left := node.ChildByFieldName("left", e.lang); left != nil {
@@ -1347,12 +1714,65 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 	case "call_expression":
 		e.recordJSCall(node, callerQName)
 		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
+			// Detect mixin(target, src) / Object.assign(target, src) to alias target's prototype/methods to src.
+			fnTxt := CollapseWhitespace(fnNode.Text(e.src))
+			if fnTxt == "mixin" || fnTxt == "Object.assign" {
+				if args := node.ChildByFieldName("arguments", e.lang); args != nil && args.NamedChildCount() >= 2 {
+					arg0 := args.NamedChild(0)
+					arg1 := args.NamedChild(1)
+					if arg0 != nil && arg1 != nil && arg0.Type(e.lang) == "identifier" && arg1.Type(e.lang) == "identifier" {
+						tName := strings.TrimSpace(arg0.Text(e.src))
+						sName := strings.TrimSpace(arg1.Text(e.src))
+						if tName != "" && sName != "" && sName != "EventEmitter" {
+							e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+								ScopeQName: callerQName,
+								Name:       tName,
+								InitAlias:  sName,
+								Line:       NodeStartLine(node),
+							})
+						}
+					}
+				}
+			} else if fnTxt == "Object.defineProperty" {
+				// Detect Object.defineProperty(this, 'router', { get: function() { ... return router; } })
+				if args := node.ChildByFieldName("arguments", e.lang); args != nil && args.NamedChildCount() >= 3 {
+					arg0 := args.NamedChild(0)
+					arg1 := args.NamedChild(1)
+					arg2 := args.NamedChild(2)
+					if arg0 != nil && arg1 != nil && arg2 != nil && arg0.Type(e.lang) == "this" && arg1.Type(e.lang) == "string" && arg2.Type(e.lang) == "object" {
+						propName := unquoteJSString(arg1.Text(e.src))
+						if propName != "" {
+							for pIdx := 0; pIdx < arg2.NamedChildCount(); pIdx++ {
+								pair := arg2.NamedChild(pIdx)
+								if pair == nil || pair.Type(e.lang) != "pair" {
+									continue
+								}
+								k := pair.ChildByFieldName("key", e.lang)
+								v := pair.ChildByFieldName("value", e.lang)
+								if k != nil && v != nil && strings.TrimSpace(k.Text(e.src)) == "get" {
+									if rets := e.extractJSReturnExprs(v.ChildByFieldName("body", e.lang)); len(rets) > 0 && rets[0].InitAlias != "" {
+										e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+											ScopeQName: callerQName,
+											Name:       "this." + propName,
+											InitAlias:  rets[0].InitAlias,
+											Line:       NodeStartLine(node),
+										})
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			e.walkJSTSBody(fnNode, callerQName, false, true)
 		}
 		if ta := node.ChildByFieldName("type_arguments", e.lang); ta != nil {
 			e.collectJSTSTypeRefs(ta, callerQName)
 		}
 		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
+			if e.cfg.supportsTypes {
+				e.recordTSCallbackArgParams(node, args, callerQName)
+			}
 			e.walkJSTSBody(args, callerQName, false, false)
 		}
 		return
@@ -1369,6 +1789,16 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 			e.walkJSTSBody(args, callerQName, false, false)
 		}
 		return
+
+	case "return_statement":
+		if e.cfg.supportsTypes && node.NamedChildCount() > 0 {
+			e.recordTSReturnCallbackParams(node.NamedChild(0), callerQName)
+		}
+
+	case "arrow_function", "function_expression", "generator_function":
+		if e.cfg.supportsTypes {
+			e.recordTSExplicitCallbackParams(node, callerQName)
+		}
 
 	case "jsx_opening_element", "jsx_self_closing_element":
 		if e.cfg.supportsJSX {
@@ -1502,6 +1932,12 @@ func isJSTSIgnoredIdent(name string) bool {
 }
 
 func (e *jstsExtractor) recordJSTSLocalVarDecl(decl *gotreesitter.Node, scopeQName string) {
+	var jsDocVarType string
+	if !e.cfg.supportsTypes {
+		if doc := LeadingDocComment(decl, e.src, e.lang); doc != "" {
+			_, _, jsDocVarType = parseJSDocTypes(doc)
+		}
+	}
 	for i := 0; i < decl.NamedChildCount(); i++ {
 		vd := decl.NamedChild(i)
 		if vd == nil || vd.Type(e.lang) != "variable_declarator" {
@@ -1512,6 +1948,9 @@ func (e *jstsExtractor) recordJSTSLocalVarDecl(decl *gotreesitter.Node, scopeQNa
 		var explicitType string
 		if tNode := vd.ChildByFieldName("type", e.lang); tNode != nil {
 			explicitType = cleanTSTypeAnnotation(tNode.Text(e.src))
+		}
+		if explicitType == "" && jsDocVarType != "" {
+			explicitType = jsDocVarType
 		}
 		e.recordJSTSBindingDeclarator(scopeQName, explicitType, NodeStartLine(vd), nameNode, val)
 	}
@@ -1632,6 +2071,32 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 		return
 	}
 	switch rhs.Type(e.lang) {
+	case "this":
+		lv.InitAlias = "this"
+	case "array":
+		if lv.ExplicitType == "" {
+			lv.ExplicitType = "Array"
+		}
+	case "object":
+		if lv.ExplicitType == "" {
+			lv.ExplicitType = "Object"
+		}
+	case "string", "template_string":
+		if lv.ExplicitType == "" {
+			lv.ExplicitType = "String"
+		}
+	case "number":
+		if lv.ExplicitType == "" {
+			lv.ExplicitType = "Number"
+		}
+	case "true", "false":
+		if lv.ExplicitType == "" {
+			lv.ExplicitType = "Boolean"
+		}
+	case "regex":
+		if e.cfg.supportsTypes && lv.ExplicitType == "" {
+			lv.ExplicitType = "RegExp"
+		}
 	case "new_expression":
 		if ctor := rhs.ChildByFieldName("constructor", e.lang); ctor != nil {
 			lv.IsConstructor = true
@@ -1727,6 +2192,15 @@ func (e *jstsExtractor) recordJSCall(callNode *gotreesitter.Node, callerQName st
 			call.IsDynamic = true
 			call.CalleeName = CollapseWhitespace(idx.Text(e.src))
 		}
+	case "call_expression":
+		if fn := fnNode.ChildByFieldName("function", e.lang); fn != nil && isRequireCall(fnNode, e.lang, e.src) {
+			// Nested call like `require('debug')('tag')`: inner require() is recorded by walkJSTSBody; mark outer as external require call.
+			call.CalleeName = "require"
+			e.out.Calls = append(e.out.Calls, call)
+			return
+		}
+		call.IsDynamic = true
+		call.CalleeName = CollapseWhitespace(fnNode.Text(e.src))
 	default:
 		call.IsDynamic = true
 		call.CalleeName = CollapseWhitespace(fnNode.Text(e.src))
@@ -1948,4 +2422,450 @@ func formatJSSignature(isAsync bool, name string, params []graph.Param, ret stri
 		b.WriteString(ret)
 	}
 	return b.String()
+}
+
+func parseJSDocTypes(doc string) (paramTypes map[string]string, returnType string, varType string) {
+	if doc == "" {
+		return nil, "", ""
+	}
+	for _, rawLine := range strings.Split(doc, "\n") {
+		line := strings.TrimSpace(rawLine)
+		line = strings.TrimPrefix(line, "/**")
+		line = strings.TrimPrefix(line, "/*")
+		line = strings.TrimSuffix(line, "*/")
+		line = strings.TrimSpace(strings.TrimPrefix(line, "*"))
+		if line == "" || !strings.HasPrefix(line, "@") {
+			continue
+		}
+		openBrace := strings.IndexByte(line, '{')
+		closeBrace := -1
+		if openBrace >= 0 {
+			depth := 0
+			for i := openBrace; i < len(line); i++ {
+				if line[i] == '{' {
+					depth++
+				} else if line[i] == '}' {
+					depth--
+					if depth == 0 {
+						closeBrace = i
+						break
+					}
+				}
+			}
+		}
+		if openBrace < 0 || closeBrace <= openBrace {
+			continue
+		}
+		tag := strings.Fields(line[:openBrace])
+		if len(tag) == 0 {
+			continue
+		}
+		rawType := line[openBrace+1 : closeBrace]
+		cleanT := cleanJSDocTypeExpr(rawType)
+		if cleanT == "" {
+			continue
+		}
+		rest := strings.TrimSpace(line[closeBrace+1:])
+		switch tag[0] {
+		case "@param", "@arg", "@argument":
+			if rest == "" {
+				continue
+			}
+			fields := strings.Fields(rest)
+			if len(fields) == 0 {
+				continue
+			}
+			pName := fields[0]
+			pName = strings.TrimPrefix(pName, "[")
+			pName = strings.TrimSuffix(pName, "]")
+			if eq := strings.IndexByte(pName, '='); eq >= 0 {
+				pName = pName[:eq]
+			}
+			pName = strings.TrimPrefix(pName, "...")
+			pName = strings.TrimSpace(pName)
+			if pName != "" && isSimpleJSIdent(pName) {
+				if paramTypes == nil {
+					paramTypes = make(map[string]string)
+				}
+				if _, exists := paramTypes[pName]; !exists {
+					paramTypes[pName] = cleanT
+				}
+			}
+		case "@return", "@returns":
+			if returnType == "" {
+				returnType = cleanT
+			}
+		case "@type":
+			if varType == "" {
+				varType = cleanT
+			}
+		}
+	}
+	return paramTypes, returnType, varType
+}
+
+func cleanJSDocTypeExpr(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "...")
+	s = strings.TrimLeft(s, "?!")
+	s = strings.TrimRight(s, "?!")
+	s = strings.TrimSpace(s)
+	if s == "" || s == "*" || s == "any" || s == "unknown" || s == "void" {
+		return ""
+	}
+	// Handle import('./mod').Type -> Type
+	if strings.HasPrefix(s, "import(") {
+		if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot < len(s)-1 {
+			s = strings.TrimSpace(s[dot+1:])
+		}
+	}
+	// Handle Array.<T> / Promise.<T>
+	s = strings.ReplaceAll(s, ".<", "<")
+	if strings.HasSuffix(s, "[]") {
+		return "Array"
+	}
+	// Pick first concrete non-nullish branch from union `String|Array` or `OrderService|null`
+	if strings.Contains(s, "|") {
+		for _, part := range strings.Split(s, "|") {
+			c := cleanJSDocTypeExpr(part)
+			if c != "" && c != "null" && c != "undefined" {
+				return c
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(s, "Array<") || strings.HasPrefix(s, "ReadonlyArray<") {
+		return "Array"
+	}
+	if strings.HasPrefix(s, "Promise<") && strings.HasSuffix(s, ">") {
+		return s
+	}
+	return cleanTSTypeAnnotation(s)
+}
+
+func applyJSDocFunctionTypes(doc string, params []graph.Param, retType string) ([]graph.Param, string) {
+	pMap, jRet, _ := parseJSDocTypes(doc)
+	if len(pMap) > 0 && len(params) > 0 {
+		updated := make([]graph.Param, len(params))
+		copy(updated, params)
+		for i := range updated {
+			if updated[i].Type == "" {
+				if jt, ok := pMap[updated[i].Name]; ok {
+					updated[i].Type = jt
+				}
+			}
+		}
+		params = updated
+	}
+	if retType == "" && jRet != "" {
+		retType = jRet
+	}
+	return params, retType
+}
+
+func (e *jstsExtractor) collectJSDocTypeRefs(doc, callerQName string, line uint32) {
+	pMap, jRet, jVar := parseJSDocTypes(doc)
+	seen := make(map[string]struct{})
+	addTypeRef := func(t string) {
+		base := cleanTSTypeAnnotation(t)
+		if lt := strings.IndexByte(base, '<'); lt > 0 {
+			base = base[:lt]
+		}
+		if base == "" || isJSTSIgnoredTypeIdent(base) || isJSTSIgnoredIdent(base) {
+			return
+		}
+		switch strings.ToLower(base) {
+		case "string", "number", "boolean", "function", "array", "object", "buffer", "error", "promise", "null", "undefined":
+			return
+		}
+		if _, dup := seen[base]; dup {
+			return
+		}
+		seen[base] = struct{}{}
+		e.out.References = append(e.out.References, parser.ParsedReference{
+			EnclosingQName: callerQName,
+			Name:           base,
+			RefKind:        "type_use",
+			Line:           line,
+		})
+	}
+	for _, t := range pMap {
+		addTypeRef(t)
+	}
+	if jRet != "" {
+		addTypeRef(jRet)
+	}
+	if jVar != "" {
+		addTypeRef(jVar)
+	}
+}
+
+func (e *jstsExtractor) reexportImportedBinding(origName, exportedAs string, line uint32, isTypeOnly bool) bool {
+	if origName == "" {
+		return false
+	}
+	for _, imp := range e.out.Imports {
+		if imp.Exported {
+			continue
+		}
+		if imp.IsWildcard && imp.Alias == origName {
+			e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+				Path:       imp.Path,
+				Alias:      exportedAs,
+				Line:       line,
+				IsWildcard: true,
+				IsTypeOnly: isTypeOnly || imp.IsTypeOnly,
+				IsRelative: imp.IsRelative,
+				Exported:   true,
+			})
+			return true
+		}
+		if len(imp.Names) == 0 && imp.Alias == origName {
+			e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+				Path:       imp.Path,
+				Alias:      exportedAs,
+				Line:       line,
+				IsWildcard: true,
+				IsTypeOnly: isTypeOnly || imp.IsTypeOnly,
+				IsRelative: imp.IsRelative,
+				Exported:   true,
+			})
+			return true
+		}
+		if imp.Alias == origName && len(imp.Names) == 1 {
+			e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+				Path:       imp.Path,
+				Names:      []string{imp.Names[0]},
+				Alias:      exportedAs,
+				Line:       line,
+				IsTypeOnly: isTypeOnly || imp.IsTypeOnly,
+				IsRelative: imp.IsRelative,
+				Exported:   true,
+			})
+			return true
+		}
+		if imp.Alias == "" && slices.Contains(imp.Names, origName) {
+			alias := ""
+			if exportedAs != "" && exportedAs != origName {
+				alias = exportedAs
+			}
+			e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+				Path:       imp.Path,
+				Names:      []string{origName},
+				Alias:      alias,
+				Line:       line,
+				IsTypeOnly: isTypeOnly || imp.IsTypeOnly,
+				IsRelative: imp.IsRelative,
+				Exported:   true,
+			})
+			return true
+		}
+	}
+	return false
+}
+
+func (e *jstsExtractor) unwrapTSExprNode(n *gotreesitter.Node) *gotreesitter.Node {
+	for n != nil {
+		switch n.Type(e.lang) {
+		case "parenthesized_expression", "non_null_expression", "await_expression":
+			n = n.NamedChild(0)
+			continue
+		case "as_expression", "satisfies_expression", "type_assertion":
+			if expr := n.ChildByFieldName("expression", e.lang); expr != nil {
+				n = expr
+				continue
+			}
+			if n.NamedChildCount() > 0 {
+				n = n.NamedChild(0)
+				continue
+			}
+		}
+		break
+	}
+	return n
+}
+
+func parseTSFunctionTypeSignature(sig string) (retType string, paramTypes []string) {
+	s := strings.TrimSpace(sig)
+	if !strings.HasPrefix(s, "(") {
+		return "", nil
+	}
+	depth := 0
+	closeIdx := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				closeIdx = i
+			}
+		}
+		if closeIdx >= 0 {
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return "", nil
+	}
+	rest := strings.TrimSpace(s[closeIdx+1:])
+	if !strings.HasPrefix(rest, "=>") {
+		return "", nil
+	}
+	ret := strings.TrimSpace(rest[2:])
+	paramSection := strings.TrimSpace(s[1:closeIdx])
+	if paramSection != "" {
+		var cur strings.Builder
+		pDepth := 0
+		flush := func() {
+			p := strings.TrimSpace(cur.String())
+			cur.Reset()
+			if p == "" {
+				return
+			}
+			if colon := findTopLevelColon(p); colon >= 0 {
+				paramTypes = append(paramTypes, strings.TrimSpace(p[colon+1:]))
+			} else {
+				paramTypes = append(paramTypes, "")
+			}
+		}
+		for i := 0; i < len(paramSection); i++ {
+			c := paramSection[i]
+			switch c {
+			case '(', '[', '<', '{':
+				pDepth++
+			case ')', ']', '>', '}':
+				if pDepth > 0 {
+					pDepth--
+				}
+			case ',':
+				if pDepth == 0 {
+					flush()
+					continue
+				}
+			}
+			cur.WriteByte(c)
+		}
+		flush()
+	}
+	return ret, paramTypes
+}
+
+func findTopLevelColon(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(', '[', '<', '{':
+			depth++
+		case ')', ']', '>', '}':
+			if depth > 0 {
+				depth--
+			}
+		case ':':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func (e *jstsExtractor) recordTSCallbackArgParams(callNode, argsNode *gotreesitter.Node, callerQName string) {
+	if callNode == nil || argsNode == nil || callerQName == "" {
+		return
+	}
+	fnNode := callNode.ChildByFieldName("function", e.lang)
+	if fnNode == nil {
+		return
+	}
+	var recvExpr, calleeName string
+	switch fnNode.Type(e.lang) {
+	case "identifier":
+		calleeName = strings.TrimSpace(fnNode.Text(e.src))
+	case "member_expression":
+		if obj := fnNode.ChildByFieldName("object", e.lang); obj != nil {
+			recvExpr = cleanJSReceiverExpr(CollapseWhitespace(obj.Text(e.src)))
+		}
+		if prop := fnNode.ChildByFieldName("property", e.lang); prop != nil {
+			calleeName = strings.TrimSpace(prop.Text(e.src))
+		}
+	default:
+		return
+	}
+	if calleeName == "" {
+		return
+	}
+	var firstTypeArg string
+	if ta := callNode.ChildByFieldName("type_arguments", e.lang); ta != nil && ta.NamedChildCount() > 0 {
+		if t0 := ta.NamedChild(0); t0 != nil {
+			firstTypeArg = CollapseWhitespace(t0.Text(e.src))
+		}
+	}
+	argIdx := 0
+	for i := 0; i < argsNode.NamedChildCount(); i++ {
+		arg := argsNode.NamedChild(i)
+		if arg == nil || arg.Type(e.lang) == "comment" {
+			continue
+		}
+		unwrapped := e.unwrapTSExprNode(arg)
+		if unwrapped != nil && (unwrapped.Type(e.lang) == "arrow_function" || unwrapped.Type(e.lang) == "function_expression" || unwrapped.Type(e.lang) == "generator_function") && argIdx < 16 {
+			params, _ := e.extractJSParams(unwrapped.ChildByFieldName("parameters", e.lang), unwrapped)
+			for pIdx, p := range params {
+				if pIdx >= 16 || p.Name == "" || p.Type != "" || strings.HasPrefix(p.Name, "...") {
+					continue
+				}
+				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+					ScopeQName:       callerQName + "::<cb>",
+					Name:             p.Name,
+					InitReceiver:     recvExpr,
+					InitCallee:       calleeName,
+					DestructuredProp: firstTypeArg,
+					ResultIndex:      uint8(argIdx*16 + pIdx),
+					Line:             NodeStartLine(arg),
+				})
+			}
+		}
+		argIdx++
+	}
+}
+
+func (e *jstsExtractor) recordTSReturnCallbackParams(retExpr *gotreesitter.Node, callerQName string) {
+	if retExpr == nil || callerQName == "" {
+		return
+	}
+	unwrapped := e.unwrapTSExprNode(retExpr)
+	if unwrapped == nil || (unwrapped.Type(e.lang) != "arrow_function" && unwrapped.Type(e.lang) != "function_expression" && unwrapped.Type(e.lang) != "generator_function") {
+		return
+	}
+	params, _ := e.extractJSParams(unwrapped.ChildByFieldName("parameters", e.lang), unwrapped)
+	for pIdx, p := range params {
+		if pIdx >= 16 || p.Name == "" || p.Type != "" || strings.HasPrefix(p.Name, "...") {
+			continue
+		}
+		e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+			ScopeQName:  callerQName + "::<retcb>",
+			Name:        p.Name,
+			ResultIndex: uint8(pIdx),
+			Line:        NodeStartLine(unwrapped),
+		})
+	}
+}
+
+func (e *jstsExtractor) recordTSExplicitCallbackParams(fnNode *gotreesitter.Node, callerQName string) {
+	if fnNode == nil || callerQName == "" {
+		return
+	}
+	params, _ := e.extractJSParams(fnNode.ChildByFieldName("parameters", e.lang), fnNode)
+	line := NodeStartLine(fnNode)
+	for _, p := range params {
+		if p.Name != "" && p.Type != "" && !strings.HasPrefix(p.Name, "...") {
+			e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+				ScopeQName:   callerQName,
+				Name:         p.Name,
+				ExplicitType: p.Type,
+				Line:         line,
+			})
+		}
+	}
 }

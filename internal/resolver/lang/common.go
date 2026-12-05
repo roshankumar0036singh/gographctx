@@ -228,6 +228,25 @@ func LookupScopedReceiverType(
 			return info, true
 		}
 	}
+	if pkgPrefix := PackageScopePrefix(callerQName); pkgPrefix != "" {
+		modCaller := pkgPrefix + "::<module>"
+		if modCaller != callerQName {
+			if info, ok := resolver.LookupFlat(types, modCaller, recv); ok {
+				return info, true
+			}
+		}
+		if info, ok := resolver.LookupFlat(types, pkgPrefix, recv); ok {
+			return info, true
+		}
+		if sep := strings.Index(callerQName, "::"); sep > 0 {
+			rootMod := callerQName[:sep] + "::<module>"
+			if rootMod != modCaller && rootMod != callerQName {
+				if info, ok := resolver.LookupFlat(types, rootMod, recv); ok {
+					return info, true
+				}
+			}
+		}
+	}
 
 	parts := splitReceiverChain(recv)
 	if len(parts) == 0 {
@@ -640,7 +659,62 @@ func InferUnannotatedReturnType(rc *resolver.ResolutionContext, fnNode graph.Nod
 	return unanimous
 }
 
+func resolveModuleDefaultFuncInView(rc *resolver.ResolutionContext, modStem string, depth int) (string, bool) {
+	if rc == nil || rc.View == nil || depth > 6 {
+		return "", false
+	}
+	if modStem == "." || modStem == "" {
+		modStem = "index"
+	}
+	var candFiles []string
+	if rc.NameIndex != nil {
+		candFiles = rc.NameIndex.FilesForPackage(modStem)
+	}
+	if len(candFiles) == 0 {
+		for _, ext := range []string{".js", ".ts", ".mjs", ".cjs"} {
+			candFiles = append(candFiles, modStem+ext)
+		}
+	}
+	for _, fpath := range candFiles {
+		pf := rc.LookupFile(fpath)
+		if pf == nil {
+			continue
+		}
+		for _, fn := range pf.Functions {
+			if fn.Exported && !fn.IsMethod {
+				for _, n := range rc.View.GetByQName(fn.QName) {
+					if n.Kind == graph.KindFunction {
+						if n.ReturnType != "" {
+							return resolver.StripTypeDecorations(n.ReturnType), true
+						}
+						if ret := InferUnannotatedReturnType(rc, n, depth+1); ret != "" {
+							return ret, true
+						}
+					}
+				}
+			}
+		}
+		for _, imp := range pf.Imports {
+			if imp.Exported && imp.IsWildcard && imp.IsRelative {
+				dir := path.Dir(strings.ReplaceAll(pf.Path, "\\", "/"))
+				if dir == "." {
+					dir = ""
+				}
+				next := strings.TrimPrefix(path.Clean(path.Join(dir, imp.Path)), "./")
+				nextStem := strings.TrimSuffix(next, path.Ext(next))
+				if ret, ok := resolveModuleDefaultFuncInView(rc, nextStem, depth+1); ok {
+					return ret, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFile, fn parser.ParsedFunction, re parser.ParsedLocalVar, depth int) string {
+	if depth > 6 {
+		return ""
+	}
 	if re.ExplicitType != "" {
 		return resolver.StripTypeDecorations(re.ExplicitType)
 	}
@@ -663,9 +737,22 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 				if lv.ExplicitType != "" {
 					return resolver.StripTypeDecorations(lv.ExplicitType)
 				}
-				if lv.InitCallee != "" || lv.IsConstructor {
-					return resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+				if lv.InitCallee != "" || lv.InitAlias != "" || lv.IsConstructor {
+					if r := resolveParsedReturnExpr(rc, pf, fn, lv, depth+1); r != "" {
+						return r
+					}
 				}
+			}
+		}
+		for _, imp := range pf.Imports {
+			if imp.Alias == re.InitAlias && len(imp.Names) == 0 && imp.IsRelative && !imp.Exported {
+				dir := path.Dir(strings.ReplaceAll(pf.Path, "\\", "/"))
+				if dir == "." {
+					dir = ""
+				}
+				joined := path.Clean(path.Join(dir, imp.Path))
+				joined = strings.TrimPrefix(joined, "./")
+				return "mod:" + strings.TrimSuffix(joined, path.Ext(joined))
 			}
 		}
 		return ""
@@ -701,8 +788,22 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 				}
 			}
 		}
-		// Check single imported symbol in pf matching re.InitCallee.
+		// Check single imported symbol or CommonJS module import in pf matching re.InitCallee.
 		for _, imp := range pf.Imports {
+			if len(imp.Names) == 0 && imp.Alias == re.InitCallee && imp.IsRelative && !imp.Exported {
+				dir := path.Dir(strings.ReplaceAll(pf.Path, "\\", "/"))
+				if dir == "." {
+					dir = ""
+				}
+				joined := path.Clean(path.Join(dir, imp.Path))
+				joined = strings.TrimPrefix(joined, "./")
+				if rc.View != nil {
+					modStem := strings.TrimSuffix(joined, path.Ext(joined))
+					if fn, ok := resolveModuleDefaultFuncInView(rc, modStem, depth+1); ok {
+						return fn
+					}
+				}
+			}
 			for _, orig := range imp.Names {
 				bound := orig
 				if imp.Alias != "" && len(imp.Names) == 1 {
@@ -745,11 +846,20 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		return ""
 	}
 
-	// Method call on receiver (`app.test_client()`, `self.factory()`).
+	// Method call on receiver (`app.test_client()`, `self.factory()`, `fs.statSync()`).
 	recvType := ""
 	if re.InitReceiver == "self" || re.InitReceiver == "this" {
 		recvType = resolver.StripTypeDecorations(fn.ReceiverType)
 	} else {
+		for _, imp := range pf.Imports {
+			topRecv := re.InitReceiver
+			if dot := strings.IndexByte(topRecv, '.'); dot >= 0 {
+				topRecv = topRecv[:dot]
+			}
+			if imp.Alias == topRecv && !imp.IsRelative {
+				return "external:" + imp.Path
+			}
+		}
 		for _, p := range fn.Params {
 			if p.Name == re.InitReceiver && p.Type != "" {
 				recvType = resolver.StripTypeDecorations(p.Type)
@@ -1016,6 +1126,9 @@ func IsBuiltinOrExternalReceiver(language, recv string) bool {
 	if base == "" {
 		return false
 	}
+	if strings.HasPrefix(base, "external:") {
+		return true
+	}
 	switch language {
 	case "python":
 		switch base {
@@ -1028,7 +1141,9 @@ func IsBuiltinOrExternalReceiver(language, recv string) bool {
 	case "typescript", "javascript":
 		switch base {
 		case "array", "map", "set", "promise", "console", "math", "json", "date", "regexp", "error", "jest", "vi",
-			"object", "string", "number", "boolean":
+			"object", "string", "number", "boolean", "function", "symbol", "reflect", "proxy", "intl", "weakmap", "weakset",
+			"process", "buffer", "util", "path", "fs", "http", "https", "url", "events", "stream", "crypto", "os", "querystring",
+			"assert", "expect", "should", "sinon", "chai", "mocha", "supertest", "request":
 			return true
 		}
 	case "rust":
@@ -1813,7 +1928,7 @@ func ResolveFileReferences(
 			}
 		}
 
-		if !matched || target.UID.IsZero() {
+		if !matched || target.UID.IsZero() || target.UID == sourceUID {
 			continue
 		}
 		col := uint16(ref.Col)

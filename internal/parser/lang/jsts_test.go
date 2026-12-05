@@ -360,3 +360,85 @@ export class CtorTest {
 		t.Fatalf("constructor parameter properties mismatch: %+v", tsxPF.Classes)
 	}
 }
+
+func TestJSPrototypeAndMemberFunctionExtraction(t *testing.T) {
+	src := []byte(`
+function Router() {}
+Router.prototype.handle = function handle(req, res) {
+	return this.dispatch(req, res);
+};
+Router.prototype.dispatch = function(req, res) {};
+const app = {};
+app.init = function init() {};
+`)
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	p, err := NewJavaScriptParser(mgr)
+	if err != nil {
+		t.Fatalf("NewJavaScriptParser failed: %v", err)
+	}
+	pf, err := p.Parse(context.Background(), "lib/router.js", src)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	names := make(map[string]bool)
+	for _, fn := range pf.Functions {
+		names[fn.Name] = true
+	}
+	for _, want := range []string{"Router", "handle", "dispatch", "init"} {
+		if !names[want] {
+			t.Fatalf("expected extracted function %q in %+v", want, names)
+		}
+	}
+}
+
+func TestJSJSDocTypeAnnotations(t *testing.T) {
+	src := []byte(`
+/**
+ * Process an order.
+ * @param {OrderService} svc
+ * @param {String} [label]
+ * @returns {Promise<Receipt>}
+ */
+function runOrder(svc, label) {
+	/** @type {AuditLogger} */
+	const logger = getLogger();
+	logger.record(label);
+	return svc.execute(label);
+}
+`)
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+	p, err := NewJavaScriptParser(mgr)
+	if err != nil {
+		t.Fatalf("NewJavaScriptParser failed: %v", err)
+	}
+	pf, err := p.Parse(context.Background(), "src/orders.js", src)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if len(pf.Functions) != 1 {
+		t.Fatalf("expected 1 function, got %d", len(pf.Functions))
+	}
+	fn := pf.Functions[0]
+	if fn.ReturnType != "Promise<Receipt>" {
+		t.Fatalf("expected ReturnType=Promise<Receipt>, got %q", fn.ReturnType)
+	}
+	if len(fn.Params) != 2 || fn.Params[0].Type != "OrderService" || fn.Params[1].Type != "String" {
+		t.Fatalf("unexpected params: %+v", fn.Params)
+	}
+	var foundLogger bool
+	for _, lv := range pf.LocalVars {
+		if lv.Name == "logger" && lv.ExplicitType == "AuditLogger" {
+			foundLogger = true
+		}
+	}
+	if !foundLogger {
+		t.Fatalf("expected LocalVar logger with ExplicitType=AuditLogger, got %+v", pf.LocalVars)
+	}
+}
