@@ -8,7 +8,7 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 
-ARG VERSION=0.1.0
+ARG VERSION=0.2.0
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o /out/gographctx ./cmd/gographctx
 
 FROM alpine:3.21

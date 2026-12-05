@@ -28,7 +28,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Binary-15.8%20MB%20Static-22c55e" alt="15.8 MB Static Binary">
   <img src="https://img.shields.io/badge/Database-Zero%20External%20DB-0ea5e9" alt="Zero External DB">
-  <img src="https://img.shields.io/badge/MCP-7%20Focused%20Tools-8b5cf6" alt="7 MCP Tools">
+  <img src="https://img.shields.io/badge/MCP-13%20Focused%20Tools-8b5cf6" alt="13 MCP Tools">
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-Welcome-brightgreen.svg" alt="PRs Welcome"></a>
 </p>
 
@@ -67,7 +67,7 @@ AI coding agents struggle on real codebases for three reasons:
 - **Pure-Go AST & Resolution Engine:** Compiled-in `gotreesitter` parsers (`CGO_ENABLED=0`) for **Go, Python, TypeScript/TSX, JavaScript/JSX, Rust, and Java**.
 - **8-Tier Confidence Model:** Every edge carries explicit confidence (`certain` vs `LIKELY_CALLS` vs `CallSite` evidence). Speculative guesses are never misrepresented as verified facts.
 - **Zero External Graph Database:** Builds an indexed in-memory graph and persists an atomic, zstd-compressed binary snapshot + CRC32C Write-Ahead Log (`.ggctx/index.ggctx`).
-- **7 Token-Budgeted MCP Tools:** Designed around strict LLM context budgets (`default: 4000` tokens) with binary-search shrinking, repo-relative paths, and confidence summaries—instead of 30–50 noisy overlapping tools.
+- **13 Token-Budgeted MCP Tools:** Designed around strict LLM context budgets (`default: 4000` tokens) with binary-search shrinking, repo-relative paths, and confidence summaries—instead of 30–50 noisy overlapping tools.
 - **Real-Time Incremental Watcher (`~22.8ms`):** `fsnotify` re-indexes changed files and affected reverse-dependents in milliseconds alongside live MCP serving.
 
 ---
@@ -178,7 +178,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands (`ggctx-b
 
 ---
 
-## 7 Focused MCP Tools
+## 13 Focused MCP Tools
 
 | Tool | Purpose | Key Parameters |
 |---|---|---|
@@ -189,6 +189,12 @@ See [docs/benchmarks.md](docs/benchmarks.md) for reproduction commands (`ggctx-b
 | `file_outline` | Structured imports, classes, functions, fields, vars | `file`, `include_private` |
 | `search_code` | Multi-filter query with cyclomatic complexity | `name_pattern`, `qname_pattern`, `kinds`, `min_complexity`, `max_complexity` |
 | `repo_overview` | Repo metrics, language mix & coverage summary | `include_top_complex`, `limit` |
+| `get_hierarchy` | Type inheritance/interface & method override hierarchy | `symbol`, `file`, `direction`, `max_depth`, `limit` |
+| `trace_path` | Shortest directed call/dependency paths between symbols | `from_symbol`, `to_symbol`, `max_depth`, `max_paths`, `edge_scope` |
+| `find_references` | All calls, types, field uses & hierarchy references | `symbol`, `file`, `kind_filter`, `include_likely`, `limit` |
+| `find_dead_code` | Potentially unused symbols with zero incoming edges | `file_pattern`, `kinds`, `exclude_exported`, `include_entrypoints`, `limit` |
+| `get_dependencies` | File/package import graph & circular import detection | `target`, `direction`, `include_external`, `detect_cycles`, `limit` |
+| `get_symbol_source` | Token-efficient `[start_line, end_line]` source reader | `symbol`, `file`, `context_lines`, `max_lines` |
 
 Full JSON schemas and envelope examples are documented in [docs/mcp-tools.md](docs/mcp-tools.md).
 
