@@ -78,11 +78,15 @@ func TestResolveCLIBinaryPath(t *testing.T) {
 	if !filepath.IsAbs(resolved) {
 		t.Fatalf("expected absolute path, got %q", resolved)
 	}
-	wantAbs, err := filepath.Abs(binFile)
+	gotInfo, err := os.Stat(resolved)
 	if err != nil {
-		t.Fatalf("abs: %v", err)
+		t.Fatalf("stat resolved %q: %v", resolved, err)
 	}
-	if resolved != wantAbs {
-		t.Fatalf("got %q, want %q", resolved, wantAbs)
+	wantInfo, err := os.Stat(binFile)
+	if err != nil {
+		t.Fatalf("stat target %q: %v", binFile, err)
+	}
+	if !os.SameFile(gotInfo, wantInfo) {
+		t.Fatalf("resolved %q does not point to %q", resolved, binFile)
 	}
 }
