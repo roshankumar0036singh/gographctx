@@ -60,8 +60,9 @@ type TextContent struct {
 
 // CallToolResult wraps formatted tool JSON output per MCP specification.
 type CallToolResult struct {
-	Content []TextContent `json:"content"`
-	IsError bool          `json:"isError,omitempty"`
+	Content           []TextContent `json:"content"`
+	StructuredContent any           `json:"structuredContent,omitempty"`
+	IsError           bool          `json:"isError,omitempty"`
 }
 
 // Server serves MCP JSON-RPC 2.0 messages over stdio streams, routing protocol
@@ -263,6 +264,7 @@ func (s *Server) handleInitialize(params json.RawMessage) (any, *RPCError) {
 			"name":    "gographctx",
 			"version": s.version,
 		},
+		"instructions": "Read-only code-graph server. Symbols can be addressed by short name, qualified_name (pkg::Type::Method), or 32-char UID hex. Call edges include confidence_summary (certain vs likely vs unresolved); unresolved calls are never fabricated into edges. Responses are bounded by token_budget and set truncated=true when items are trimmed.",
 	}, nil
 }
 
@@ -292,8 +294,12 @@ func (s *Server) handleToolsCall(ctx context.Context, params json.RawMessage) (a
 		return nil, &RPCError{Code: rpcErrInternal, Message: err.Error()}
 	}
 
+	var structured any
+	_ = json.Unmarshal(outBytes, &structured)
+
 	return CallToolResult{
-		Content: []TextContent{{Type: "text", Text: string(outBytes)}},
+		Content:           []TextContent{{Type: "text", Text: string(outBytes)}},
+		StructuredContent: structured,
 	}, nil
 }
 
