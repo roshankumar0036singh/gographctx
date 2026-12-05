@@ -186,3 +186,36 @@ func TestCLIBinaryStartupUnderTarget(t *testing.T) {
 		t.Fatalf("CLI startup unexpectedly slow: %v", elapsed)
 	}
 }
+
+func TestRunExportImportBundle(t *testing.T) {
+	srcRepo := createCLIFixtureRepo(t)
+	ctx := context.Background()
+
+	var idxOut, idxErr strings.Builder
+	if code := run(ctx, []string{"index", srcRepo, "--format", "json"}, nil, &idxOut, &idxErr); code != 0 {
+		t.Fatalf("index failed (%d): %s", code, idxErr.String())
+	}
+
+	bundlePath := filepath.Join(t.TempDir(), "demo.ggctx.tar.gz")
+	var expOut, expErr strings.Builder
+	if code := run(ctx, []string{"export", srcRepo, "--out", bundlePath, "--format", "json"}, nil, &expOut, &expErr); code != 0 {
+		t.Fatalf("export failed (%d): %s", code, expErr.String())
+	}
+	if !strings.Contains(expOut.String(), "bundle_path") {
+		t.Fatalf("unexpected export output: %s", expOut.String())
+	}
+
+	dstRepo := t.TempDir()
+	var impOut, impErr strings.Builder
+	if code := run(ctx, []string{"import", bundlePath, dstRepo, "--format", "json"}, nil, &impOut, &impErr); code != 0 {
+		t.Fatalf("import failed (%d): %s", code, impErr.String())
+	}
+	if _, err := os.Stat(filepath.Join(dstRepo, ".ggctx", "index.ggctx")); err != nil {
+		t.Fatalf("expected imported snapshot in dstRepo: %v", err)
+	}
+
+	var stOut, stErr strings.Builder
+	if code := run(ctx, []string{"stats", dstRepo, "--format", "json"}, nil, &stOut, &stErr); code != 0 {
+		t.Fatalf("stats on imported repo failed (%d): %s", code, stErr.String())
+	}
+}

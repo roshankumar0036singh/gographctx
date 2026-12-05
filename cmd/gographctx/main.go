@@ -71,6 +71,10 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer, errOut
 		return runQuery(ctx, rest, out, errOut)
 	case "stats":
 		return runStats(rest, out, errOut)
+	case "export":
+		return runExport(rest, out, errOut)
+	case "import":
+		return runImport(rest, out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q\n\n", subcmd)
 		printUsage(errOut)
@@ -640,6 +644,132 @@ func reorderFlagsBeforeArgs(args []string, valueFlags map[string]bool) []string 
 	return append(flags, positionals...)
 }
 
+func runExport(args []string, out io.Writer, errOut io.Writer) int {
+	var cf commonFlags
+	var outPath string
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	registerCommonFlags(fs, &cf, "text")
+	fs.StringVar(&outPath, "out", "", "destination bundle path (default <repo>.ggctx.tar.gz)")
+	reordered := reorderFlagsBeforeArgs(args, map[string]bool{
+		"config":  true,
+		"workers": true,
+		"format":  true,
+		"out":     true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return 2
+	}
+	normFmt, err := validateFormat(cf.format)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, err)
+		return 2
+	}
+	repoPath := "."
+	if fs.NArg() > 0 {
+		repoPath = fs.Arg(0)
+	}
+	absRoot, err := filepath.Abs(repoPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "resolve repo path: %v\n", err)
+		return 1
+	}
+	cfg, err := loadRepoConfig(absRoot, cf)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "load config: %v\n", err)
+		return 1
+	}
+	storeDir := resolveStoreDir(absRoot, cfg)
+	if strings.TrimSpace(outPath) == "" {
+		outPath = filepath.Base(absRoot) + ".ggctx.tar.gz"
+	}
+	absOut, err := filepath.Abs(outPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "resolve output path: %v\n", err)
+		return 1
+	}
+	meta, err := storage.ExportBundle(storeDir, filepath.Base(absRoot), absOut)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "export bundle failed: %v\n", err)
+		return 1
+	}
+	if normFmt == "json" {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"bundle_path": absOut,
+			"store_dir":   storeDir,
+			"metadata":    meta,
+		})
+		return 0
+	}
+	_, _ = fmt.Fprintf(out, "Exported bundle %s (%d nodes, %d edges, manifest=%v)\n",
+		absOut, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	return 0
+}
+
+func runImport(args []string, out io.Writer, errOut io.Writer) int {
+	var cf commonFlags
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	registerCommonFlags(fs, &cf, "text")
+	reordered := reorderFlagsBeforeArgs(args, map[string]bool{
+		"config":  true,
+		"workers": true,
+		"format":  true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return 2
+	}
+	normFmt, err := validateFormat(cf.format)
+	if err != nil {
+		_, _ = fmt.Fprintln(errOut, err)
+		return 2
+	}
+	if fs.NArg() < 1 {
+		_, _ = fmt.Fprintln(errOut, "usage: gographctx import <bundle-path> [repo-path] [--force]")
+		return 2
+	}
+	bundlePath, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "resolve bundle path: %v\n", err)
+		return 1
+	}
+	repoPath := "."
+	if fs.NArg() > 1 {
+		repoPath = fs.Arg(1)
+	}
+	absRoot, err := filepath.Abs(repoPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "resolve repo path: %v\n", err)
+		return 1
+	}
+	cfg, err := loadRepoConfig(absRoot, cf)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "load config: %v\n", err)
+		return 1
+	}
+	storeDir := resolveStoreDir(absRoot, cfg)
+	meta, err := storage.ImportBundle(bundlePath, storeDir, cf.force)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "import bundle failed: %v\n", err)
+		return 1
+	}
+	if normFmt == "json" {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"bundle_path": bundlePath,
+			"store_dir":   storeDir,
+			"metadata":    meta,
+		})
+		return 0
+	}
+	_, _ = fmt.Fprintf(out, "Imported bundle %s -> %s (%d nodes, %d edges, manifest=%v)\n",
+		bundlePath, storeDir, meta.NodeCount, meta.EdgeCount, meta.HasManifest)
+	return 0
+}
+
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `GoGraphCtx — fast, confidence-aware code graph indexer & MCP server
 
@@ -652,6 +782,8 @@ Commands:
   watch [path]                 Watch repository changes and serve/update live graph
   query <tool> [args]          Run an MCP tool query against the indexed graph
   stats <path>                 Display index statistics without tree-sitter overhead
+  export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
+  import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
   version                      Print gographctx and index format version
 
 Common Flags:
