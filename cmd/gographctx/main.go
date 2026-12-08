@@ -75,6 +75,10 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer, errOut
 		return runExport(rest, out, errOut)
 	case "import":
 		return runImport(rest, out, errOut)
+	case "clean":
+		return runClean(rest, out, errOut)
+	case "doctor":
+		return runDoctor(rest, out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q\n\n", subcmd)
 		printUsage(errOut)
@@ -784,6 +788,8 @@ Commands:
   stats <path>                 Display index statistics without tree-sitter overhead
   export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
   import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
+  clean [path]                 Remove index artifacts from the store directory
+  doctor [path]                Validate config, ignore files, snapshot integrity, and print MCP snippet
   version                      Print gographctx and index format version
 
 Common Flags:
