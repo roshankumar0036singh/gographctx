@@ -159,6 +159,130 @@ func TestCLICommandsEndToEnd(t *testing.T) {
 	}
 }
 
+func TestQueryShorthandMapsAllNewTools(t *testing.T) {
+	repo := createCLIFixtureRepo(t)
+	files := map[string]string{
+		"pkg/other.go": `package pkg
+type Other struct{}
+func (o *Other) Fetch(id string) string { return id }
+`,
+		"pkg/unused.go": `package pkg
+func orphan() {}
+`,
+		"pkg/excluded.go": `package pkg
+func unrelatedOrphan() {}
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s) failed: %v", rel, err)
+		}
+	}
+
+	tests := []struct {
+		name    string
+		args    []string
+		want    string
+		wantNot string
+	}{
+		{
+			name: "get_hierarchy positional symbol, file and depth flags",
+			args: []string{"get_hierarchy", "Store", "--file", "pkg/repo.go", "--depth", "2"},
+			want: `"pkg::Store"`,
+		},
+		{
+			name: "find_references symbol and file flags",
+			args: []string{"find_references", "--symbol", "Fetch", "--file", "pkg/repo.go"},
+			want: `"pkg::Store::Fetch"`,
+		},
+		{
+			name: "get_symbol_source symbol and file flags",
+			args: []string{"get_symbol_source", "--symbol", "Fetch", "--file", "pkg/repo.go"},
+			want: `func (s *Store) Fetch(id string) string`,
+		},
+		{
+			name:    "find_dead_code positional file pattern",
+			args:    []string{"find_dead_code", "pkg/unused.go"},
+			want:    `"pkg/unused.go"`,
+			wantNot: `"pkg/excluded.go"`,
+		},
+		{
+			name:    "find_dead_code file flag",
+			args:    []string{"find_dead_code", "--file", "pkg/unused.go"},
+			want:    `"pkg/unused.go"`,
+			wantNot: `"pkg/excluded.go"`,
+		},
+		{
+			name: "get_dependencies positional target",
+			args: []string{"get_dependencies", "pkg"},
+			want: `"target": "pkg"`,
+		},
+		{
+			name: "trace_path from and to flags",
+			args: []string{"trace_path", "--from", "cmd/app::main", "--to", "pkg::Store::Fetch"},
+			want: `"reachable": true`,
+		},
+		{
+			name: "trace_path depth flag",
+			args: []string{"trace_path", "--from", "cmd/app::main", "--to", "pkg::Store::Fetch", "--depth", "2"},
+			want: `"max_depth": 2`,
+		},
+		{
+			name: "get_dependencies target flag",
+			args: []string{"get_dependencies", "--target", "pkg"},
+			want: `"target": "pkg"`,
+		},
+		{
+			name: "trace_path positional endpoints",
+			args: []string{"trace_path", "cmd/app::main", "pkg::Store::Fetch"},
+			want: `"reachable": true`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"query"}, tt.args...)
+			args = append(args, "--path", repo, "--format", "json")
+			var out, errOut bytes.Buffer
+			if code := run(context.Background(), args, nil, &out, &errOut); code != 0 {
+				t.Fatalf("query failed (%d): %s", code, errOut.String())
+			}
+			if !strings.Contains(out.String(), tt.want) {
+				t.Fatalf("query output missing %q:\n%s", tt.want, out.String())
+			}
+			if tt.wantNot != "" && strings.Contains(out.String(), tt.wantNot) {
+				t.Fatalf("query output unexpectedly includes %q:\n%s", tt.wantNot, out.String())
+			}
+		})
+	}
+}
+
+func TestQueryNewToolsRejectMissingRequiredArguments(t *testing.T) {
+	repo := createCLIFixtureRepo(t)
+	tests := []struct {
+		name string
+		want string
+	}{
+		{name: "get_hierarchy", want: "symbol is required"},
+		{name: "find_references", want: "symbol is required"},
+		{name: "get_symbol_source", want: "symbol is required"},
+		{name: "trace_path", want: "from_symbol and to_symbol are required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			code := run(context.Background(), []string{"query", tt.name, "--path", repo}, nil, &out, &errOut)
+			if code != 2 {
+				t.Fatalf("expected exit code 2, got %d; stderr=%s", code, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), tt.want) {
+				t.Fatalf("expected error %q, got %q", tt.want, errOut.String())
+			}
+		})
+	}
+}
+
 func TestCLIBinaryStartupUnderTarget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping compiled binary startup check in -short mode")
