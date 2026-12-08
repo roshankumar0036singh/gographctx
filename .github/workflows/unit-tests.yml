@@ -2,9 +2,9 @@ name: Unit Tests
 
 on:
   pull_request:
-    branches: [main, "phase-*"]
+    branches: [main, staging, "phase-*"]
   push:
-    branches: [main, "phase-*"]
+    branches: [main, staging, "phase-*"]
 
 concurrency:
   group: unit-${{ github.workflow }}-${{ github.ref }}

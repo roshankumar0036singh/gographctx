@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: "0 3 * * *"
   pull_request:
-    branches: [main, "phase-*"]
+    branches: [main, staging, "phase-*"]
   workflow_dispatch:
 
 concurrency:

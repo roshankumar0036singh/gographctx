@@ -2,7 +2,7 @@ name: Cross-Platform Binary Smoke
 
 on:
   push:
-    branches: [main]
+    branches: [main, staging]
   merge_group:
   workflow_dispatch:
 
