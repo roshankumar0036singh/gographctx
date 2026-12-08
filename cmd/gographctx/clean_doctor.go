@@ -66,14 +66,16 @@ type doctorReport struct {
 }
 
 var cleanArtifactNames = map[string]bool{
-	storage.SnapshotFileName: true,
-	storage.WALFileName:      true,
-	"wal.log":                true,
-	"manifest.json":          true,
+	storage.SnapshotFileName:          true,
+	storage.SnapshotFileName + ".tmp": true, // interrupted atomic snapshot write
+	storage.WALFileName:               true,
+	storage.WALFileName + ".tmp":      true, // interrupted atomic WAL write
+	"wal.log":                         true, // legacy WAL filename retained for cleanup
+	"manifest.json":                   true,
 }
 
-func runClean(args []string, out io.Writer, errOut io.Writer) int {
-	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
+func parseRepoCommandFlags(name string, args []string, errOut io.Writer) (commonFlags, string, string, int) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	registerCommonFlags(fs, &cf, "text")
@@ -83,14 +85,13 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 		"format":  true,
 	})
 	if err := fs.Parse(reordered); err != nil {
-		return 2
+		return cf, "", "", 2
 	}
 	normFmt, err := validateFormat(cf.format)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, err)
-		return 2
+		return cf, "", "", 2
 	}
-
 	target := "."
 	if fs.NArg() > 0 {
 		target = fs.Arg(0)
@@ -98,12 +99,34 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 	absRoot, err := filepath.Abs(target)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "resolve path: %v\n", err)
-		return 1
+		return cf, "", "", 1
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "target path %s: %v\n", absRoot, err)
+		return cf, "", "", 1
+	}
+	if !info.IsDir() {
+		_, _ = fmt.Fprintf(errOut, "target path %s is not a directory\n", absRoot)
+		return cf, "", "", 1
+	}
+	return cf, normFmt, absRoot, 0
+}
+
+func runClean(args []string, out io.Writer, errOut io.Writer) int {
+	cf, normFmt, absRoot, code := parseRepoCommandFlags("clean", args, errOut)
+	if code != 0 {
+		return code
 	}
 	cfg, err := loadRepoConfig(absRoot, cf)
 	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "load config: %v\n", err)
-		return 1
+		if cf.force && strings.TrimSpace(cf.configPath) == "" {
+			_, _ = fmt.Fprintf(errOut, "warning: load config failed (%v); falling back to default store dir (--force)\n", err)
+			cfg = config.DefaultConfig()
+		} else {
+			_, _ = fmt.Fprintf(errOut, "load config: %v\n", err)
+			return 1
+		}
 	}
 
 	storeDir := resolveStoreDir(absRoot, cfg)
@@ -182,32 +205,20 @@ func writeCleanReport(out io.Writer, format string, report cleanReport) int {
 }
 
 func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	fs.SetOutput(errOut)
-	var cf commonFlags
-	registerCommonFlags(fs, &cf, "text")
-	reordered := reorderFlagsBeforeArgs(args, map[string]bool{
-		"config":  true,
-		"workers": true,
-		"format":  true,
-	})
-	if err := fs.Parse(reordered); err != nil {
-		return 2
-	}
-	normFmt, err := validateFormat(cf.format)
-	if err != nil {
-		_, _ = fmt.Fprintln(errOut, err)
-		return 2
+	cf, normFmt, absRoot, code := parseRepoCommandFlags("doctor", args, errOut)
+	if code != 0 {
+		return code
 	}
 
-	target := "."
-	if fs.NArg() > 0 {
-		target = fs.Arg(0)
-	}
-	absRoot, err := filepath.Abs(target)
-	if err != nil {
-		_, _ = fmt.Fprintf(errOut, "resolve path: %v\n", err)
-		return 1
+	cfgPath := filepath.Join(absRoot, config.DefaultRCFileName)
+	watchArgs := []string{"watch", absRoot}
+	if strings.TrimSpace(cf.configPath) != "" {
+		if p, absErr := filepath.Abs(cf.configPath); absErr == nil {
+			cfgPath = p
+		} else {
+			cfgPath = cf.configPath
+		}
+		watchArgs = []string{"watch", "--config", cfgPath, absRoot}
 	}
 
 	report := doctorReport{
@@ -219,20 +230,12 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 			"mcpServers": map[string]any{
 				"gographctx": map[string]any{
 					"command": "gographctx",
-					"args":    []string{"watch", absRoot},
+					"args":    watchArgs,
 				},
 			},
 		},
 	}
 
-	cfgPath := filepath.Join(absRoot, config.DefaultRCFileName)
-	if strings.TrimSpace(cf.configPath) != "" {
-		if p, absErr := filepath.Abs(cf.configPath); absErr == nil {
-			cfgPath = p
-		} else {
-			cfgPath = cf.configPath
-		}
-	}
 	_, cfgStatErr := os.Stat(cfgPath)
 	report.Config.Path = cfgPath
 	report.Config.Exists = cfgStatErr == nil
@@ -282,29 +285,44 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 	_, snapStatErr := os.Stat(snapPath)
 	_, walStatErr := os.Stat(walPath)
 	switch {
-	case snapStatErr == nil || walStatErr == nil:
-		report.Snapshot.Exists = snapStatErr == nil
-		store, g, lstats, loadErr := storage.LoadStore(
-			storeDir,
-			storage.WriteOptions{Compress: cfg.CompressSnapshots, Sync: cfg.SyncWrites},
-			storage.WALOptions{Sync: cfg.SyncWrites, CompactThresholdBytes: cfg.WALCompactThresholdBytes},
-			storage.LoadOptions{AllowTrailingPartialWAL: false},
-		)
-		if loadErr != nil {
-			report.Snapshot.Valid = false
-			report.Snapshot.Error = loadErr.Error()
-			report.Healthy = false
-		} else {
-			_ = store.Close()
-			report.Snapshot.Valid = true
-			report.Snapshot.FormatVersion = lstats.SnapshotHeader.Version
-			report.Snapshot.NodeCount = g.NodeCount()
-			report.Snapshot.EdgeCount = g.EdgeCount()
-			report.Snapshot.WALFramesApplied = lstats.WALFramesApplied
-		}
-	case !errors.Is(snapStatErr, os.ErrNotExist):
+	case snapStatErr != nil && !errors.Is(snapStatErr, os.ErrNotExist):
 		report.Snapshot.Valid = false
 		report.Snapshot.Error = snapStatErr.Error()
+		report.Healthy = false
+	case walStatErr != nil && !errors.Is(walStatErr, os.ErrNotExist):
+		report.Snapshot.Exists = snapStatErr == nil
+		report.Snapshot.Valid = false
+		report.Snapshot.Error = walStatErr.Error()
+		report.Healthy = false
+	case snapStatErr == nil:
+		report.Snapshot.Exists = true
+		g, hdr, snapErr := storage.ReadSnapshot(snapPath)
+		if snapErr != nil {
+			report.Snapshot.Valid = false
+			report.Snapshot.Error = snapErr.Error()
+			report.Healthy = false
+			break
+		}
+		var frames int
+		if walStatErr == nil {
+			wres, walErr := storage.ReplayWAL(walPath, g, false)
+			if walErr != nil {
+				report.Snapshot.Valid = false
+				report.Snapshot.Error = walErr.Error()
+				report.Healthy = false
+				break
+			}
+			frames = wres.FramesApplied
+		}
+		report.Snapshot.Valid = true
+		report.Snapshot.FormatVersion = hdr.Version
+		report.Snapshot.NodeCount = g.NodeCount()
+		report.Snapshot.EdgeCount = g.EdgeCount()
+		report.Snapshot.WALFramesApplied = frames
+	case walStatErr == nil:
+		report.Snapshot.Exists = false
+		report.Snapshot.Valid = false
+		report.Snapshot.Error = fmt.Sprintf("orphan WAL %s found without snapshot %s", walPath, storage.SnapshotFileName)
 		report.Healthy = false
 	default:
 		report.Snapshot.Exists = false

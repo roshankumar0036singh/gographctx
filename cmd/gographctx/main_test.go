@@ -287,6 +287,47 @@ func TestRunClean(t *testing.T) {
 			t.Fatalf("expected unexpected file to remain untouched: %v", err)
 		}
 	})
+
+	t.Run("text output on populated store", func(t *testing.T) {
+		repo := createCLIFixtureRepo(t)
+		var idxOut, idxErr strings.Builder
+		if code := run(ctx, []string{"index", repo}, nil, &idxOut, &idxErr); code != 0 {
+			t.Fatalf("index failed (%d): %s", code, idxErr.String())
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"clean", repo}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("clean text failed (%d): %s", code, errOut.String())
+		}
+		if !strings.Contains(out.String(), "Cleaned ") || !strings.Contains(out.String(), "removed ") || !strings.Contains(out.String(), "index.ggctx") {
+			t.Fatalf("unexpected clean text output: %q", out.String())
+		}
+	})
+
+	t.Run("non-existent target path returns non-zero", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"clean", missing}, nil, &out, &errOut); code != 1 {
+			t.Fatalf("expected exit code 1 for missing path, got %d", code)
+		}
+	})
+
+	t.Run("force cleans default store dir when .ggctxrc is broken", func(t *testing.T) {
+		repo := createCLIFixtureRepo(t)
+		var idxOut, idxErr strings.Builder
+		if code := run(ctx, []string{"index", repo}, nil, &idxOut, &idxErr); code != 0 {
+			t.Fatalf("index failed (%d): %s", code, idxErr.String())
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".ggctxrc"), []byte("{broken"), 0o600); err != nil {
+			t.Fatalf("WriteFile .ggctxrc failed: %v", err)
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"clean", "--force", repo}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("clean --force failed (%d): %s", code, errOut.String())
+		}
+		if _, err := os.Stat(filepath.Join(repo, ".ggctx")); !os.IsNotExist(err) {
+			t.Fatalf("expected .ggctx to be removed under --force, err=%v", err)
+		}
+	})
 }
 
 func TestRunDoctor(t *testing.T) {
@@ -380,6 +421,92 @@ func TestRunDoctor(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "clean [path]") || !strings.Contains(out.String(), "doctor [path]") {
 			t.Fatalf("usage missing clean/doctor:\n%s", out.String())
+		}
+	})
+
+	t.Run("read-only guarantee does not create index.wal", func(t *testing.T) {
+		repo := createCLIFixtureRepo(t)
+		var idxOut, idxErr strings.Builder
+		if code := run(ctx, []string{"index", repo}, nil, &idxOut, &idxErr); code != 0 {
+			t.Fatalf("index failed (%d): %s", code, idxErr.String())
+		}
+		walPath := filepath.Join(repo, ".ggctx", "index.wal")
+		_ = os.Remove(walPath)
+
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"doctor", repo, "--format", "json"}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("doctor failed (%d): %s", code, errOut.String())
+		}
+		if _, err := os.Stat(walPath); !os.IsNotExist(err) {
+			t.Fatalf("doctor must not create index.wal, stat err=%v", err)
+		}
+	})
+
+	t.Run("non-existent target path returns non-zero", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"doctor", missing}, nil, &out, &errOut); code != 1 {
+			t.Fatalf("expected exit code 1 for missing path, got %d", code)
+		}
+	})
+
+	t.Run("orphan index.wal without snapshot returns non-zero", func(t *testing.T) {
+		repo := createCLIFixtureRepo(t)
+		storeDir := filepath.Join(repo, ".ggctx")
+		if err := os.MkdirAll(storeDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(storeDir, "index.wal"), []byte{}, 0o600); err != nil {
+			t.Fatalf("WriteFile wal failed: %v", err)
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"doctor", repo, "--format", "json"}, nil, &out, &errOut); code != 1 {
+			t.Fatalf("expected exit code 1 for orphan WAL, got %d", code)
+		}
+		var rep doctorReport
+		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+			t.Fatalf("unmarshal doctor JSON failed: %v\n%s", err, out.String())
+		}
+		if rep.Healthy || rep.Snapshot.Valid || !strings.Contains(rep.Snapshot.Error, "orphan WAL") {
+			t.Fatalf("unexpected report for orphan WAL: %+v", rep)
+		}
+	})
+
+	t.Run("preserves explicit --config in MCPConfig snippet", func(t *testing.T) {
+		repo := createCLIFixtureRepo(t)
+		cfgFile := filepath.Join(repo, "custom.ggctxrc")
+		if err := os.WriteFile(cfgFile, []byte("data_dir = \".custom_ggctx\"\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile config failed: %v", err)
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"doctor", repo, "--config", cfgFile, "--format", "json"}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("doctor failed (%d): %s", code, errOut.String())
+		}
+		if !strings.Contains(out.String(), `"--config"`) || !strings.Contains(out.String(), cfgFile) {
+			t.Fatalf("expected MCPConfig snippet to include --config %s:\n%s", cfgFile, out.String())
+		}
+	})
+
+	t.Run("wal stat error returns non-zero", func(t *testing.T) {
+		repo := createCLIFixtureRepo(t)
+		storeDir := filepath.Join(repo, ".ggctx")
+		if err := os.MkdirAll(storeDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		walPath := filepath.Join(storeDir, "index.wal")
+		if err := os.Symlink(walPath, walPath); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"doctor", repo, "--format", "json"}, nil, &out, &errOut); code != 1 {
+			t.Fatalf("expected exit code 1 on wal stat ELOOP, got %d", code)
+		}
+		var rep doctorReport
+		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+			t.Fatalf("unmarshal doctor JSON failed: %v\n%s", err, out.String())
+		}
+		if rep.Healthy || rep.Snapshot.Valid || rep.Snapshot.Error == "" {
+			t.Fatalf("expected unhealthy report on wal stat error: %+v", rep)
 		}
 	})
 }
