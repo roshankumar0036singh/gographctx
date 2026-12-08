@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -482,8 +483,47 @@ func TestRunDoctor(t *testing.T) {
 		if code := run(ctx, []string{"doctor", repo, "--config", cfgFile, "--format", "json"}, nil, &out, &errOut); code != 0 {
 			t.Fatalf("doctor failed (%d): %s", code, errOut.String())
 		}
-		if !strings.Contains(out.String(), `"--config"`) || !strings.Contains(out.String(), cfgFile) {
-			t.Fatalf("expected MCPConfig snippet to include --config %s:\n%s", cfgFile, out.String())
+		var rep doctorReport
+		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+			t.Fatalf("unmarshal doctor JSON failed: %v\n%s", err, out.String())
+		}
+		servers, ok := rep.MCPConfig["mcpServers"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing mcpServers in MCPConfig: %+v", rep.MCPConfig)
+		}
+		ggctxCfg, ok := servers["gographctx"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing gographctx in mcpServers: %+v", servers)
+		}
+		args, ok := ggctxCfg["args"].([]any)
+		if !ok {
+			t.Fatalf("missing args in gographctx MCPConfig: %+v", ggctxCfg)
+		}
+		if !slices.Contains(args, any("--config")) || !slices.Contains(args, any(cfgFile)) {
+			t.Fatalf("expected MCPConfig args to include --config %s, got %v", cfgFile, args)
+		}
+	})
+
+	t.Run("zero-byte index.wal with valid snapshot is healthy", func(t *testing.T) {
+		repo := createCLIFixtureRepo(t)
+		var idxOut, idxErr strings.Builder
+		if code := run(ctx, []string{"index", repo}, nil, &idxOut, &idxErr); code != 0 {
+			t.Fatalf("index failed (%d): %s", code, idxErr.String())
+		}
+		walPath := filepath.Join(repo, ".ggctx", "index.wal")
+		if err := os.WriteFile(walPath, []byte{}, 0o600); err != nil {
+			t.Fatalf("WriteFile zero-byte wal failed: %v", err)
+		}
+		var out, errOut strings.Builder
+		if code := run(ctx, []string{"doctor", repo, "--format", "json"}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("doctor on zero-byte wal failed (%d): %s", code, errOut.String())
+		}
+		var rep doctorReport
+		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+			t.Fatalf("unmarshal doctor JSON failed: %v\n%s", err, out.String())
+		}
+		if !rep.Healthy || !rep.Snapshot.Exists || !rep.Snapshot.Valid {
+			t.Fatalf("expected healthy report with zero-byte wal, got %+v", rep)
 		}
 	})
 

@@ -283,7 +283,7 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 	report.Snapshot.Path = snapPath
 
 	_, snapStatErr := os.Stat(snapPath)
-	_, walStatErr := os.Stat(walPath)
+	walInfo, walStatErr := os.Stat(walPath)
 	switch {
 	case snapStatErr != nil && !errors.Is(snapStatErr, os.ErrNotExist):
 		report.Snapshot.Valid = false
@@ -304,7 +304,7 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 			break
 		}
 		var frames int
-		if walStatErr == nil {
+		if walStatErr == nil && walInfo.Size() > 0 {
 			wres, walErr := storage.ReplayWAL(walPath, g, false)
 			if walErr != nil {
 				report.Snapshot.Valid = false
