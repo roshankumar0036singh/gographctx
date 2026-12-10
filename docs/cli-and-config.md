@@ -32,10 +32,29 @@ gographctx <command> [flags] [args]
 | `gographctx watch [path]` | Watch filesystem changes incrementally while serving MCP over stdio (or `--no-mcp` headless) |
 | `gographctx query <tool> [arguments] --path <repo>` | Execute any of the 13 MCP tools from the CLI (`--format json` or `text`) |
 | `gographctx stats <path>` | Read repository graph & resolution stats directly from `.ggctx/index.ggctx` |
+| `gographctx export [path] --out <bundle.ggctx.tar.gz>` | Export the existing index store to a portable bundle |
+| `gographctx import <bundle.ggctx.tar.gz> [path]` | Import a bundle into the target repository's index store |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
 
 ### Query Flags
 In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>`, `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
+
+### Portable index bundles
+
+Export an existing index and import it into another checkout of the corresponding source:
+
+```bash
+gographctx index ./your-repo
+gographctx export ./your-repo --out ./your-repo.ggctx.tar.gz
+gographctx import ./your-repo.ggctx.tar.gz ./other-checkout
+gographctx stats ./other-checkout
+```
+
+- Both commands default the repository path to `.` and respect the configured index store directory.
+- Export defaults to `<repo-directory-name>.ggctx.tar.gz` in the current directory when `--out` is omitted.
+- Import requires the bundle path and refuses to replace an existing index unless `--force` is supplied. Use that flag only when replacement is intended.
+- Both commands accept `--format json` (default `text`) for structured output.
+- Bundles transfer index data, not the repository's source checkout. Keep the target source revision consistent with the exported index; re-index if the source differs.
 
 ### Common Flags
 
