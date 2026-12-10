@@ -30,12 +30,12 @@ gographctx <command> [flags] [args]
 | `gographctx index <path>` | Discover, parse, resolve, and persist `.ggctx/index.ggctx` + `manifest.json` |
 | `gographctx serve [path]` | Load (or build) the index and start the MCP JSON-RPC stdio server |
 | `gographctx watch [path]` | Watch filesystem changes incrementally while serving MCP over stdio (or `--no-mcp` headless) |
-| `gographctx query <tool> [symbol-or-file] --path <repo>` | Execute any of the 7 MCP tools from the CLI (`--format json` or `text`) |
+| `gographctx query <tool> [arguments] --path <repo>` | Execute any of the 13 MCP tools from the CLI (`--format json` or `text`) |
 | `gographctx stats <path>` | Read repository graph & resolution stats directly from `.ggctx/index.ggctx` |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
 
 ### Query Flags
-In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--limit <n>`, `--depth <n>` (`get_impact`), and `--args '<json>'`.
+In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>`, `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
 
 ### Common Flags
 
