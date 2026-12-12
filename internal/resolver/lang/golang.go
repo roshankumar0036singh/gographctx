@@ -402,7 +402,7 @@ func (r *GoResolver) ResolveCalls(
 		callerUID := ResolveCallerUIDForFile(rc, file, call.CallerQName, call.Line)
 
 		// Tier 1 / Tier 2 / Tier 3 / Tier 4 / Tier 6 cascade.
-		if res, unres, handled := r.resolveOneCall(file, rc, callerUID, call, fileScope, fnByQName, localClassByName, impByAlias, dotImports, types); handled {
+		if res, unres, handled := r.resolveOneCall(ctx, file, rc, callerUID, call, fileScope, fnByQName, localClassByName, impByAlias, dotImports, types); handled {
 			if res != nil {
 				resolved = append(resolved, *res)
 			}
@@ -416,6 +416,7 @@ func (r *GoResolver) ResolveCalls(
 }
 
 func (r *GoResolver) resolveOneCall(
+	ctx context.Context,
 	file *parser.ParsedFile,
 	rc *resolver.ResolutionContext,
 	callerUID graph.UID,
@@ -532,7 +533,7 @@ func (r *GoResolver) resolveOneCall(
 	// 2. Method or package-qualified call: expr.Method(...)
 	// Tier 1: Call on enclosing method's own receiver (s.validateCommand() or s.EmbeddedMethod())
 	if inFunc && callerFn.ReceiverType != "" && isCallerReceiverExpr(call.ReceiverName, callerFn, types) {
-		if target, viaEmbed, ok := resolveGoReceiverMethod(rc, file, fileScope, callerFn.ReceiverType, call.CalleeName, localClassByName, impByAlias); ok {
+		if target, viaEmbed, ok := r.resolveGoReceiverMethod(ctx, rc, file, fileScope, fileScope, callerFn.ReceiverType, call.CalleeName, localClassByName, impByAlias); ok {
 			methodDesc := "self receiver: " + callerFn.ReceiverType + "." + call.CalleeName
 			if viaEmbed != "" {
 				methodDesc = "self receiver via embedded " + viaEmbed + ": " + call.CalleeName
@@ -606,7 +607,7 @@ func (r *GoResolver) resolveOneCall(
 				Reason:      "method on external package type " + targetType,
 			}, true
 		}
-		if target, viaEmbed, found := resolveGoReceiverMethod(rc, file, targetPkg, targetType, call.CalleeName, localClassByName, impByAlias); found {
+		if target, viaEmbed, found := r.resolveGoReceiverMethod(ctx, rc, file, fileScope, targetPkg, targetType, call.CalleeName, localClassByName, impByAlias); found {
 			desc := "receiver type inferred: " + targetType + "." + call.CalleeName
 			if viaEmbed != "" {
 				desc = "receiver type via embedded " + viaEmbed + ": " + call.CalleeName
@@ -645,6 +646,9 @@ func (r *GoResolver) resolveOneCall(
 					return false
 				}
 				nPkg := PackageScopePrefix(n.QName)
+				if targetPkg != "" && nPkg != targetPkg {
+					return false
+				}
 				if !n.Exported && nPkg != fileScope && nPkg != "" {
 					return false
 				}
@@ -773,9 +777,11 @@ func isExternalGoPkg(pkg string, impByAlias map[string]resolver.ResolvedImport) 
 	return false
 }
 
-func resolveGoReceiverMethod(
+func (r *GoResolver) resolveGoReceiverMethod(
+	ctx context.Context,
 	rc *resolver.ResolutionContext,
 	file *parser.ParsedFile,
+	fileScope string,
 	pkgScope string,
 	typeName string,
 	methodName string,
@@ -803,7 +809,7 @@ func resolveGoReceiverMethod(
 		visited[visitKey] = struct{}{}
 
 		// 1. Check same-file methods first when same package.
-		if file != nil && (cur.pkg == "" || cur.pkg == pkgScope) {
+		if file != nil && (cur.pkg == "" || cur.pkg == fileScope) {
 			if n, found := FindSameFileFuncUID(rc, file, "", methodName, cur.typ); found {
 				return n, cur.via, true
 			}
@@ -819,16 +825,41 @@ func resolveGoReceiverMethod(
 			}
 		}
 
-		// 3. Enqueue embedded Bases from local classes or graph View.
-		for _, base := range lookupStructBases(rc, cur.pkg, cur.typ, localClassByName) {
+		// 3. Embedded type qualifiers are scoped to the declaring file, not the
+		// caller. Resolve them only when that file's imports are available.
+		bases, declarationFile := lookupStructBases(rc, file, cur.pkg, cur.typ, localClassByName)
+		if len(bases) == 0 {
+			continue
+		}
+		baseImports := impByAlias
+		declarationKnown := file != nil && declarationFile == file.Path
+		if !declarationKnown {
+			baseImports = nil
+			if decl := rc.LookupFile(declarationFile); decl != nil {
+				declarationKnown = true
+				if imports, err := r.ResolveImports(ctx, decl, rc); err == nil {
+					baseImports = indexGoImportsByAlias(imports)
+				}
+			}
+		}
+		for _, rawBase := range bases {
+			base := resolver.StripTypeDecorations(rawBase)
 			basePkg, baseType := cur.pkg, base
 			if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
 				alias := base[:idx]
 				baseType = base[idx+1:]
-				if imp, ok := impByAlias[alias]; ok && !imp.IsExternal && imp.TargetPackage != "" {
+				if imp, ok := baseImports[alias]; ok && !imp.IsExternal && imp.TargetPackage != "" {
 					basePkg = imp.TargetPackage
+				} else if !declarationKnown {
+					// A cold incremental graph may already have a qualified
+					// INHERITS link even when the declaring file is not cached.
+					var found bool
+					basePkg, found = indexedGoBasePackage(rc, cur.pkg, cur.typ, rawBase, baseType)
+					if !found {
+						continue
+					}
 				} else {
-					basePkg = alias
+					continue
 				}
 			}
 			via := baseType
@@ -886,19 +917,51 @@ func resolveGoUniqueImplementerMethod(rc *resolver.ResolutionContext, pkgScope, 
 	return graph.Node{}, false
 }
 
-func lookupStructBases(rc *resolver.ResolutionContext, pkgScope, typeName string, localClassByName map[string]parser.ParsedClass) []string {
-	if cls, ok := localClassByName[typeName]; ok {
-		return cls.Bases
+// indexedGoBasePackage recovers a proven imported embedded type from a
+// finalized graph. Never interpret a missing declaration's alias as a package.
+func indexedGoBasePackage(rc *resolver.ResolutionContext, pkg, typ, rawBase, baseType string) (string, bool) {
+	if rc == nil || rc.View == nil || pkg == "" {
+		return "", false
+	}
+	var targetPkg string
+	for _, n := range rc.View.GetByQName(pkg + "::" + typ) {
+		if n.Kind != graph.KindStruct && n.Kind != graph.KindInterface {
+			continue
+		}
+		for _, edge := range rc.View.GetOutgoingEdges(n.UID, graph.EdgeInherits) {
+			if edge.Tier != resolver.TierQualifiedImport || edge.Label != "embedded: "+rawBase {
+				continue
+			}
+			target, ok := rc.View.GetNode(edge.Target)
+			if !ok || target.Name != baseType || (target.Kind != graph.KindStruct && target.Kind != graph.KindInterface) {
+				continue
+			}
+			scope := PackageScopePrefix(target.QName)
+			if scope == "" {
+				continue
+			}
+			if targetPkg != "" && targetPkg != scope {
+				return "", false
+			}
+			targetPkg = scope
+		}
+	}
+	return targetPkg, targetPkg != ""
+}
+
+func lookupStructBases(rc *resolver.ResolutionContext, file *parser.ParsedFile, pkgScope, typeName string, localClassByName map[string]parser.ParsedClass) ([]string, string) {
+	if cls, ok := localClassByName[typeName]; ok && file != nil && PackageScopePrefix(cls.QName) == pkgScope {
+		return cls.Bases, file.Path
 	}
 	if rc != nil && rc.View != nil && pkgScope != "" {
 		nodes := rc.View.GetByQName(pkgScope + "::" + typeName)
 		for _, n := range nodes {
-			if (n.Kind == graph.KindStruct || n.Kind == graph.KindInterface) && len(n.Bases) > 0 {
-				return n.Bases
+			if n.Kind == graph.KindStruct || n.Kind == graph.KindInterface {
+				return n.Bases, n.File
 			}
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 func resolveMethodOrFuncInPkg(rc *resolver.ResolutionContext, pkgScope, typeName, fnName string) (graph.Node, bool) {
