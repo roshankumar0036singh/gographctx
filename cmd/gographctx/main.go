@@ -79,6 +79,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer, errOut
 		return runClean(rest, out, errOut)
 	case "doctor":
 		return runDoctor(rest, out, errOut)
+	case "completion":
+		return runCompletion(rest, out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q\n\n", subcmd)
 		printUsage(errOut)
@@ -834,6 +836,7 @@ Commands:
   import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
   clean [path]                 Remove index artifacts from the store directory
   doctor [path]                Validate config, ignore files, snapshot integrity, and print MCP snippet
+  completion <shell>           Generate shell completion script (bash, zsh, fish, powershell)
   version                      Print gographctx and index format version
 
 Common Flags:

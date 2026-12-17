@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/roshankumar0036singh/gographctx/internal/mcp"
 )
 
 func createCLIFixtureRepo(t *testing.T) string {
@@ -673,4 +675,98 @@ func TestRunDoctor(t *testing.T) {
 			t.Fatalf("expected unhealthy report on wal stat error: %+v", rep)
 		}
 	})
+}
+
+func TestCompletionCommand(t *testing.T) {
+	toolDefs := mcp.AllToolDefinitions()
+	if len(toolDefs) == 0 {
+		t.Fatal("expected registered MCP tools from AllToolDefinitions")
+	}
+
+	cases := []struct {
+		shell    string
+		snippets []string
+	}{
+		{
+			shell:    "bash",
+			snippets: []string{"_gographctx_completions()", "complete -F _gographctx_completions gographctx", "compgen -W"},
+		},
+		{
+			shell:    "zsh",
+			snippets: []string{"#compdef gographctx", "_gographctx()", "compdef _gographctx gographctx"},
+		},
+		{
+			shell:    "fish",
+			snippets: []string{"complete -c gographctx", "__fish_use_subcommand", "__fish_seen_subcommand_from query"},
+		},
+		{
+			shell:    "powershell",
+			snippets: []string{"Register-ArgumentCompleter", "-CommandName 'gographctx'", "CompletionResult"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.shell, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			code := run(context.Background(), []string{"completion", tc.shell}, nil, &out, &errOut)
+			if code != 0 {
+				t.Fatalf("completion %s failed (%d): %s", tc.shell, code, errOut.String())
+			}
+			if errOut.Len() != 0 {
+				t.Fatalf("expected empty stderr for %s, got %q", tc.shell, errOut.String())
+			}
+			script := out.String()
+			for _, snip := range tc.snippets {
+				if !strings.Contains(script, snip) {
+					t.Fatalf("%s completion missing %q:\n%s", tc.shell, snip, script)
+				}
+			}
+			for _, cmd := range completionSubcommands {
+				if !strings.Contains(script, cmd) {
+					t.Fatalf("%s completion missing subcommand %q", tc.shell, cmd)
+				}
+			}
+			for _, td := range toolDefs {
+				if !strings.Contains(script, td.Name) {
+					t.Fatalf("%s completion missing MCP tool %q", tc.shell, td.Name)
+				}
+			}
+		})
+	}
+
+	t.Run("bash syntax check", func(t *testing.T) {
+		if _, err := exec.LookPath("bash"); err != nil {
+			t.Skip("bash not installed")
+		}
+		var out, errOut bytes.Buffer
+		if code := run(context.Background(), []string{"completion", "bash"}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("completion bash failed (%d): %s", code, errOut.String())
+		}
+		cmd := exec.Command("bash", "-n")
+		cmd.Stdin = strings.NewReader(out.String())
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("bash -n failed: %v\n%s", err, string(output))
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "missing shell", args: []string{"completion"}},
+		{name: "unsupported shell", args: []string{"completion", "tcsh"}},
+		{name: "extra argument", args: []string{"completion", "bash", "extra"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			code := run(context.Background(), tc.args, nil, &out, &errOut)
+			if code != 2 {
+				t.Fatalf("expected exit code 2 for %v, got %d (stderr=%q)", tc.args, code, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "gographctx completion <bash|zsh|fish|powershell>") {
+				t.Fatalf("expected helpful usage in stderr for %v, got %q", tc.args, errOut.String())
+			}
+		})
+	}
 }
