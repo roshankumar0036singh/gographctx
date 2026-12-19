@@ -454,6 +454,9 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 	if decl == nil {
 		return
 	}
+	if isDefault {
+		decs = append(append([]string(nil), decs...), "js:default-export")
+	}
 
 	switch decl.Type(e.lang) {
 	case "function_declaration", "generator_function_declaration", "function_expression":
@@ -484,6 +487,18 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 			ident := strings.TrimSpace(decl.Text(e.src))
 			e.exportedNames[ident] = struct{}{}
 			e.reexportImportedBinding(ident, "default", line, isTypeOnly)
+			for i := range e.out.Functions {
+				if !e.out.Functions[i].IsMethod && e.out.Functions[i].Name == ident {
+					e.out.Functions[i].Exported = true
+					e.out.Functions[i].Decorators = append(e.out.Functions[i].Decorators, "js:default-export")
+				}
+			}
+			for i := range e.out.Classes {
+				if e.out.Classes[i].Name == ident {
+					e.out.Classes[i].Exported = true
+					e.out.Classes[i].Decorators = append(e.out.Classes[i].Decorators, "js:default-export")
+				}
+			}
 		}
 	case "export_clause":
 		for i := 0; i < decl.NamedChildCount(); i++ {

@@ -1534,19 +1534,47 @@ func resolveTSDefaultExport(rc *resolver.ResolutionContext, targetPkg, targetFil
 	}
 	pf := lookupTSFileByPathOrPkg(rc, targetPkg, targetFile)
 	if pf != nil {
+		var defaultCandidates []graph.Node
+		for _, cls := range pf.Classes {
+			if cls.Exported && (slices.Contains(cls.Decorators, "js:default-export") || cls.Name == "default") {
+				if ctor, ok := resolveTSConstructorOrClass(rc, targetPkg, cls.Name, nil, nil, targetPkg); ok {
+					defaultCandidates = append(defaultCandidates, ctor)
+				}
+			}
+		}
+		for _, fn := range pf.Functions {
+			if fn.Exported && !fn.IsMethod && (slices.Contains(fn.Decorators, "js:default-export") || fn.Name == "default") {
+				if n, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(fn.QName), false, nil); ok {
+					defaultCandidates = append(defaultCandidates, n)
+				}
+			}
+		}
+		if len(defaultCandidates) == 1 {
+			return defaultCandidates[0], true
+		}
+		if len(defaultCandidates) > 1 {
+			return graph.Node{}, false
+		}
+
+		// Precision guard: only fall back to an untagged exported symbol when there
+		// is a single exported class or function in the file.
+		var singleExported []graph.Node
 		for _, cls := range pf.Classes {
 			if cls.Exported {
 				if ctor, ok := resolveTSConstructorOrClass(rc, targetPkg, cls.Name, nil, nil, targetPkg); ok {
-					return ctor, true
+					singleExported = append(singleExported, ctor)
 				}
 			}
 		}
 		for _, fn := range pf.Functions {
 			if fn.Exported && !fn.IsMethod {
 				if n, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(fn.QName), false, nil); ok {
-					return n, true
+					singleExported = append(singleExported, n)
 				}
 			}
+		}
+		if len(singleExported) == 1 {
+			return singleExported[0], true
 		}
 	}
 	if targetFile != "" {

@@ -1221,3 +1221,22 @@ func TestJSAxiosHeadersTernaryInstanceofAndParamReassign(t *testing.T) {
 	}
 	assertUnresolvedAtLine(t, res, "other.normalize", 6, graph.CallStatusUnresolved)
 }
+
+func TestJSDefaultExportVsNamedExportDisambiguation(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/helpers/buildURL.js": "export function encode(val) { return val; }\nexport default function buildURL(url) { return url; }\n",
+		"lib/helpers/multi.js":    "export function alpha() {}\nexport function beta() {}\n",
+		"lib/core/Axios.js":       "import build from '../helpers/buildURL.js';\nimport missingDefault from '../helpers/multi.js';\nexport function request() {\n  build('x');\n  missingDefault();\n}\n",
+		"lib/core/Other.js":       "import { encode } from '../helpers/buildURL.js';\nexport function run() {\n  return encode('x');\n}\n",
+	})
+	assertResolvedAtLine(t, results["lib/core/Axios.js"], "build", 4, "lib/helpers/buildURL::buildURL")
+	for _, c := range results["lib/core/Axios.js"].Resolved {
+		if c.TargetQName == "lib/helpers/buildURL::encode" {
+			t.Fatalf("default import build() must not link to named export encode: %+v", c)
+		}
+		if c.Line == 5 {
+			t.Fatalf("missing default export in multi.js must not link to first named export: %+v", c)
+		}
+	}
+	assertResolvedAtLine(t, results["lib/core/Other.js"], "encode", 3, "lib/helpers/buildURL::encode")
+}
