@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"go/build"
+	"go/build/constraint"
 	"go/token"
 	"os"
 	"path"
@@ -580,7 +582,7 @@ func (r *GoResolver) resolveOneCall(
 		// Tier 6: same-package function across sibling files
 		if fileScope != "" && rc.View != nil {
 			qname := fileScope + "::" + call.CalleeName
-			if targetNode, ok, cands := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), true, nil); ok {
+			if targetNode, ok, cands := FilterUniqueFunctionMatches(filterGoBuildTagNodes(rc, rc.View.GetByQName(qname)), true, nil); ok {
 				return &resolver.ResolvedCall{
 					CallerUID:   callerUID,
 					CallerQName: call.CallerQName,
@@ -1055,11 +1057,7 @@ func resolveGoInterfaceImplementerCalls(rc *resolver.ResolutionContext, ifaceCal
 	const maxImplementerEdges = 5
 	var out []resolver.ResolvedCall
 	seen := make(map[graph.UID]struct{})
-	for _, edge := range rc.View.GetIncomingEdges(ifaceNode.UID, graph.EdgeImplements) {
-		implCls, ok := rc.View.GetNode(edge.Source)
-		if !ok {
-			continue
-		}
+	for _, implCls := range goInterfaceImplementers(rc, ifaceNode) {
 		if m, found, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(implCls.QName+"::"+call.CalleeName), false, nil); found {
 			implPkg := PackageScopePrefix(m.QName)
 			if !m.Exported && implPkg != "" && implPkg != pkgScope {
@@ -1109,11 +1107,7 @@ func resolveGoUniqueImplementerMethod(rc *resolver.ResolutionContext, pkgScope, 
 	}
 	var implMethods []graph.Node
 	seenUID := make(map[graph.UID]struct{})
-	for _, edge := range rc.View.GetIncomingEdges(ifaceNodes[0].UID, graph.EdgeImplements) {
-		implCls, ok := rc.View.GetNode(edge.Source)
-		if !ok {
-			continue
-		}
+	for _, implCls := range goInterfaceImplementers(rc, ifaceNodes[0]) {
 		if m, found, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(implCls.QName+"::"+methodName), false, nil); found {
 			implPkg := PackageScopePrefix(m.QName)
 			if !m.Exported && implPkg != "" && implPkg != pkgScope {
@@ -1186,8 +1180,61 @@ func resolveMethodOrFuncInPkg(rc *resolver.ResolutionContext, pkgScope, typeName
 	if typeName != "" {
 		qname = pkgScope + "::" + typeName + "::" + fnName
 	}
-	n, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil)
+	n, ok, _ := FilterUniqueFunctionMatches(filterGoBuildTagNodes(rc, rc.View.GetByQName(qname)), false, nil)
 	return n, ok
+}
+
+func matchesGoDefaultBuildTags(pf *parser.ParsedFile) bool {
+	if pf == nil || strings.TrimSpace(pf.BuildTags) == "" {
+		return true
+	}
+	ctx := build.Default
+	for _, raw := range strings.Split(pf.BuildTags, ";") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		expr, err := constraint.Parse(line)
+		if err != nil {
+			continue
+		}
+		ok := expr.Eval(func(tag string) bool {
+			if tag == ctx.GOOS || tag == ctx.GOARCH || tag == ctx.Compiler {
+				return true
+			}
+			for _, bt := range ctx.BuildTags {
+				if bt == tag {
+					return true
+				}
+			}
+			for _, rt := range ctx.ReleaseTags {
+				if rt == tag {
+					return true
+				}
+			}
+			return false
+		})
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func filterGoBuildTagNodes(rc *resolver.ResolutionContext, nodes []graph.Node) []graph.Node {
+	if rc == nil || len(nodes) <= 1 {
+		return nodes
+	}
+	filtered := make([]graph.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if matchesGoDefaultBuildTags(rc.LookupFile(n.File)) {
+			filtered = append(filtered, n)
+		}
+	}
+	if len(filtered) > 0 {
+		return filtered
+	}
+	return nodes
 }
 
 func indexGoImportsByAlias(imports []resolver.ResolvedImport) map[string]resolver.ResolvedImport {
@@ -1218,11 +1265,45 @@ func DetectInterfaceSatisfaction(view *graph.ReadView) []InterfaceSatisfaction {
 	return detectInterfaceSatisfactionForStructs(view, nil)
 }
 
+func goInterfaceImplementers(rc *resolver.ResolutionContext, ifaceNode graph.Node) []graph.Node {
+	if rc == nil || rc.View == nil || ifaceNode.UID.IsZero() {
+		return nil
+	}
+	edges := rc.View.GetIncomingEdges(ifaceNode.UID, graph.EdgeImplements)
+	if len(edges) > 0 {
+		out := make([]graph.Node, 0, len(edges))
+		for _, edge := range edges {
+			if implCls, ok := rc.View.GetNode(edge.Source); ok {
+				out = append(out, implCls)
+			}
+		}
+		return out
+	}
+	sats := detectInterfaceSatisfactionFiltered(rc.View, nil, []graph.Node{ifaceNode})
+	if len(sats) == 0 {
+		return nil
+	}
+	out := make([]graph.Node, 0, len(sats))
+	for _, sat := range sats {
+		if implCls, ok := rc.View.GetNode(sat.StructUID); ok {
+			out = append(out, implCls)
+		}
+	}
+	return out
+}
+
 func detectInterfaceSatisfactionForStructs(view *graph.ReadView, targetStructs []graph.Node) []InterfaceSatisfaction {
+	return detectInterfaceSatisfactionFiltered(view, targetStructs, nil)
+}
+
+func detectInterfaceSatisfactionFiltered(view *graph.ReadView, targetStructs, targetInterfaces []graph.Node) []InterfaceSatisfaction {
 	if view == nil {
 		return nil
 	}
-	interfaces := view.GetByKind(graph.KindInterface)
+	interfaces := targetInterfaces
+	if interfaces == nil {
+		interfaces = view.GetByKind(graph.KindInterface)
+	}
 	if len(interfaces) == 0 {
 		return nil
 	}

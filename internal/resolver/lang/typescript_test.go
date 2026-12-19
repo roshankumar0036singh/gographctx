@@ -1168,3 +1168,28 @@ func TestJSJSDocParamAndReturnsNarrowing(t *testing.T) {
 	assertUnresolvedAtLine(t, results["lib/use.js"], "x.post", 10, graph.CallStatusUnresolved)
 	assertUnresolvedAtLine(t, results["lib/use.js"], "x.normalize", 11, graph.CallStatusUnresolved)
 }
+
+func TestJSAxiosHeadersFromAndReasonString(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/AxiosHeaders.js": "export default class AxiosHeaders {\n  normalize() { return this; }\n  static from(thing) { return new this(thing); }\n}\n",
+		"lib/fetch.js":        "import AxiosHeaders from './AxiosHeaders.js';\nexport function prepare(raw) {\n  const h = AxiosHeaders.from(raw);\n  h.normalize();\n  return AxiosHeaders.from(raw).normalize();\n}\nexport function untyped(other) {\n  return other.normalize();\n}\n",
+	})
+	res := results["lib/fetch.js"]
+	var gotVar, gotChain bool
+	for _, c := range res.Resolved {
+		if c.TargetQName == "lib/AxiosHeaders::AxiosHeaders::normalize" {
+			if strings.HasPrefix(c.Method, "object-literal method:") {
+				t.Fatalf("class method should not use object-literal method reason: %+v", c)
+			}
+			if c.Line == 4 {
+				gotVar = true
+			} else if c.Line == 5 {
+				gotChain = true
+			}
+		}
+	}
+	if !gotVar || !gotChain {
+		t.Fatalf("expected cross-file AxiosHeaders.from() normalize calls at lines 4 and 5 (gotVar=%v gotChain=%v); resolved=%+v unresolved=%+v", gotVar, gotChain, res.Resolved, res.Unresolved)
+	}
+	assertUnresolvedAtLine(t, res, "other.normalize", 8, graph.CallStatusUnresolved)
+}

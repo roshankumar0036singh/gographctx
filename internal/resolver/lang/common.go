@@ -792,6 +792,9 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		if re.InitCallee == "new" && re.InitReceiver != "" {
 			ctorName = resolver.StripTypeDecorations(re.InitReceiver)
 		}
+		if ctorName == "this" && fn.ReceiverType != "" {
+			return resolver.StripTypeDecorations(fn.ReceiverType)
+		}
 		if pf.Language == "javascript" && re.InitReceiver == "" {
 			hasLocalClass := false
 			for _, cls := range pf.Classes {
@@ -920,6 +923,38 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 			if p.Name == re.InitReceiver && p.Type != "" {
 				recvType = resolver.StripTypeDecorations(p.Type)
 				break
+			}
+		}
+		if recvType == "" {
+			for _, cls := range pf.Classes {
+				if cls.Name == topRecv {
+					recvType = cls.Name
+					break
+				}
+			}
+		}
+		if recvType == "" {
+			for _, imp := range pf.Imports {
+				if !imp.IsRelative || imp.Exported {
+					continue
+				}
+				if len(imp.Names) == 0 && imp.Alias == topRecv {
+					recvType = topRecv
+					break
+				}
+				for _, orig := range imp.Names {
+					bound := orig
+					if imp.Alias != "" && len(imp.Names) == 1 {
+						bound = imp.Alias
+					}
+					if bound == topRecv {
+						recvType = orig
+						break
+					}
+				}
+				if recvType != "" {
+					break
+				}
 			}
 		}
 		if recvType == "" {

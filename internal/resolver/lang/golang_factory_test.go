@@ -362,3 +362,197 @@ func Start(r Runner) {
 		}
 	})
 }
+
+func TestGoInterfaceImplementerDispatchWithoutPrebuiltImplementsEdge(t *testing.T) {
+	repo := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.22\n",
+		"app/iface.go": `package app
+
+type Runner interface {
+	Run()
+}
+
+type Worker struct{}
+
+func (w *Worker) Run() {}
+
+func Dispatch(r Runner) {
+	r.Run()
+}
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{Path: "app/iface.go", Source: []byte(files["app/iface.go"])},
+	})
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse errors: %v %+v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex, RepoRoot: repo}
+		rc.IndexFiles(batch.Files)
+		fr, err := rr.ResolveFile(context.Background(), batch.Files[0], rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotIface, gotWorker bool
+		for _, c := range fr.Resolved {
+			if c.TargetQName == "app::Runner::Run" && c.EdgeKind == graph.EdgeCalls {
+				gotIface = true
+			}
+			if c.TargetQName == "app::Worker::Run" && c.EdgeKind == graph.EdgeLikelyCalls {
+				gotWorker = true
+			}
+		}
+		if !gotIface || !gotWorker {
+			t.Fatalf("expected CALLS to Runner::Run (%v) and LIKELY_CALLS to Worker::Run (%v) without prebuilt EdgeImplements; resolved=%+v", gotIface, gotWorker, fr.Resolved)
+		}
+	})
+}
+
+func TestGoFuncLiteralParamAndBuildTagDisambiguation(t *testing.T) {
+	repo := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.22\n",
+		"gin/logger.go": `package gin
+
+type ResponseWriter interface {
+	Status() int
+}
+
+type Context struct {
+	Writer ResponseWriter
+}
+
+func MakeHandler() func(*Context) {
+	return func(c *Context) {
+		_ = c.Writer.Status()
+	}
+}
+
+func Unrelated(x any) {
+	_ = x.Status()
+}
+`,
+		"binding/binding.go": `package binding
+
+func validate(obj any) error { return nil }
+`,
+		"binding/binding_nomsgpack.go": `//go:build nomsgpack
+
+package binding
+
+func validate(obj any) error { return nil }
+`,
+		"binding/json.go": `package binding
+
+func BindJSON(obj any) error {
+	return validate(obj)
+}
+`,
+	}
+	var inputs []parser.FileInput
+	for rel, content := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rel != "go.mod" {
+			inputs = append(inputs, parser.FileInput{Path: rel, Source: []byte(content)})
+		}
+	}
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), inputs)
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse errors: %v %+v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex, RepoRoot: repo}
+		rc.IndexFiles(batch.Files)
+
+		for _, pf := range batch.Files {
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch pf.Path {
+			case "gin/logger.go":
+				var gotStatus bool
+				for _, c := range fr.Resolved {
+					if c.CallerQName == "gin::MakeHandler" && c.TargetQName == "gin::ResponseWriter::Status" {
+						gotStatus = true
+					}
+					if c.CallerQName == "gin::Unrelated" {
+						t.Fatalf("negative: Unrelated should not resolve Status: %+v", c)
+					}
+				}
+				if !gotStatus {
+					t.Fatalf("expected MakeHandler func_literal param c.Writer.Status() to resolve; resolved=%+v", fr.Resolved)
+				}
+			case "binding/json.go":
+				var gotValidate bool
+				for _, c := range fr.Resolved {
+					if c.CallerQName == "binding::BindJSON" && c.TargetQName == "binding::validate" {
+						gotValidate = true
+					}
+				}
+				if !gotValidate {
+					t.Fatalf("expected cross-file binding::validate to resolve via default build tag filtering; resolved=%+v unresolved=%+v", fr.Resolved, fr.Unresolved)
+				}
+			}
+		}
+	})
+}

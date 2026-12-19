@@ -853,6 +853,25 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 			e.recordGoTypeSwitchCases(node, callerQName)
 		}
 
+	case "func_literal":
+		if callerQName != "" {
+			for _, p := range e.extractParameters(node.ChildByFieldName("parameters", e.lang)) {
+				if p.Name == "" || p.Name == "_" || p.Type == "" {
+					continue
+				}
+				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+					ScopeQName:   callerQName,
+					Name:         p.Name,
+					ExplicitType: p.Type,
+					Line:         NodeStartLine(node),
+				})
+			}
+		}
+		if body := node.ChildByFieldName("body", e.lang); body != nil {
+			e.walkGoBody(body, callerQName, false, false)
+		}
+		return
+
 	case "parameter_declaration", "variadic_parameter_declaration":
 		e.collectGoTypeRefs(node.ChildByFieldName("type", e.lang), callerQName)
 		return

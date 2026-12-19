@@ -2442,7 +2442,7 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 		if ctor := rhs.ChildByFieldName("constructor", e.lang); ctor != nil {
 			lv.IsConstructor = true
 			switch ctor.Type(e.lang) {
-			case "identifier":
+			case "identifier", "this":
 				lv.InitCallee = strings.TrimSpace(ctor.Text(e.src))
 			case "member_expression":
 				if obj := ctor.ChildByFieldName("object", e.lang); obj != nil {

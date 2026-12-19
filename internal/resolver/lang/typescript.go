@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1118,7 +1119,11 @@ func (r *TypeScriptResolver) resolveOneCall(
 
 		if rc.View != nil && recvType.QName != "" {
 			if target, okObj, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(recvType.QName+"::"+call.CalleeName), false, nil); okObj {
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "object-literal method: "+recvType.QName+"."+call.CalleeName, targetPkg), nil
+				desc := "receiver type inferred: " + recvType.QName + "." + call.CalleeName
+				if slices.Contains(target.Decorators, "js:obj-method") {
+					desc = "object-literal method: " + recvType.QName + "." + call.CalleeName
+				}
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, desc, targetPkg), nil
 			}
 		}
 
