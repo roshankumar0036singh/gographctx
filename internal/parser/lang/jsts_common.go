@@ -2065,6 +2065,11 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 		case "await_expression", "parenthesized_expression", "non_null_expression":
 			rhs = rhs.NamedChild(0)
 			continue
+		case "assignment_expression":
+			if right := rhs.ChildByFieldName("right", e.lang); right != nil {
+				rhs = right
+				continue
+			}
 		case "as_expression", "satisfies_expression", "type_assertion":
 			if expr := rhs.ChildByFieldName("expression", e.lang); expr != nil {
 				rhs = expr

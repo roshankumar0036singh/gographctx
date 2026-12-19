@@ -929,3 +929,13 @@ func TestJSExternalReexportAliasAndCall(t *testing.T) {
 	assertExternalCall(t, results["test/router.js"], "Router")
 	assertExternalCall(t, results["test/router.js"], "r.use")
 }
+
+func TestJSChainedVarModuleExportsFactoryInit(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/proto.js":   "exports.use = function use(fn) {};\n",
+		"lib/factory.js": "var proto = require('./proto');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"app.js":         "var factory = require('./lib/factory');\nvar app = module.exports = factory();\napp.use();\n",
+	})
+	assertResolvedTarget(t, results["app.js"], "factory", "lib/factory::createApp")
+	assertResolvedTarget(t, results["app.js"], "app.use", "lib/proto::use")
+}
