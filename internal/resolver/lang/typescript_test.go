@@ -1193,3 +1193,31 @@ func TestJSAxiosHeadersFromAndReasonString(t *testing.T) {
 	}
 	assertUnresolvedAtLine(t, res, "other.normalize", 8, graph.CallStatusUnresolved)
 }
+
+func TestJSAxiosHeadersTernaryInstanceofAndParamReassign(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/AxiosHeaders.js": "export default class AxiosHeaders {\n  normalize() { return this; }\n  static from(thing) { return thing instanceof this ? thing : new this(thing); }\n}\n",
+		"lib/transform.js":    "import AxiosHeaders from './AxiosHeaders.js';\nexport function prepare(headers, other) {\n  headers = AxiosHeaders.from(headers);\n  headers.normalize();\n  AxiosHeaders.from(other).normalize();\n  return other.normalize();\n}\n",
+	})
+	res := results["lib/transform.js"]
+	var gotReassign, gotChain bool
+	for _, c := range res.Resolved {
+		if c.TargetQName == "lib/AxiosHeaders::AxiosHeaders::normalize" {
+			if c.EdgeKind != graph.EdgeLikelyCalls || c.Tier != resolver.TierTypeNarrowed {
+				t.Fatalf("expected inferred JS call to have EdgeLikelyCalls/TierTypeNarrowed, got %s/%d: %+v", c.EdgeKind, c.Tier, c)
+			}
+			if strings.HasPrefix(c.Method, "object-literal method:") {
+				t.Fatalf("class method should not use object-literal method reason: %+v", c)
+			}
+			if c.Line == 4 {
+				gotReassign = true
+			} else if c.Line == 5 {
+				gotChain = true
+			}
+		}
+	}
+	if !gotReassign || !gotChain {
+		t.Fatalf("expected ternary instanceof AxiosHeaders.from() normalize calls at lines 4 and 5 (gotReassign=%v gotChain=%v); resolved=%+v unresolved=%+v", gotReassign, gotChain, res.Resolved, res.Unresolved)
+	}
+	assertUnresolvedAtLine(t, res, "other.normalize", 6, graph.CallStatusUnresolved)
+}

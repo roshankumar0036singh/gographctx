@@ -1117,13 +1117,18 @@ func (r *TypeScriptResolver) resolveOneCall(
 			}
 		}
 
+		callTier := resolver.TierReceiverType
+		if file.Language == "javascript" && (recvType.Origin == resolver.OriginReturnType || (!strings.HasPrefix(recv, "new ") && strings.Contains(recv, "(")) || (recvType.Confidence > 0 && recvType.Confidence < 0.85)) {
+			callTier = resolver.TierTypeNarrowed
+		}
+
 		if rc.View != nil && recvType.QName != "" {
 			if target, okObj, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(recvType.QName+"::"+call.CalleeName), false, nil); okObj {
 				desc := "receiver type inferred: " + recvType.QName + "." + call.CalleeName
 				if slices.Contains(target.Decorators, "js:obj-method") {
 					desc = "object-literal method: " + recvType.QName + "." + call.CalleeName
 				}
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, desc, targetPkg), nil
+				return makeTSResolvedCall(callerUID, call, target, callTier, desc, targetPkg), nil
 			}
 		}
 
@@ -1132,7 +1137,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if viaBase != "" {
 				desc = "receiver type inherited via " + viaBase + ": " + call.CalleeName
 			}
-			return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, desc, targetPkg), nil
+			return makeTSResolvedCall(callerUID, call, target, callTier, desc, targetPkg), nil
 		}
 
 		if IsBuiltinOrExternalReceiver("typescript", recv) {
@@ -2389,7 +2394,7 @@ func makeTSResolvedCall(callerUID graph.UID, call parser.ParsedCall, target grap
 		TargetUID:   target.UID,
 		TargetQName: target.QName,
 		Tier:        tier,
-		EdgeKind:    graph.EdgeCalls,
+		EdgeKind:    resolver.EdgeKindForTier(tier),
 		Line:        call.Line,
 		Column:      uint16(call.Col),
 		Method:      methodDesc,
@@ -3442,11 +3447,17 @@ func lookupTSReceiverTypePos(
 		} else if target, hitMod, found := resolveTSDirectBindingTarget(rc, bindings, modScope, fnName); found {
 			if clsNode, pkg, okType := inferTSTargetReturnOrClassWithCache(rc, target, hitMod, bindings, modScope, cache); okType {
 				cur = resolver.TypeInfo{Name: clsNode.Name, QName: clsNode.QName, Package: pkg}
+				if target.Kind != graph.KindClass && target.Kind != graph.KindInterface && target.Kind != graph.KindTypeAlias && (target.ReturnType == "" || (file != nil && file.Language == "javascript")) && target.Name != "constructor" {
+					cur.Origin = resolver.OriginReturnType
+				}
 				ok = true
 			}
 		} else if target, found := FindSameFileFuncUID(rc, file, callerQName, fnName, ""); found {
 			if clsNode, pkg, okType := inferTSTargetReturnOrClassWithCache(rc, target, modScope, bindings, modScope, cache); okType {
 				cur = resolver.TypeInfo{Name: clsNode.Name, QName: clsNode.QName, Package: pkg}
+				if target.Kind != graph.KindClass && target.Kind != graph.KindInterface && target.Kind != graph.KindTypeAlias && (target.ReturnType == "" || (file != nil && file.Language == "javascript")) && target.Name != "constructor" {
+					cur.Origin = resolver.OriginReturnType
+				}
 				ok = true
 			}
 		}
@@ -3465,6 +3476,9 @@ func lookupTSReceiverTypePos(
 					}
 					if clsNode, pkg, okType := inferTSTargetReturnOrClassWithCache(rc, target, hitMod, bindings, modScope, cache); okType {
 						cur = resolver.TypeInfo{Name: clsNode.Name, QName: clsNode.QName, Package: pkg}
+						if target.Kind != graph.KindClass && target.Kind != graph.KindInterface && target.Kind != graph.KindTypeAlias && (target.ReturnType == "" || (file != nil && file.Language == "javascript")) && target.Name != "constructor" {
+							cur.Origin = resolver.OriginReturnType
+						}
 						ok = true
 						startIdx = i + 1
 						break
@@ -3563,6 +3577,9 @@ func lookupTSReceiverTypePos(
 				return resolver.TypeInfo{}, false
 			}
 			cur = resolver.TypeInfo{Name: nextCls.Name, QName: nextCls.QName, Package: nextPkg}
+			if m.Kind != graph.KindClass && m.Kind != graph.KindInterface && m.Kind != graph.KindTypeAlias && m.ReturnType == "" && m.Name != "constructor" {
+				cur.Origin = resolver.OriginReturnType
+			}
 			continue
 		}
 

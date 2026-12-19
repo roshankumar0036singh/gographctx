@@ -1054,7 +1054,7 @@ func resolveGoInterfaceImplementerCalls(rc *resolver.ResolutionContext, ifaceCal
 		return nil
 	}
 	pkgScope := PackageScopePrefix(ifaceQName)
-	const maxImplementerEdges = 5
+	const maxImplementerEdges = 25
 	var out []resolver.ResolvedCall
 	seen := make(map[graph.UID]struct{})
 	for _, implCls := range goInterfaceImplementers(rc, ifaceNode) {
@@ -1277,6 +1277,9 @@ func goInterfaceImplementers(rc *resolver.ResolutionContext, ifaceNode graph.Nod
 				out = append(out, implCls)
 			}
 		}
+		slices.SortFunc(out, func(a, b graph.Node) int {
+			return cmp.Compare(a.QName, b.QName)
+		})
 		return out
 	}
 	sats := detectInterfaceSatisfactionFiltered(rc.View, nil, []graph.Node{ifaceNode})
@@ -1316,11 +1319,19 @@ func detectInterfaceSatisfactionFiltered(view *graph.ReadView, targetStructs, ta
 		return nil
 	}
 
-	// Collect required methods only from files declaring interfaces (Go interface methods
-	// live inside the interface type declaration in the same file).
+	// Collect required methods for each interface, including methods from embedded interfaces.
 	ifaceMethodsByQName := make(map[string]map[string]graph.Node, len(interfaces))
+	allIfaces := view.GetByKind(graph.KindInterface)
+	ifaceByQName := make(map[string]graph.Node, len(allIfaces))
+	for _, iface := range allIfaces {
+		ifaceByQName[iface.QName] = iface
+	}
+	directMethodsByQName := make(map[string]map[string]graph.Node, len(allIfaces))
 	fileNodesCache := make(map[string][]graph.Node)
-	for _, iface := range interfaces {
+	collectDirect := func(iface graph.Node) map[string]graph.Node {
+		if m, ok := directMethodsByQName[iface.QName]; ok {
+			return m
+		}
 		var nodes []graph.Node
 		if iface.File != "" {
 			var cached bool
@@ -1332,19 +1343,47 @@ func detectInterfaceSatisfactionFiltered(view *graph.ReadView, targetStructs, ta
 		} else {
 			nodes = view.GetContains(iface.UID)
 		}
+		mset := make(map[string]graph.Node)
 		for _, n := range nodes {
 			if n.Kind == graph.KindFunction && n.Receiver != "" {
 				key := PackageScopePrefix(n.QName) + "::" + resolver.StripTypeDecorations(n.Receiver)
-				if key != iface.QName {
-					continue
+				if key == iface.QName {
+					mset[n.Name] = n
 				}
-				mset, ok := ifaceMethodsByQName[iface.QName]
-				if !ok {
-					mset = make(map[string]graph.Node)
-					ifaceMethodsByQName[iface.QName] = mset
-				}
-				mset[n.Name] = n
 			}
+		}
+		directMethodsByQName[iface.QName] = mset
+		return mset
+	}
+	for _, iface := range interfaces {
+		merged := make(map[string]graph.Node)
+		visitedIfaces := make(map[string]struct{})
+		queue := []graph.Node{iface}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if _, seen := visitedIfaces[cur.QName]; seen {
+				continue
+			}
+			visitedIfaces[cur.QName] = struct{}{}
+			for mName, mNode := range collectDirect(cur) {
+				if _, exists := merged[mName]; !exists {
+					merged[mName] = mNode
+				}
+			}
+			pkg := PackageScopePrefix(cur.QName)
+			for _, base := range cur.Bases {
+				baseKey := pkg + "::" + resolver.StripTypeDecorations(base)
+				if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
+					baseKey = base[:idx] + "::" + resolver.StripTypeDecorations(base[idx+1:])
+				}
+				if bIface, ok := ifaceByQName[baseKey]; ok {
+					queue = append(queue, bIface)
+				}
+			}
+		}
+		if len(merged) > 0 {
+			ifaceMethodsByQName[iface.QName] = merged
 		}
 	}
 

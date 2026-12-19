@@ -1176,6 +1176,33 @@ func (e *jstsExtractor) extractJSReturnExprs(body *gotreesitter.Node) []parser.P
 		return nil
 	}
 	var out []parser.ParsedLocalVar
+	var appendReturnExpr func(expr *gotreesitter.Node, line uint32)
+	appendReturnExpr = func(expr *gotreesitter.Node, line uint32) {
+		for expr != nil && expr.Type(e.lang) == "parenthesized_expression" {
+			expr = expr.NamedChild(0)
+		}
+		if expr == nil {
+			return
+		}
+		if expr.Type(e.lang) == "ternary_expression" {
+			cond := expr.ChildByFieldName("condition", e.lang)
+			cons := expr.ChildByFieldName("consequence", e.lang)
+			alt := expr.ChildByFieldName("alternative", e.lang)
+			if narrowed := e.narrowJSInstanceofBranch(cond, cons, line); narrowed != nil {
+				out = append(out, *narrowed)
+			} else {
+				appendReturnExpr(cons, line)
+			}
+			appendReturnExpr(alt, line)
+			return
+		}
+		var re parser.ParsedLocalVar
+		re.Line = line
+		e.populateJSTSRHS(&re, expr)
+		if re.ExplicitType != "" || re.InitCallee != "" || re.InitAlias != "" {
+			out = append(out, re)
+		}
+	}
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
 		if n == nil {
@@ -1186,12 +1213,7 @@ func (e *jstsExtractor) extractJSReturnExprs(body *gotreesitter.Node) []parser.P
 			return // Do not capture nested function return statements
 		case "return_statement":
 			if n.NamedChildCount() > 0 {
-				var re parser.ParsedLocalVar
-				re.Line = NodeStartLine(n)
-				e.populateJSTSRHS(&re, n.NamedChild(0))
-				if re.ExplicitType != "" || re.InitCallee != "" || re.InitAlias != "" {
-					out = append(out, re)
-				}
+				appendReturnExpr(n.NamedChild(0), NodeStartLine(n))
 			}
 			return
 		}
@@ -1201,6 +1223,38 @@ func (e *jstsExtractor) extractJSReturnExprs(body *gotreesitter.Node) []parser.P
 	}
 	walk(body)
 	return out
+}
+
+func (e *jstsExtractor) narrowJSInstanceofBranch(cond, branch *gotreesitter.Node, line uint32) *parser.ParsedLocalVar {
+	if cond == nil || branch == nil {
+		return nil
+	}
+	for cond != nil && cond.Type(e.lang) == "parenthesized_expression" {
+		cond = cond.NamedChild(0)
+	}
+	for branch != nil && branch.Type(e.lang) == "parenthesized_expression" {
+		branch = branch.NamedChild(0)
+	}
+	if cond == nil || branch == nil || cond.Type(e.lang) != "binary_expression" || branch.Type(e.lang) != "identifier" {
+		return nil
+	}
+	left := cond.ChildByFieldName("left", e.lang)
+	right := cond.ChildByFieldName("right", e.lang)
+	if left == nil || right == nil || !hasUnnamedChildToken(cond, e.src, "instanceof") {
+		return nil
+	}
+	if strings.TrimSpace(left.Text(e.src)) != strings.TrimSpace(branch.Text(e.src)) {
+		return nil
+	}
+	switch right.Type(e.lang) {
+	case "this":
+		return &parser.ParsedLocalVar{InitAlias: "this", Line: line}
+	case "identifier":
+		if clsName := strings.TrimSpace(right.Text(e.src)); clsName != "" {
+			return &parser.ParsedLocalVar{ExplicitType: clsName, Line: line}
+		}
+	}
+	return nil
 }
 
 func (e *jstsExtractor) extractVariableDecl(decl *gotreesitter.Node, scopeQName, callerQName string, exported bool, doc string) {

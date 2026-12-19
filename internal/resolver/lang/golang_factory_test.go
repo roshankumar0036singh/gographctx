@@ -556,3 +556,101 @@ func BindJSON(obj any) error {
 		}
 	})
 }
+
+func TestGoInterfaceManyImplementersAndEmbeddedInterface(t *testing.T) {
+	repo := t.TempDir()
+	src := `package render
+
+type BaseWriter interface {
+	WriteContentType()
+}
+
+type Render interface {
+	BaseWriter
+	Render() error
+}
+
+type AsciiJSON struct{}
+func (AsciiJSON) WriteContentType() {}
+func (AsciiJSON) Render() error { return nil }
+
+type Data struct{}
+func (Data) WriteContentType() {}
+func (Data) Render() error { return nil }
+
+type HTML struct{}
+func (HTML) WriteContentType() {}
+func (HTML) Render() error { return nil }
+
+type IndentedJSON struct{}
+func (IndentedJSON) WriteContentType() {}
+func (IndentedJSON) Render() error { return nil }
+
+type JSON struct{}
+func (JSON) WriteContentType() {}
+func (JSON) Render() error { return nil }
+
+type XML struct{}
+func (XML) WriteContentType() {}
+func (XML) Render() error { return nil }
+
+type YAML struct{}
+func (YAML) WriteContentType() {}
+func (YAML) Render() error { return nil }
+
+type Plain struct{}
+func (Plain) Render() error { return nil } // missing WriteContentType
+
+func ContextRender(r Render) error {
+	return r.Render()
+}
+`
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{{Path: "render/render.go", Source: []byte(src)}})
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse errors: %v %+v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex, RepoRoot: repo}
+		rc.IndexFiles(batch.Files)
+		fr, err := rr.ResolveFile(context.Background(), batch.Files[0], rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotJSON, gotYAML bool
+		for _, c := range fr.Resolved {
+			if c.TargetQName == "render::Plain::Render" {
+				t.Fatalf("negative: Plain does not implement BaseWriter and must not get LIKELY_CALLS: %+v", c)
+			}
+			if c.TargetQName == "render::JSON::Render" && c.EdgeKind == graph.EdgeLikelyCalls {
+				gotJSON = true
+			}
+			if c.TargetQName == "render::YAML::Render" && c.EdgeKind == graph.EdgeLikelyCalls {
+				gotYAML = true
+			}
+		}
+		if !gotJSON || !gotYAML {
+			t.Fatalf("expected LIKELY_CALLS for JSON (%v) and YAML (%v) past old cap of 5; resolved=%+v", gotJSON, gotYAML, fr.Resolved)
+		}
+	})
+}
