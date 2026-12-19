@@ -733,6 +733,7 @@ func synthesizeIndexInputsFromView(v *graph.ReadView, reParsed []*parser.ParsedF
 					Name:           n.Name,
 					QName:          n.QName,
 					UnderlyingType: n.Type,
+					IsAlias:        n.IsAlias,
 					StartLine:      n.StartLine,
 					Exported:       n.Exported,
 				})

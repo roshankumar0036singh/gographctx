@@ -358,6 +358,7 @@ func (e *goExtractor) extractTypeAlias(spec *gotreesitter.Node, doc string) {
 		Name:           name,
 		QName:          qname,
 		UnderlyingType: underlying,
+		IsAlias:        true,
 		StartLine:      NodeStartLine(spec),
 		EndLine:        NodeEndLine(spec),
 		Exported:       token.IsExported(name),

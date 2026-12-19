@@ -4,6 +4,10 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"go/ast"
+	"go/format"
+	goparser "go/parser"
+	"go/scanner"
 	"go/token"
 	"os"
 	"path"
@@ -1171,7 +1175,7 @@ func detectInterfaceSatisfactionForStructs(view *graph.ReadView, targetStructs [
 			for _, mName := range reqNames {
 				reqFn := reqMethods[mName]
 				implFn, ok := lookupStructMethod(st, mName)
-				if !ok || !goInterfaceMethodMatch(implFn, reqFn) {
+				if !ok || !goInterfaceMethodMatch(view, implFn, reqFn) {
 					satisfied = false
 					break
 				}
@@ -1197,13 +1201,166 @@ func detectInterfaceSatisfactionForStructs(view *graph.ReadView, targetStructs [
 	return results
 }
 
-func goInterfaceMethodMatch(implFn, reqFn graph.Node) bool {
+func goInterfaceMethodMatch(view *graph.ReadView, implFn, reqFn graph.Node) bool {
 	if len(implFn.Params) != len(reqFn.Params) {
 		return false
 	}
-	return stripGoPkgQualifiers(implFn.ReturnType) == stripGoPkgQualifiers(reqFn.ReturnType)
+
+	implPkg := PackageScopePrefix(implFn.QName)
+	reqPkg := PackageScopePrefix(reqFn.QName)
+
+	for i := range implFn.Params {
+		implType := canonicalGoMethodType(view, implPkg, implFn.Params[i].Type)
+		reqType := canonicalGoMethodType(view, reqPkg, reqFn.Params[i].Type)
+
+		if implType != reqType {
+			return false
+		}
+	}
+
+	return canonicalGoMethodType(view, implPkg, implFn.ReturnType) ==
+		canonicalGoMethodType(view, reqPkg, reqFn.ReturnType)
 }
 
+func canonicalGoMethodType(view *graph.ReadView, pkgScope, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+
+	raw = expandGoMethodAliases(view, pkgScope, raw, make(map[string]bool))
+
+	expr, err := goparser.ParseExpr(raw)
+	if err != nil {
+		return stripGoPkgQualifiers(raw)
+	}
+
+	// Preserve selector names such as pkg.byte and pkg.rune.
+	selectorNames := make(map[*ast.Ident]bool)
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			selectorNames[sel.Sel] = true
+		}
+		return true
+	})
+
+	ast.Inspect(expr, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncType)
+		if ok && fn.Params != nil {
+			for _, field := range fn.Params.List {
+				field.Names = nil
+			}
+		}
+
+		id, ok := n.(*ast.Ident)
+		if !ok || selectorNames[id] {
+			return true
+		}
+
+		switch id.Name {
+		case "byte":
+			id.Name = "uint8"
+		case "rune":
+			id.Name = "int32"
+		case "any":
+			id.Name = "interface{}"
+		}
+
+		return true
+	})
+
+	var out strings.Builder
+	if err := format.Node(&out, token.NewFileSet(), expr); err != nil {
+		return stripGoPkgQualifiers(raw)
+	}
+
+	return stripGoPkgQualifiers(out.String())
+}
+func expandGoMethodAliases(
+	view *graph.ReadView,
+	pkgScope string,
+	raw string,
+	seen map[string]bool,
+) string {
+	if view == nil || pkgScope == "" || raw == "" {
+		return raw
+	}
+
+	fset := token.NewFileSet()
+	file := fset.AddFile("", fset.Base(), len(raw))
+
+	var scannerState scanner.Scanner
+	scannerState.Init(file, []byte(raw), nil, scanner.ScanComments)
+
+	type replacement struct {
+		start int
+		end   int
+		value string
+	}
+
+	var replacements []replacement
+	var previous token.Token
+
+	for {
+		pos, tok, lit := scannerState.Scan()
+		if tok == token.EOF {
+			break
+		}
+
+		if tok == token.IDENT && previous != token.PERIOD {
+			qname := pkgScope + "::" + lit
+
+			if !seen[qname] {
+				for _, node := range view.GetByQName(qname) {
+					if node.Kind != graph.KindTypeAlias ||
+						!node.IsAlias || node.Type == "" {
+						continue
+					}
+
+					nextSeen := make(map[string]bool, len(seen)+1)
+					for key, value := range seen {
+						nextSeen[key] = value
+					}
+					nextSeen[qname] = true
+
+					expanded := expandGoMethodAliases(
+						view, pkgScope, node.Type, nextSeen,
+					)
+
+					if expanded != lit {
+						replacements = append(replacements, replacement{
+							start: fset.Position(pos).Offset,
+							end:   fset.Position(pos).Offset + len(lit),
+							value: expanded,
+						})
+					}
+					break
+				}
+			}
+		}
+
+		previous = tok
+	}
+
+	if len(replacements) == 0 {
+		return raw
+	}
+
+	var out strings.Builder
+	last := 0
+
+	for _, r := range replacements {
+		if r.start < last || r.end > len(raw) {
+			continue
+		}
+		out.WriteString(raw[last:r.start])
+		out.WriteString(r.value)
+		last = r.end
+	}
+
+	out.WriteString(raw[last:])
+	return out.String()
+}
 func stripGoPkgQualifiers(sig string) string {
 	sig = strings.TrimSpace(sig)
 	if sig == "" {

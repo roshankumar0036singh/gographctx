@@ -263,6 +263,7 @@ func BuildSymbolFragment(pf *parser.ParsedFile) (graph.FileFragment, error) {
 			EndLine:    ta.EndLine,
 			Language:   pf.Language,
 			Type:       ta.UnderlyingType,
+			IsAlias:    ta.IsAlias,
 			Exported:   ta.Exported,
 			Docstring:  ta.Docstring,
 		}

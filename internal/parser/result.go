@@ -175,6 +175,7 @@ type ParsedTypeAlias struct {
 	Name           string   `json:"name"`
 	QName          string   `json:"qualified_name"`
 	UnderlyingType string   `json:"underlying_type,omitempty"`
+	IsAlias        bool     `json:"is_alias,omitempty"`
 	StartLine      uint32   `json:"start_line"`
 	EndLine        uint32   `json:"end_line"`
 	Exported       bool     `json:"exported,omitempty"`

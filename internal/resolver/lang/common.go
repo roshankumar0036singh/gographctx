@@ -1288,6 +1288,7 @@ func AddParsedFileToGraph(g *graph.Graph, pf *parser.ParsedFile) error {
 			EndLine:    ta.EndLine,
 			Language:   pf.Language,
 			Type:       ta.UnderlyingType,
+			IsAlias:    ta.IsAlias,
 			Exported:   ta.Exported,
 			Docstring:  ta.Docstring,
 		})
@@ -1618,6 +1619,8 @@ func ResolveFileReferences(
 				StartLine: ta.StartLine,
 				EndLine:   ta.EndLine,
 				Language:  file.Language,
+				Type:      ta.UnderlyingType,
+				IsAlias:   ta.IsAlias,
 			})
 			return n, resolver.TierLocal, "local type alias: " + n.QName, true
 		}
