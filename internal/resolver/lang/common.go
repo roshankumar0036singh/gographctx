@@ -1245,6 +1245,15 @@ func IsBuiltinOrExternalReceiver(language, recv string) bool {
 	return false
 }
 
+func isTestFileRelPath(p string) bool {
+	norm := "/" + strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	return strings.Contains(norm, "/test/") || strings.Contains(norm, "/tests/") ||
+		strings.Contains(norm, "/__tests__/") ||
+		strings.HasSuffix(norm, ".test.js") || strings.HasSuffix(norm, ".spec.js") ||
+		strings.HasSuffix(norm, ".test.ts") || strings.HasSuffix(norm, ".spec.ts") ||
+		strings.HasSuffix(norm, "_test.go") || strings.HasPrefix(path.Base(norm), "test_")
+}
+
 func lookupFieldOnParsedClass(cls parser.ParsedClass, fieldName, fallbackPkg string) (resolver.TypeInfo, bool) {
 	for _, f := range cls.Fields {
 		if f.Name == fieldName && f.Type != "" {
@@ -1748,10 +1757,13 @@ func ResolveFileReferences(
 			}
 		}
 
-		// Unique cross-file exported type match
+		// Unique cross-file exported type match (never cross-link into unrelated test files)
 		if rc.View != nil {
 			if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByName(name), func(n graph.Node) bool {
 				if !isTypeKind(n.Kind) {
+					return false
+				}
+				if n.File != file.Path && PackageScopePrefix(n.QName) != fileScope && isTestFileRelPath(n.File) {
 					return false
 				}
 				return n.Exported || PackageScopePrefix(n.QName) == fileScope

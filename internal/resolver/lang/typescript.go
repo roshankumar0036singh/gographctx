@@ -529,7 +529,21 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 				var hasRecvInfo bool
 
 				if lv.InitReceiver == "" {
-					target, modPkg, foundTarget = resolveTSDirectBindingTarget(rc, bindings, modScope, lv.InitCallee)
+					if lv.IsConstructor {
+						if cls, ok := localClassesByName[lv.InitCallee]; ok && rc != nil && rc.View != nil {
+							for _, n := range rc.View.GetByQName(cls.QName) {
+								if n.Kind == graph.KindClass {
+									target = n
+									modPkg = PackageScopePrefix(cls.QName)
+									foundTarget = true
+									break
+								}
+							}
+						}
+					}
+					if !foundTarget {
+						target, modPkg, foundTarget = resolveTSDirectBindingTarget(rc, bindings, modScope, lv.InitCallee)
+					}
 				} else if targetNode, hitMod, _, okNS := resolveTSStaticOrNamespaceTarget(rc, file, lv.ScopeQName, bindings, modScope, lv.InitReceiver, lv.InitCallee, flatTypes, fileBindingsCache); okNS && !targetNode.UID.IsZero() {
 					target = targetNode
 					modPkg = hitMod
@@ -867,8 +881,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 
 		// Same-file class instantiation (`new Foo()`) or class component (`<Foo />`).
 		if cls, ok := localClassesByName[call.CalleeName]; ok {
-			if target, okCtor := resolveTSConstructorOrClass(rc, modScope, cls.Name, localClassesByName, bindings, modScope); okCtor {
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local class target: "+target.QName, modScope), nil
+			clsPkg := pkgOrDefault(PackageScopePrefix(cls.QName), modScope)
+			if target, okCtor := resolveTSConstructorOrClass(rc, clsPkg, cls.Name, localClassesByName, bindings, modScope); okCtor {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local class target: "+target.QName, clsPkg), nil
 			}
 		} else if call.IsConstructor && !isShadowedByTSParam(file, call.CallerQName, call.CalleeName) {
 			// JS constructor functions (`function User() {}` called via `new User()`).
@@ -1092,10 +1107,18 @@ func (r *TypeScriptResolver) resolveOneCall(
 			targetPkg = PackageScopePrefix(recvType.QName)
 		}
 		if targetPkg == "" {
-			if _, boundPkg, found := resolveTSSymbolType(rc, bindings, modScope, typeName); found {
+			if cls, isLocal := localClassesByName[typeName]; isLocal && cls.QName != "" {
+				targetPkg = PackageScopePrefix(cls.QName)
+			} else if _, boundPkg, found := resolveTSSymbolType(rc, bindings, modScope, typeName); found {
 				targetPkg = boundPkg
 			} else {
 				targetPkg = modScope
+			}
+		}
+
+		if rc.View != nil && recvType.QName != "" {
+			if target, okObj, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(recvType.QName+"::"+call.CalleeName), false, nil); okObj {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "object-literal method: "+recvType.QName+"."+call.CalleeName, targetPkg), nil
 			}
 		}
 
@@ -1124,6 +1147,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 
 		if rc.View != nil && typeName != "" && targetPkg == "" {
 			if target, unique, cands := FilterUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), false, func(n graph.Node) bool {
+				if isTestFileRelPath(n.File) && n.File != file.Path {
+					return false
+				}
 				return resolver.StripTypeDecorations(n.Receiver) == typeName && IsArityCompatible(n, call.ArgumentCount, false)
 			}); unique {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
@@ -3305,6 +3331,11 @@ func resolveTSStaticOrNamespaceTarget(
 		}
 
 	case stateVar:
+		if rc.View != nil && varNode.QName != "" {
+			if m, okObj, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(varNode.QName+"::"+callee), false, nil); okObj {
+				return m, PackageScopePrefix(m.QName), "", true
+			}
+		}
 		if varNode.Type != "" {
 			varPkg := PackageScopePrefix(varNode.QName)
 			varBindings := bindings

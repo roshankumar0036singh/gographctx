@@ -1135,3 +1135,25 @@ func TestJSCodeRabbitRegressions(t *testing.T) {
 	assertUnresolvedAtLine(t, results["test/mixed.js"], "res.choose(false).send", 3, graph.CallStatusUnresolved)
 	assertUnresolvedAtLine(t, results["test/ctor.js"], "Widget", 3, graph.CallStatusUnresolved)
 }
+
+func TestJSNestedArrowNestedClassAndObjectLiteralMethods(t *testing.T) {
+	g, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/validators.js": "export const validators = {\n  spelling(name) { return name; },\n  [Symbol.iterator]() { return this; }\n};\n",
+		"lib/use_obj.js":    "import { validators } from './validators';\nexport function run(x) {\n  validators.spelling('foo');\n  x.spelling();\n}\n",
+		"test/nested.spec.js": "function outer() {\n  const own = () => {};\n  own();\n}\ndescribe('suite', () => {\n  class HookAgent {\n    connect() {}\n  }\n  const a = new HookAgent();\n  a.connect();\n});\n",
+		"test/other.spec.js": "function run(agent) {\n  agent.connect();\n}\n",
+	})
+	g.View(func(v *graph.ReadView) {
+		if len(v.GetByQName("test/nested.spec::outer::own")) == 0 {
+			t.Fatalf("expected nested arrow function test/nested.spec::outer::own to be indexed")
+		}
+		if len(v.GetByQName("lib/validators::validators::[Symbol.iterator]")) == 0 {
+			t.Fatalf("expected [Symbol.iterator] method on object literal to be indexed")
+		}
+	})
+	assertResolvedAtLine(t, results["lib/use_obj.js"], "validators.spelling", 3, "lib/validators::validators::spelling")
+	assertUnresolvedAtLine(t, results["lib/use_obj.js"], "x.spelling", 4, graph.CallStatusUnresolved)
+	assertResolvedAtLine(t, results["test/nested.spec.js"], "own", 3, "test/nested.spec::outer::own")
+	assertResolvedAtLine(t, results["test/nested.spec.js"], "a.connect", 10, "test/nested.spec::<module>::HookAgent::connect")
+	assertUnresolvedAtLine(t, results["test/other.spec.js"], "agent.connect", 2, graph.CallStatusUnresolved)
+}
