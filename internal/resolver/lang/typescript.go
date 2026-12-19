@@ -3818,6 +3818,14 @@ func inferTSCallbackArgParamType(
 			targetFn = t
 			found = true
 		}
+		if !found && isExternalTestRunnerDoneParam(lv.InitCallee, lv.Name, pIdx) {
+			return resolver.TypeInfo{
+				Name:       "external:test-runner-callback",
+				Origin:     resolver.OriginParameter,
+				Confidence: 0.90,
+				Line:       lv.Line,
+			}, true
+		}
 	} else if t, _, _, okNS := resolveTSStaticOrNamespaceTarget(rc, file, realScope, bindings, modScope, lv.InitReceiver, lv.InitCallee, flatTypes, cache); okNS && !t.UID.IsZero() {
 		targetFn = t
 		found = true
@@ -4060,6 +4068,17 @@ func isJSStandardHTTPMethod(name string) bool {
 func isHTTPMiddlewareMethod(name string) bool {
 	switch name {
 	case "use", "all", "param", "get", "post", "put", "delete", "patch", "head", "options":
+		return true
+	}
+	return false
+}
+
+func isExternalTestRunnerDoneParam(callee, paramName string, pIdx int) bool {
+	if paramName != "done" || pIdx != 0 {
+		return false
+	}
+	switch callee {
+	case "it", "before", "after", "beforeEach", "afterEach":
 		return true
 	}
 	return false

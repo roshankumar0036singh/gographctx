@@ -1056,3 +1056,16 @@ func TestJSProtoExtResponseAndRequestScoped(t *testing.T) {
 		}
 	}
 }
+
+func TestJSMochaDoneCallbackAndShadowingGuard(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"test/spec.js":     "describe('suite', function() { it('works', function(done) { done(); }); before(function(done) { done(); }); });\n",
+		"test/shadowed.js": "function it(name, fn) {}\nit('local', function(done) { done(); });\n",
+	})
+	assertExternalCall(t, results["test/spec.js"], "done")
+	for _, u := range results["test/shadowed.js"].Unresolved {
+		if u.CalleeExpr == "done" && u.Status != graph.CallStatusUnresolved {
+			t.Fatalf("expected shadowed it() done callback to stay unresolved, got status=%d", u.Status)
+		}
+	}
+}
