@@ -11,7 +11,7 @@
   <strong>Français</strong>
 </p>
 
-<img src="docs/assets/hero-banner.png" alt="GoGraphCtx — Indexeur de graphe de code en binaire unique et serveur MCP" width="100%"/>
+<img src="docs/assets/banner-light-animated.gif" alt="GoGraphCtx — Indexeur de graphe de code en binaire unique et serveur MCP" width="100%"/>
 
 <h1>GoGraphCtx</h1>
 
@@ -40,13 +40,13 @@
 ## Démo Interactive
 
 <p align="center">
-  <img src="docs/assets/terminal-demo.svg" alt="Démo terminal GoGraphCtx" width="100%"/>
+  <video src="docs/assets/gographctx-demo.mp4" controls muted autoplay loop playsinline width="100%"><a href="docs/assets/gographctx-demo.mp4">Voir la démo terminal GoGraphCtx (MP4)</a></video>
 </p>
 
 <details>
 <summary><strong>Voir l'Infographie Comparative et d'Architecture</strong></summary>
 <p align="center">
-  <img src="docs/assets/demo-preview.png" alt="Infographie comparative GoGraphCtx" width="100%"/>
+  <img src="docs/assets/comparison-light.png" alt="Infographie comparative GoGraphCtx" width="100%"/>
 </p>
 </details>
 

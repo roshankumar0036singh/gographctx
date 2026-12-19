@@ -11,7 +11,7 @@
   <a href="README.fr.md">Français</a>
 </p>
 
-<img src="docs/assets/hero-banner.png" alt="GoGraphCtx — Single-Binary Code-Graph-Indexer und MCP-Server" width="100%"/>
+<img src="docs/assets/banner-light-animated.gif" alt="GoGraphCtx — Single-Binary Code-Graph-Indexer und MCP-Server" width="100%"/>
 
 <h1>GoGraphCtx</h1>
 
@@ -40,13 +40,13 @@
 ## Kurze Terminal-Demo
 
 <p align="center">
-  <img src="docs/assets/terminal-demo.svg" alt="GoGraphCtx Terminal-Demo" width="100%"/>
+  <video src="docs/assets/gographctx-demo.mp4" controls muted autoplay loop playsinline width="100%"><a href="docs/assets/gographctx-demo.mp4">GoGraphCtx Terminal-Demo ansehen (MP4)</a></video>
 </p>
 
 <details>
 <summary><strong>Architektur- &amp; Vergleichsgrafik anzeigen</strong></summary>
 <p align="center">
-  <img src="docs/assets/demo-preview.png" alt="GoGraphCtx Vergleichsinfografik" width="100%"/>
+  <img src="docs/assets/comparison-light.png" alt="GoGraphCtx Vergleichsinfografik" width="100%"/>
 </p>
 </details>
 

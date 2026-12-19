@@ -11,7 +11,7 @@
   <a href="README.fr.md">Français</a>
 </p>
 
-<img src="docs/assets/hero-banner.png" alt="GoGraphCtx — 단일 바이너리 코드 그래프 인덱서 및 신뢰도 기반 MCP 서버" width="100%"/>
+<img src="docs/assets/banner-light-animated.gif" alt="GoGraphCtx — 단일 바이너리 코드 그래프 인덱서 및 신뢰도 기반 MCP 서버" width="100%"/>
 
 <h1>GoGraphCtx</h1>
 
@@ -40,13 +40,13 @@
 ## 터미널 데모
 
 <p align="center">
-  <img src="docs/assets/terminal-demo.svg" alt="GoGraphCtx 터미널 데모" width="100%"/>
+  <video src="docs/assets/gographctx-demo.mp4" controls muted autoplay loop playsinline width="100%"><a href="docs/assets/gographctx-demo.mp4">GoGraphCtx 터미널 데모 보기 (MP4)</a></video>
 </p>
 
 <details>
 <summary><strong>아키텍처 및 비교 인포그래픽 보기</strong></summary>
 <p align="center">
-  <img src="docs/assets/demo-preview.png" alt="GoGraphCtx 비교 인포그래픽" width="100%"/>
+  <img src="docs/assets/comparison-light.png" alt="GoGraphCtx 비교 인포그래픽" width="100%"/>
 </p>
 </details>
 

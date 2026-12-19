@@ -1135,3 +1135,108 @@ func TestJSCodeRabbitRegressions(t *testing.T) {
 	assertUnresolvedAtLine(t, results["test/mixed.js"], "res.choose(false).send", 3, graph.CallStatusUnresolved)
 	assertUnresolvedAtLine(t, results["test/ctor.js"], "Widget", 3, graph.CallStatusUnresolved)
 }
+
+func TestJSNestedArrowNestedClassAndObjectLiteralMethods(t *testing.T) {
+	g, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/validators.js":   "export const validators = {\n  spelling(name) { return name; },\n  [Symbol.iterator]() { return this; }\n};\n",
+		"lib/use_obj.js":      "import { validators } from './validators';\nexport function run(x) {\n  validators.spelling('foo');\n  x.spelling();\n}\n",
+		"test/nested.spec.js": "function outer() {\n  const own = () => {};\n  own();\n}\ndescribe('suite', () => {\n  class HookAgent {\n    connect() {}\n  }\n  const a = new HookAgent();\n  a.connect();\n});\n",
+		"test/other.spec.js":  "function run(agent) {\n  agent.connect();\n}\n",
+	})
+	g.View(func(v *graph.ReadView) {
+		if len(v.GetByQName("test/nested.spec::outer::own")) == 0 {
+			t.Fatalf("expected nested arrow function test/nested.spec::outer::own to be indexed")
+		}
+		if len(v.GetByQName("lib/validators::validators::[Symbol.iterator]")) == 0 {
+			t.Fatalf("expected [Symbol.iterator] method on object literal to be indexed")
+		}
+	})
+	assertResolvedAtLine(t, results["lib/use_obj.js"], "validators.spelling", 3, "lib/validators::validators::spelling")
+	assertUnresolvedAtLine(t, results["lib/use_obj.js"], "x.spelling", 4, graph.CallStatusUnresolved)
+	assertResolvedAtLine(t, results["test/nested.spec.js"], "own", 3, "test/nested.spec::outer::own")
+	assertResolvedAtLine(t, results["test/nested.spec.js"], "a.connect", 10, "test/nested.spec::<module>::HookAgent::connect")
+	assertUnresolvedAtLine(t, results["test/other.spec.js"], "agent.connect", 2, graph.CallStatusUnresolved)
+}
+
+func TestJSJSDocParamAndReturnsNarrowing(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/headers.js": "export class AxiosHeaders {\n  normalize() { return this; }\n}\n",
+		"lib/use.js":     "import { AxiosHeaders } from './headers';\n/**\n * @param {AxiosHeaders} headers\n */\nexport function applyHeaders(headers) {\n  headers.normalize();\n}\nexport function untyped(x) {\n  x.get();\n  x.post();\n  x.normalize();\n}\n",
+	})
+	assertResolvedAtLine(t, results["lib/use.js"], "headers.normalize", 6, "lib/headers::AxiosHeaders::normalize")
+	assertUnresolvedAtLine(t, results["lib/use.js"], "x.get", 9, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["lib/use.js"], "x.post", 10, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["lib/use.js"], "x.normalize", 11, graph.CallStatusUnresolved)
+}
+
+func TestJSAxiosHeadersFromAndReasonString(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/AxiosHeaders.js": "export default class AxiosHeaders {\n  normalize() { return this; }\n  static from(thing) { return new this(thing); }\n}\n",
+		"lib/fetch.js":        "import AxiosHeaders from './AxiosHeaders.js';\nexport function prepare(raw) {\n  const h = AxiosHeaders.from(raw);\n  h.normalize();\n  return AxiosHeaders.from(raw).normalize();\n}\nexport function untyped(other) {\n  return other.normalize();\n}\n",
+	})
+	res := results["lib/fetch.js"]
+	var gotVar, gotChain bool
+	for _, c := range res.Resolved {
+		if c.TargetQName == "lib/AxiosHeaders::AxiosHeaders::normalize" {
+			if strings.HasPrefix(c.Method, "object-literal method:") {
+				t.Fatalf("class method should not use object-literal method reason: %+v", c)
+			}
+			if c.Line == 4 {
+				gotVar = true
+			} else if c.Line == 5 {
+				gotChain = true
+			}
+		}
+	}
+	if !gotVar || !gotChain {
+		t.Fatalf("expected cross-file AxiosHeaders.from() normalize calls at lines 4 and 5 (gotVar=%v gotChain=%v); resolved=%+v unresolved=%+v", gotVar, gotChain, res.Resolved, res.Unresolved)
+	}
+	assertUnresolvedAtLine(t, res, "other.normalize", 8, graph.CallStatusUnresolved)
+}
+
+func TestJSAxiosHeadersTernaryInstanceofAndParamReassign(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/AxiosHeaders.js": "export default class AxiosHeaders {\n  normalize() { return this; }\n  static from(thing) { return thing instanceof this ? thing : new this(thing); }\n}\n",
+		"lib/transform.js":    "import AxiosHeaders from './AxiosHeaders.js';\nexport function prepare(headers, other) {\n  headers = AxiosHeaders.from(headers);\n  headers.normalize();\n  AxiosHeaders.from(other).normalize();\n  return other.normalize();\n}\n",
+	})
+	res := results["lib/transform.js"]
+	var gotReassign, gotChain bool
+	for _, c := range res.Resolved {
+		if c.TargetQName == "lib/AxiosHeaders::AxiosHeaders::normalize" {
+			if c.EdgeKind != graph.EdgeLikelyCalls || c.Tier != resolver.TierTypeNarrowed {
+				t.Fatalf("expected inferred JS call to have EdgeLikelyCalls/TierTypeNarrowed, got %s/%d: %+v", c.EdgeKind, c.Tier, c)
+			}
+			if strings.HasPrefix(c.Method, "object-literal method:") {
+				t.Fatalf("class method should not use object-literal method reason: %+v", c)
+			}
+			if c.Line == 4 {
+				gotReassign = true
+			} else if c.Line == 5 {
+				gotChain = true
+			}
+		}
+	}
+	if !gotReassign || !gotChain {
+		t.Fatalf("expected ternary instanceof AxiosHeaders.from() normalize calls at lines 4 and 5 (gotReassign=%v gotChain=%v); resolved=%+v unresolved=%+v", gotReassign, gotChain, res.Resolved, res.Unresolved)
+	}
+	assertUnresolvedAtLine(t, res, "other.normalize", 6, graph.CallStatusUnresolved)
+}
+
+func TestJSDefaultExportVsNamedExportDisambiguation(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/helpers/buildURL.js": "export function encode(val) { return val; }\nexport default function buildURL(url) { return url; }\n",
+		"lib/helpers/multi.js":    "export function alpha() {}\nexport function beta() {}\n",
+		"lib/core/Axios.js":       "import build from '../helpers/buildURL.js';\nimport missingDefault from '../helpers/multi.js';\nexport function request() {\n  build('x');\n  missingDefault();\n}\n",
+		"lib/core/Other.js":       "import { encode } from '../helpers/buildURL.js';\nexport function run() {\n  return encode('x');\n}\n",
+	})
+	assertResolvedAtLine(t, results["lib/core/Axios.js"], "build", 4, "lib/helpers/buildURL::buildURL")
+	for _, c := range results["lib/core/Axios.js"].Resolved {
+		if c.TargetQName == "lib/helpers/buildURL::encode" {
+			t.Fatalf("default import build() must not link to named export encode: %+v", c)
+		}
+		if c.Line == 5 {
+			t.Fatalf("missing default export in multi.js must not link to first named export: %+v", c)
+		}
+	}
+	assertResolvedAtLine(t, results["lib/core/Other.js"], "encode", 3, "lib/helpers/buildURL::encode")
+}

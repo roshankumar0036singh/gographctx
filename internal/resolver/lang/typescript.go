@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -529,7 +530,21 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 				var hasRecvInfo bool
 
 				if lv.InitReceiver == "" {
-					target, modPkg, foundTarget = resolveTSDirectBindingTarget(rc, bindings, modScope, lv.InitCallee)
+					if lv.IsConstructor {
+						if cls, ok := localClassesByName[lv.InitCallee]; ok && rc != nil && rc.View != nil {
+							for _, n := range rc.View.GetByQName(cls.QName) {
+								if n.Kind == graph.KindClass {
+									target = n
+									modPkg = PackageScopePrefix(cls.QName)
+									foundTarget = true
+									break
+								}
+							}
+						}
+					}
+					if !foundTarget {
+						target, modPkg, foundTarget = resolveTSDirectBindingTarget(rc, bindings, modScope, lv.InitCallee)
+					}
 				} else if targetNode, hitMod, _, okNS := resolveTSStaticOrNamespaceTarget(rc, file, lv.ScopeQName, bindings, modScope, lv.InitReceiver, lv.InitCallee, flatTypes, fileBindingsCache); okNS && !targetNode.UID.IsZero() {
 					target = targetNode
 					modPkg = hitMod
@@ -867,8 +882,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 
 		// Same-file class instantiation (`new Foo()`) or class component (`<Foo />`).
 		if cls, ok := localClassesByName[call.CalleeName]; ok {
-			if target, okCtor := resolveTSConstructorOrClass(rc, modScope, cls.Name, localClassesByName, bindings, modScope); okCtor {
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local class target: "+target.QName, modScope), nil
+			clsPkg := pkgOrDefault(PackageScopePrefix(cls.QName), modScope)
+			if target, okCtor := resolveTSConstructorOrClass(rc, clsPkg, cls.Name, localClassesByName, bindings, modScope); okCtor {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local class target: "+target.QName, clsPkg), nil
 			}
 		} else if call.IsConstructor && !isShadowedByTSParam(file, call.CallerQName, call.CalleeName) {
 			// JS constructor functions (`function User() {}` called via `new User()`).
@@ -1092,10 +1108,27 @@ func (r *TypeScriptResolver) resolveOneCall(
 			targetPkg = PackageScopePrefix(recvType.QName)
 		}
 		if targetPkg == "" {
-			if _, boundPkg, found := resolveTSSymbolType(rc, bindings, modScope, typeName); found {
+			if cls, isLocal := localClassesByName[typeName]; isLocal && cls.QName != "" {
+				targetPkg = PackageScopePrefix(cls.QName)
+			} else if _, boundPkg, found := resolveTSSymbolType(rc, bindings, modScope, typeName); found {
 				targetPkg = boundPkg
 			} else {
 				targetPkg = modScope
+			}
+		}
+
+		callTier := resolver.TierReceiverType
+		if file.Language == "javascript" && (recvType.Origin == resolver.OriginReturnType || (!strings.HasPrefix(recv, "new ") && strings.Contains(recv, "(")) || (recvType.Confidence > 0 && recvType.Confidence < 0.85)) {
+			callTier = resolver.TierTypeNarrowed
+		}
+
+		if rc.View != nil && recvType.QName != "" {
+			if target, okObj, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(recvType.QName+"::"+call.CalleeName), false, nil); okObj {
+				desc := "receiver type inferred: " + recvType.QName + "." + call.CalleeName
+				if slices.Contains(target.Decorators, "js:obj-method") {
+					desc = "object-literal method: " + recvType.QName + "." + call.CalleeName
+				}
+				return makeTSResolvedCall(callerUID, call, target, callTier, desc, targetPkg), nil
 			}
 		}
 
@@ -1104,7 +1137,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if viaBase != "" {
 				desc = "receiver type inherited via " + viaBase + ": " + call.CalleeName
 			}
-			return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, desc, targetPkg), nil
+			return makeTSResolvedCall(callerUID, call, target, callTier, desc, targetPkg), nil
 		}
 
 		if IsBuiltinOrExternalReceiver("typescript", recv) {
@@ -1124,6 +1157,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 
 		if rc.View != nil && typeName != "" && targetPkg == "" {
 			if target, unique, cands := FilterUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), false, func(n graph.Node) bool {
+				if isTestFileRelPath(n.File) && n.File != file.Path {
+					return false
+				}
 				return resolver.StripTypeDecorations(n.Receiver) == typeName && IsArityCompatible(n, call.ArgumentCount, false)
 			}); unique {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
@@ -1498,19 +1534,47 @@ func resolveTSDefaultExport(rc *resolver.ResolutionContext, targetPkg, targetFil
 	}
 	pf := lookupTSFileByPathOrPkg(rc, targetPkg, targetFile)
 	if pf != nil {
+		var defaultCandidates []graph.Node
+		for _, cls := range pf.Classes {
+			if cls.Exported && (slices.Contains(cls.Decorators, "js:default-export") || cls.Name == "default") {
+				if ctor, ok := resolveTSConstructorOrClass(rc, targetPkg, cls.Name, nil, nil, targetPkg); ok {
+					defaultCandidates = append(defaultCandidates, ctor)
+				}
+			}
+		}
+		for _, fn := range pf.Functions {
+			if fn.Exported && !fn.IsMethod && (slices.Contains(fn.Decorators, "js:default-export") || fn.Name == "default") {
+				if n, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(fn.QName), false, nil); ok {
+					defaultCandidates = append(defaultCandidates, n)
+				}
+			}
+		}
+		if len(defaultCandidates) == 1 {
+			return defaultCandidates[0], true
+		}
+		if len(defaultCandidates) > 1 {
+			return graph.Node{}, false
+		}
+
+		// Precision guard: only fall back to an untagged exported symbol when there
+		// is a single exported class or function in the file.
+		var singleExported []graph.Node
 		for _, cls := range pf.Classes {
 			if cls.Exported {
 				if ctor, ok := resolveTSConstructorOrClass(rc, targetPkg, cls.Name, nil, nil, targetPkg); ok {
-					return ctor, true
+					singleExported = append(singleExported, ctor)
 				}
 			}
 		}
 		for _, fn := range pf.Functions {
 			if fn.Exported && !fn.IsMethod {
 				if n, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(fn.QName), false, nil); ok {
-					return n, true
+					singleExported = append(singleExported, n)
 				}
 			}
+		}
+		if len(singleExported) == 1 {
+			return singleExported[0], true
 		}
 	}
 	if targetFile != "" {
@@ -2358,7 +2422,7 @@ func makeTSResolvedCall(callerUID graph.UID, call parser.ParsedCall, target grap
 		TargetUID:   target.UID,
 		TargetQName: target.QName,
 		Tier:        tier,
-		EdgeKind:    graph.EdgeCalls,
+		EdgeKind:    resolver.EdgeKindForTier(tier),
 		Line:        call.Line,
 		Column:      uint16(call.Col),
 		Method:      methodDesc,
@@ -3305,6 +3369,11 @@ func resolveTSStaticOrNamespaceTarget(
 		}
 
 	case stateVar:
+		if rc.View != nil && varNode.QName != "" {
+			if m, okObj, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(varNode.QName+"::"+callee), false, nil); okObj {
+				return m, PackageScopePrefix(m.QName), "", true
+			}
+		}
 		if varNode.Type != "" {
 			varPkg := PackageScopePrefix(varNode.QName)
 			varBindings := bindings
@@ -3406,11 +3475,17 @@ func lookupTSReceiverTypePos(
 		} else if target, hitMod, found := resolveTSDirectBindingTarget(rc, bindings, modScope, fnName); found {
 			if clsNode, pkg, okType := inferTSTargetReturnOrClassWithCache(rc, target, hitMod, bindings, modScope, cache); okType {
 				cur = resolver.TypeInfo{Name: clsNode.Name, QName: clsNode.QName, Package: pkg}
+				if target.Kind != graph.KindClass && target.Kind != graph.KindInterface && target.Kind != graph.KindTypeAlias && (target.ReturnType == "" || (file != nil && file.Language == "javascript")) && target.Name != "constructor" {
+					cur.Origin = resolver.OriginReturnType
+				}
 				ok = true
 			}
 		} else if target, found := FindSameFileFuncUID(rc, file, callerQName, fnName, ""); found {
 			if clsNode, pkg, okType := inferTSTargetReturnOrClassWithCache(rc, target, modScope, bindings, modScope, cache); okType {
 				cur = resolver.TypeInfo{Name: clsNode.Name, QName: clsNode.QName, Package: pkg}
+				if target.Kind != graph.KindClass && target.Kind != graph.KindInterface && target.Kind != graph.KindTypeAlias && (target.ReturnType == "" || (file != nil && file.Language == "javascript")) && target.Name != "constructor" {
+					cur.Origin = resolver.OriginReturnType
+				}
 				ok = true
 			}
 		}
@@ -3429,6 +3504,9 @@ func lookupTSReceiverTypePos(
 					}
 					if clsNode, pkg, okType := inferTSTargetReturnOrClassWithCache(rc, target, hitMod, bindings, modScope, cache); okType {
 						cur = resolver.TypeInfo{Name: clsNode.Name, QName: clsNode.QName, Package: pkg}
+						if target.Kind != graph.KindClass && target.Kind != graph.KindInterface && target.Kind != graph.KindTypeAlias && (target.ReturnType == "" || (file != nil && file.Language == "javascript")) && target.Name != "constructor" {
+							cur.Origin = resolver.OriginReturnType
+						}
 						ok = true
 						startIdx = i + 1
 						break
@@ -3527,6 +3605,9 @@ func lookupTSReceiverTypePos(
 				return resolver.TypeInfo{}, false
 			}
 			cur = resolver.TypeInfo{Name: nextCls.Name, QName: nextCls.QName, Package: nextPkg}
+			if m.Kind != graph.KindClass && m.Kind != graph.KindInterface && m.Kind != graph.KindTypeAlias && m.ReturnType == "" && m.Name != "constructor" {
+				cur.Origin = resolver.OriginReturnType
+			}
 			continue
 		}
 

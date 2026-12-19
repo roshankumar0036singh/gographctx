@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/build/constraint"
 	"go/token"
 	"strconv"
 	"strings"
@@ -80,6 +81,7 @@ func (p *GoParser) Parse(ctx context.Context, path string, source []byte) (*pars
 	}
 
 	out.Package = extractGoPackageName(root, source, lang)
+	out.BuildTags = extractGoBuildTags(source)
 	scope := DeriveModuleScope(path, out.Package)
 	pkgInitCaller := JoinQName(scope, "<package_init>")
 	isTest := strings.HasSuffix(strings.ToLower(strings.TrimSpace(path)), "_test.go")
@@ -275,6 +277,10 @@ func (e *goExtractor) extractValueSpec(spec *gotreesitter.Node, isConst bool, de
 	if typeNode != nil {
 		typeStr = CollapseWhitespace(typeNode.Text(e.src))
 	}
+	valueNode := spec.ChildByFieldName("value", e.lang)
+	if typeStr == "" && valueNode != nil {
+		typeStr = e.extractGoHigherOrderFuncReturnType(valueNode)
+	}
 
 	var varQNames []string
 	for _, id := range names {
@@ -303,12 +309,53 @@ func (e *goExtractor) extractValueSpec(spec *gotreesitter.Node, isConst bool, de
 		e.collectGoTypeRefs(typeNode, enc)
 	}
 
-	if valueNode := spec.ChildByFieldName("value", e.lang); valueNode != nil {
+	if valueNode != nil {
 		if !isConst {
 			e.recordGoLocalVarSpec(spec, "")
 		}
 		e.walkGoBody(valueNode, e.pkgInitCaller, false, false)
 	}
+}
+
+func extractGoBuildTags(source []byte) string {
+	var tags []string
+	for _, line := range strings.Split(string(source), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "package ") {
+			break
+		}
+		if constraint.IsGoBuild(trimmed) || constraint.IsPlusBuild(trimmed) {
+			tags = append(tags, trimmed)
+		}
+	}
+	return strings.Join(tags, ";")
+}
+
+func (e *goExtractor) extractGoHigherOrderFuncReturnType(val *gotreesitter.Node) string {
+	for val != nil && (val.Type(e.lang) == "expression_list" || val.Type(e.lang) == "parenthesized_expression") {
+		if val.NamedChildCount() == 0 {
+			return ""
+		}
+		val = val.NamedChild(0)
+	}
+	if val == nil || val.Type(e.lang) != "call_expression" {
+		return ""
+	}
+	args := val.ChildByFieldName("arguments", e.lang)
+	if args == nil {
+		return ""
+	}
+	for i := 0; i < args.NamedChildCount(); i++ {
+		arg := args.NamedChild(i)
+		if arg != nil && arg.Type(e.lang) == "func_literal" {
+			if res := arg.ChildByFieldName("result", e.lang); res != nil {
+				if rt := CollapseWhitespace(res.Text(e.src)); rt != "" {
+					return "func() " + rt
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (e *goExtractor) extractTypeDeclaration(decl *gotreesitter.Node) {
@@ -805,6 +852,25 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 		if callerQName != e.pkgInitCaller {
 			e.recordGoTypeSwitchCases(node, callerQName)
 		}
+
+	case "func_literal":
+		if callerQName != "" {
+			for _, p := range e.extractParameters(node.ChildByFieldName("parameters", e.lang)) {
+				if p.Name == "" || p.Name == "_" || p.Type == "" {
+					continue
+				}
+				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+					ScopeQName:   callerQName,
+					Name:         p.Name,
+					ExplicitType: p.Type,
+					Line:         NodeStartLine(node),
+				})
+			}
+		}
+		if body := node.ChildByFieldName("body", e.lang); body != nil {
+			e.walkGoBody(body, callerQName, false, false)
+		}
+		return
 
 	case "parameter_declaration", "variadic_parameter_declaration":
 		e.collectGoTypeRefs(node.ChildByFieldName("type", e.lang), callerQName)

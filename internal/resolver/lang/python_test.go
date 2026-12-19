@@ -403,3 +403,195 @@ def test_nested_enclosing():
 		t.Fatalf("expected inner() nested in enclosing scope to resolve, got %+v", reqRes.Resolved)
 	}
 }
+
+func TestPythonClassLevelAndModuleChainedCalls(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython failed: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{
+			Path: "requests.py",
+			Source: []byte(`class PreparedRequest:
+    def send(self) -> None:
+        pass
+
+class Request:
+    def __init__(self, method: str):
+        self.method = method
+
+    def prepare(self) -> PreparedRequest:
+        return PreparedRequest()
+
+class OtherReq:
+    def prepare(self) -> None:
+        pass
+`),
+		},
+		{
+			Path: "server.py",
+			Source: []byte(`class Server:
+    @staticmethod
+    def basic_response_server(status: int) -> None:
+        pass
+
+class FakeServer:
+    @staticmethod
+    def basic_response_server(status: int) -> None:
+        pass
+`),
+		},
+		{
+			Path: "test_client.py",
+			Source: []byte(`import requests
+import server
+from server import Server
+
+def test_positive():
+    requests.Request("GET").prepare()
+    Server.basic_response_server(200)
+    server.Server.basic_response_server(200)
+
+def test_shadowed(Server):
+    Server.basic_response_server(404)
+`),
+		},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles failed: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph failed: %v", err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewPythonResolver())
+
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			if pf.Path != "test_client.py" {
+				continue
+			}
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatalf("ResolveFile failed: %v", err)
+			}
+			want := map[uint32]string{
+				6: "requests::Request::prepare",
+				7: "server::Server::basic_response_server",
+				8: "server::Server::basic_response_server",
+			}
+			for _, rcCall := range fr.Resolved {
+				if rcCall.Line == 11 {
+					t.Fatalf("negative: shadowed Server param must NOT resolve to server::Server: %+v", rcCall)
+				}
+				if w, ok := want[rcCall.Line]; ok && rcCall.TargetQName == w {
+					delete(want, rcCall.Line)
+				}
+			}
+			if len(want) > 0 {
+				t.Fatalf("missing resolved edges: %+v; resolved=%+v", want, fr.Resolved)
+			}
+		}
+	})
+}
+
+func TestPythonCrossFileSelfAttrChain(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython failed: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{
+			Path: "models.py",
+			Source: []byte(`class Body:
+    def read(self) -> str:
+        return ""
+
+class Req:
+    def __init__(self):
+        self.body = Body()
+
+class EmptyReq:
+    def __init__(self):
+        self.body = None
+`),
+		},
+		{
+			Path: "caller.py",
+			Source: []byte(`from models import Req, EmptyReq
+
+def go():
+    r = Req()
+    r.body.read()
+    e = EmptyReq()
+    e.body.read()
+`),
+		},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles failed: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph failed: %v", err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewPythonResolver())
+
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			if pf.Path != "caller.py" {
+				continue
+			}
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatalf("ResolveFile failed: %v", err)
+			}
+			foundRead := false
+			for _, c := range fr.Resolved {
+				if c.Line == 7 {
+					t.Fatalf("negative: EmptyReq.body=None must NOT resolve e.body.read(): %+v", c)
+				}
+				if c.Line == 5 && c.TargetQName == "models::Body::read" {
+					foundRead = true
+				}
+			}
+			if !foundRead {
+				t.Fatalf("expected r.body.read() -> models::Body::read; resolved=%+v unresolved=%+v", fr.Resolved, fr.Unresolved)
+			}
+		}
+	})
+}
