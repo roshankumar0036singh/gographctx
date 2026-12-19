@@ -66,7 +66,7 @@ detect_arch() {
 sha256_verify() {
   file="$1"
   checksum_file="$2"
-  expected="$(grep -E "[[:space:]]+$(basename "$file")\$" "$checksum_file" | awk '{print $1}' | head -n 1)"
+  expected="$(awk -v archive="$(basename "$file")" 'NF == 2 && $2 == archive {print $1; exit}' "$checksum_file")"
   if [ -z "$expected" ]; then
     echo "missing checksum entry for $(basename "$file")" >&2
     exit 1
