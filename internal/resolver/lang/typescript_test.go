@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/roshankumar0036singh/gographctx/internal/graph"
@@ -889,4 +890,32 @@ export function checkAll(): void {
 	assertExternalCall(t, specRes, `f.text`)
 	assertExternalCall(t, specRes, `items.find`)
 	assertResolvedTarget(t, specRes, "hit?.validate", "src/spec::Item::validate")
+}
+
+func TestJSExplicitCommonJSDefaultFactory(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"factory.js": "exports.other = function other() {};\nfunction createApp() { return 1; }\nmodule.exports = createApp;\n",
+		"index.js":   "module.exports = require('./factory');\n",
+		"app.js":     "const create = require('./index');\nfunction run() { create(); }\n",
+	})
+	assertResolvedTarget(t, results["app.js"], "create", "factory::createApp")
+	for _, call := range results["app.js"].Resolved {
+		if call.TargetQName == "factory::other" {
+			t.Errorf("default import incorrectly resolves to named export %s", call.TargetQName)
+		}
+	}
+}
+
+func TestJSCommonJSDefaultAssignmentAmbiguity(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"multiple.js": "function first() {}\nfunction second() {}\nmodule.exports = first;\nmodule.exports = second;\n",
+		"replaced.js": "function first() {}\nmodule.exports = first;\nmodule.exports = {};\n",
+		"unknown.js":  "exports.other = function other() {};\nmodule.exports = unknown;\n",
+		"app.js":      "const a = require('./multiple');\nconst b = require('./replaced');\nconst c = require('./unknown');\nfunction run() { a(); b(); c(); }\n",
+	})
+	for _, call := range results["app.js"].Resolved {
+		if strings.HasPrefix(call.TargetQName, "multiple::") || strings.HasPrefix(call.TargetQName, "replaced::") || strings.HasPrefix(call.TargetQName, "unknown::") {
+			t.Errorf("uncertain default incorrectly resolves to %s", call.TargetQName)
+		}
+	}
 }

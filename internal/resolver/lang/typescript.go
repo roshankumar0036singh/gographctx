@@ -1234,6 +1234,37 @@ func resolveTSSymbolOrReexport(rc *resolver.ResolutionContext, targetPkg, target
 	visited[vKey] = struct{}{}
 
 	if sym == "default" {
+		if pf := lookupTSFileByPathOrPkg(rc, targetPkg, targetFile); pf != nil {
+			var count int
+			var ident string
+			for _, lv := range pf.LocalVars {
+				if lv.ScopeQName == targetPkg+"::<export>" && lv.Name == "<cjs-default>" {
+					count++
+					if lv.InitAlias != "" {
+						ident = lv.InitAlias
+					}
+				}
+			}
+			if ident != "" {
+				// Flow-insensitive extraction cannot choose between assignments.
+				// Do not fall back to a different export when this target is uncertain.
+				if count != 1 || rc.View == nil {
+					return graph.Node{}, "", false
+				}
+				qname := targetPkg + "::" + ident
+				if fn, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); ok {
+					return fn, targetPkg, true
+				}
+				for _, n := range rc.View.GetByQName(qname) {
+					if n.Kind == graph.KindClass {
+						if ctor, ok := resolveTSConstructorOrClass(rc, targetPkg, n.Name, nil, nil, targetPkg); ok {
+							return ctor, targetPkg, true
+						}
+					}
+				}
+				return graph.Node{}, "", false
+			}
+		}
 		if n, ok := resolveTSDefaultExport(rc, targetPkg, targetFile); ok {
 			return n, targetPkg, true
 		}
@@ -1357,7 +1388,7 @@ func resolveTSDefaultExport(rc *resolver.ResolutionContext, targetPkg, targetFil
 	if rc == nil || rc.View == nil {
 		return graph.Node{}, false
 	}
-	pf := rc.LookupFile(targetFile)
+	pf := lookupTSFileByPathOrPkg(rc, targetPkg, targetFile)
 	if pf != nil {
 		for _, cls := range pf.Classes {
 			if cls.Exported {

@@ -1252,6 +1252,18 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 		if left != nil && right != nil {
 			leftTxt := CollapseWhitespace(left.Text(e.src))
 			if leftTxt == "module.exports" || sawModuleExports {
+				// Record each explicit whole-module assignment, separately from
+				// named exports. Non-identifier assignments are ambiguity guards.
+				var ident string
+				if right.Type(e.lang) == "identifier" {
+					ident = strings.TrimSpace(right.Text(e.src))
+				}
+				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+					ScopeQName: JoinQName(scopeQName, "<export>"),
+					Name:       "<cjs-default>",
+					InitAlias:  ident,
+					Line:       NodeStartLine(stmt),
+				})
 				if reqCall, prop := unwrapRequireCall(right, e.lang, e.src); reqCall != nil {
 					if modPath := extractRequirePath(reqCall, e.lang, e.src); modPath != "" {
 						imp := parser.ParsedImport{
@@ -1276,7 +1288,8 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 					e.extractFunctionValue(right, "default", scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
 					return
 				case "identifier":
-					e.exportedNames[strings.TrimSpace(right.Text(e.src))] = struct{}{}
+					ident := strings.TrimSpace(right.Text(e.src))
+					e.exportedNames[ident] = struct{}{}
 					return
 				case "object":
 					for i := 0; i < right.NamedChildCount(); i++ {
