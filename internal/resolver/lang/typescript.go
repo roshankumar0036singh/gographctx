@@ -852,6 +852,11 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if target, okCtor := resolveTSConstructorOrClass(rc, modScope, cls.Name, localClassesByName, bindings, modScope); okCtor {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local class target: "+target.QName, modScope), nil
 			}
+		} else if call.IsConstructor {
+			// JS constructor functions (`function User() {}` called via `new User()`).
+			if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local constructor function: "+target.QName, modScope), nil
+			}
 		}
 
 		// Imported symbol (`import { fn } from ...`, `import Svc from ...`, barrel re-exports, CommonJS).
@@ -3308,6 +3313,20 @@ func lookupTSReceiverType(
 						startIdx = i + 1
 						break
 					}
+					if isTSReturnThisFunc(rc, target) {
+						if nb, isNS := bindings.Namespaces[prefixRecv]; isNS && !nb.IsExternal && nb.TargetPackage != "" {
+							cur = resolver.TypeInfo{Name: "mod:" + nb.TargetPackage, Package: nb.TargetPackage}
+							ok = true
+							startIdx = i + 1
+							break
+						}
+						if pInfo, okP := lookupTSReceiverType(rc, file, callerQName, enclosingClsQName, prefixRecv, types, localClassesByName, localClassesByQName, bindings, modScope, cache); okP && pInfo.Name != "" {
+							cur = pInfo
+							ok = true
+							startIdx = i + 1
+							break
+						}
+					}
 				}
 				break
 			}
@@ -3367,12 +3386,19 @@ func lookupTSReceiverType(
 
 		if rawCall, isCall := stripCallSuffix(fieldOrCall); isCall {
 			methodName := stripTSCallAndTypeArgs(rawCall)
-			typeName := stripTSPromiseWrapper(resolver.StripTypeDecorations(cur.Name))
-			m, _, found := resolveTSMethodOnHierarchyWithCache(rc, curPkg, typeName, methodName, localClassesByName, curBindings, curPkg, cache)
+			var m graph.Node
+			var found bool
+			if strings.HasPrefix(cur.Name, "mod:") {
+				modTarget := strings.TrimPrefix(cur.Name, "mod:")
+				m, _, found = resolveTSSymbolOrReexport(rc, modTarget, "", methodName, make(map[string]struct{}), 0)
+			} else {
+				typeName := stripTSPromiseWrapper(resolver.StripTypeDecorations(cur.Name))
+				m, _, found = resolveTSMethodOnHierarchyWithCache(rc, curPkg, typeName, methodName, localClassesByName, curBindings, curPkg, cache)
+			}
 			if !found {
 				return resolver.TypeInfo{}, false
 			}
-			if strings.TrimSpace(m.ReturnType) == "this" {
+			if strings.TrimSpace(m.ReturnType) == "this" || isTSReturnThisFunc(rc, m) {
 				continue
 			}
 			mPkg := pkgOrDefault(PackageScopePrefix(m.QName), curPkg)
@@ -3393,6 +3419,27 @@ func lookupTSReceiverType(
 	}
 
 	return cur, true
+}
+
+func isTSReturnThisFunc(rc *resolver.ResolutionContext, fnNode graph.Node) bool {
+	if rc == nil || fnNode.File == "" || fnNode.QName == "" {
+		return false
+	}
+	pf := rc.LookupFile(fnNode.File)
+	if pf == nil {
+		return false
+	}
+	for i := range pf.Functions {
+		if pf.Functions[i].QName == fnNode.QName {
+			for _, re := range pf.Functions[i].ReturnExprs {
+				if re.InitAlias == "this" {
+					return true
+				}
+			}
+			break
+		}
+	}
+	return false
 }
 
 func lookupTSFieldOnTypeOrAlias(

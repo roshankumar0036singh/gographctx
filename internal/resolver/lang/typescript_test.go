@@ -958,3 +958,14 @@ func TestJSLazyDefinePropertyGetterExternal(t *testing.T) {
 	assertExternalCall(t, results["lib/app.js"], "router.use")
 	assertExternalCall(t, results["lib/app.js"], "this.router.handle")
 }
+
+func TestJSConstructorFuncAndReturnThisFluentChain(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"user.js":    "function User(name) { this.name = name; }\nvar u = new User('Tobi');\n",
+		"lib/res.js": "exports.status = function status(code) { this.code = code; return this; };\nexports.send = function send(body) { return this; };\n",
+		"app.js":     "var res = require('./lib/res');\nfunction run() { res.status(200).send('ok'); }\n",
+	})
+	assertResolvedTarget(t, results["user.js"], "User", "user::User")
+	assertResolvedTarget(t, results["app.js"], "res.status", "lib/res::status")
+	assertResolvedTarget(t, results["app.js"], "res.status(200).send", "lib/res::send")
+}
