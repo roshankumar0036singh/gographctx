@@ -673,6 +673,12 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 			}
 
 			if hasInferred {
+				// Let mixin/Object.assign/Object.create module types override a generic `{}` literal.
+				if strings.HasPrefix(inferred.Name, "mod:") {
+					if prev, ok := tm.Lookup(lv.ScopeQName, lv.Name); ok && prev.Name == "Object" && prev.QName == "" && inferred.Confidence <= prev.Confidence {
+						inferred.Confidence = prev.Confidence + 0.01
+					}
+				}
 				setFlat(lv.ScopeQName, lv.Name, inferred)
 				promoteTSFieldIfThis(tm, lv, inferred)
 				resolvedLV[lvIdx] = true

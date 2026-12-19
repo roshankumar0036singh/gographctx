@@ -732,10 +732,17 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 				}
 			}
 		}
+		var fallbackType string
 		for _, lv := range pf.LocalVars {
 			if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitAlias {
 				if lv.ExplicitType != "" {
-					return resolver.StripTypeDecorations(lv.ExplicitType)
+					et := resolver.StripTypeDecorations(lv.ExplicitType)
+					if et == "Object" {
+						// Prefer later mixin/Object.assign/Object.setPrototypeOf aliases over generic `{}`.
+						fallbackType = et
+						continue
+					}
+					return et
 				}
 				if lv.InitCallee != "" || lv.InitAlias != "" || lv.IsConstructor {
 					if r := resolveParsedReturnExpr(rc, pf, fn, lv, depth+1); r != "" {
@@ -743,6 +750,9 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 					}
 				}
 			}
+		}
+		if fallbackType != "" {
+			return fallbackType
 		}
 		for _, imp := range pf.Imports {
 			if imp.Alias == re.InitAlias && len(imp.Names) == 0 && imp.IsRelative && !imp.Exported {

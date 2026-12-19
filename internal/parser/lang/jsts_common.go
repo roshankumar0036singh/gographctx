@@ -1729,7 +1729,7 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
 			// Detect mixin(target, src) / Object.assign(target, src) to alias target's prototype/methods to src.
 			fnTxt := CollapseWhitespace(fnNode.Text(e.src))
-			if fnTxt == "mixin" || fnTxt == "Object.assign" {
+			if fnTxt == "mixin" || fnTxt == "Object.assign" || fnTxt == "Object.setPrototypeOf" {
 				if args := node.ChildByFieldName("arguments", e.lang); args != nil && args.NamedChildCount() >= 2 {
 					arg0 := args.NamedChild(0)
 					arg1 := args.NamedChild(1)
@@ -2145,6 +2145,20 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 					}
 					if prop := fn.ChildByFieldName("property", e.lang); prop != nil {
 						lv.InitCallee = strings.TrimSpace(prop.Text(e.src))
+					}
+					// Treat `Object.create(proto)` as inheriting `proto`'s type/methods.
+					if lv.InitReceiver == "Object" && lv.InitCallee == "create" {
+						if args := rhs.ChildByFieldName("arguments", e.lang); args != nil && args.NamedChildCount() >= 1 {
+							arg0 := args.NamedChild(0)
+							if arg0 != nil && (arg0.Type(e.lang) == "identifier" || arg0.Type(e.lang) == "member_expression") {
+								alias := cleanJSReceiverExpr(CollapseWhitespace(arg0.Text(e.src)))
+								if alias != "" && alias != "null" {
+									lv.InitReceiver = ""
+									lv.InitCallee = ""
+									lv.InitAlias = alias
+								}
+							}
+						}
 					}
 				}
 			}

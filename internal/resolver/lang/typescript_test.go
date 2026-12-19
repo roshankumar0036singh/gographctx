@@ -939,3 +939,14 @@ func TestJSChainedVarModuleExportsFactoryInit(t *testing.T) {
 	assertResolvedTarget(t, results["app.js"], "factory", "lib/factory::createApp")
 	assertResolvedTarget(t, results["app.js"], "app.use", "lib/proto::use")
 }
+
+func TestJSMixinObjectLiteralAndObjectCreate(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/proto.js":   "exports.use = function use(fn) {};\nexports.send = function send(body) {};\n",
+		"lib/factory.js": "var proto = require('./proto');\nfunction createObj() { var app = {}; mixin(app, proto, false); return app; }\nfunction createChild() { return Object.create(proto); }\nfunction createProto() { var target = {}; Object.setPrototypeOf(target, proto); return target; }\nexports.createObj = createObj;\nexports.createChild = createChild;\nexports.createProto = createProto;\n",
+		"app.js":         "var f = require('./lib/factory');\nvar a = f.createObj();\nvar b = f.createChild();\nvar c = f.createProto();\na.use();\nb.send();\nc.use();\n",
+	})
+	assertResolvedTarget(t, results["app.js"], "a.use", "lib/proto::use")
+	assertResolvedTarget(t, results["app.js"], "b.send", "lib/proto::send")
+	assertResolvedTarget(t, results["app.js"], "c.use", "lib/proto::use")
+}
