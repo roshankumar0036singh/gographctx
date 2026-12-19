@@ -1025,3 +1025,16 @@ func TestJSDynamicHTTPMethodForEachAndThisApp(t *testing.T) {
 		}
 	}
 }
+
+func TestJSRouteChainedMiddlewareReqRes(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "var Router = require('router');\nvar app = exports = module.exports = {};\napp.route = function route(path) { return this.router.route(path); };\n",
+		"lib/request.js":     "exports.is = function is(types) {};\n",
+		"lib/response.js":    "exports.send = function send(body) { return this; };\nexports.render = function render(view) {};\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/route.js":      "var express = require('../lib/express');\nfunction run() { var app = express(); app.route('/foo').all(function(req, res, next) { req.is('json'); }).get(function(req, res) { res.send('ok'); }); var r = app.route('/bar'); r.post(function(req, res) { res.render('x'); }); }\n",
+	})
+	assertResolvedTarget(t, results["test/route.js"], "req.is", "lib/request::is")
+	assertResolvedTarget(t, results["test/route.js"], "res.send", "lib/response::send")
+	assertResolvedTarget(t, results["test/route.js"], "res.render", "lib/response::render")
+}

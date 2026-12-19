@@ -3824,6 +3824,20 @@ func inferTSCallbackArgParamType(
 			found = true
 		}
 	}
+	if lv.InitReceiver != "" && isHTTPMiddlewareMethod(lv.InitCallee) {
+		if found {
+			if modTarget := PackageScopePrefix(targetFn.QName); modTarget != "" {
+				if info, okMW := inferHTTPMiddlewareParamType(rc, "mod:"+modTarget, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+					return info, true
+				}
+			}
+		}
+		if appMod, okRoute := resolveRouteChainAppModule(rc, file, realScope, lv.InitReceiver, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); okRoute {
+			if info, okMW := inferHTTPMiddlewareParamType(rc, appMod, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+				return info, true
+			}
+		}
+	}
 	if !found || argIdx >= len(targetFn.Params) {
 		return resolver.TypeInfo{}, false
 	}
@@ -3874,6 +3888,44 @@ func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, meth
 		return resolver.TypeInfo{Name: "mod:" + resPkg, Package: resPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
 	}
 	return resolver.TypeInfo{}, false
+}
+
+// resolveRouteChainAppModule recovers `mod:<dir>/application` from chained calls like
+// `app.route('/foo').all(fn)` or a local `var r = app.route('/foo')`.
+func resolveRouteChainAppModule(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	realScope, recv string,
+	flatTypes map[string]resolver.TypeInfo,
+	localClassesByName map[string]parser.ParsedClass,
+	localClassesByQName map[string]parser.ParsedClass,
+	bindings *tsBindings,
+	modScope string,
+	cache map[string]*tsBindings,
+) (string, bool) {
+	parts := splitTSReceiverChain(recv)
+	if len(parts) >= 2 && strings.HasPrefix(strings.TrimSpace(parts[1]), "route(") {
+		for _, seg := range parts[2:] {
+			s := strings.TrimSpace(seg)
+			paren := strings.IndexByte(s, '(')
+			if paren <= 0 || !isHTTPMiddlewareMethod(s[:paren]) {
+				return "", false
+			}
+		}
+		if rootInfo, ok := lookupTSReceiverType(rc, file, realScope, "", strings.TrimSpace(parts[0]), flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); ok && strings.HasPrefix(rootInfo.Name, "mod:") {
+			return rootInfo.Name, true
+		}
+	}
+	if file != nil && !strings.Contains(recv, ".") && !strings.Contains(recv, "(") {
+		for _, lv := range file.LocalVars {
+			if (lv.ScopeQName == realScope || lv.ScopeQName == "") && lv.Name == recv && lv.InitCallee == "route" && lv.InitReceiver != "" {
+				if rootInfo, ok := lookupTSReceiverType(rc, file, realScope, "", lv.InitReceiver, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); ok && strings.HasPrefix(rootInfo.Name, "mod:") {
+					return rootInfo.Name, true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func resolveSiblingAppModule(rc *resolver.ResolutionContext, modScope string) (string, bool) {
