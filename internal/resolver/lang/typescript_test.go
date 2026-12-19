@@ -919,3 +919,13 @@ func TestJSCommonJSDefaultAssignmentAmbiguity(t *testing.T) {
 		}
 	}
 }
+
+func TestJSExternalReexportAliasAndCall(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/express.js": "var Router = require('router');\nfunction createApp() {}\nexports = module.exports = createApp;\nexports.Router = Router;\n",
+		"index.js":       "module.exports = require('./lib/express');\n",
+		"test/router.js": "var express = require('../');\nvar Router = express.Router;\nfunction run() { var r = new Router(); r.use(); }\n",
+	})
+	assertExternalCall(t, results["test/router.js"], "Router")
+	assertExternalCall(t, results["test/router.js"], "r.use")
+}

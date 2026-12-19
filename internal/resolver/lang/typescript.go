@@ -589,14 +589,21 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 							hasInferred = true
 						}
 					}
-				} else if extTag := detectTSExternalInit(rc, lv, bindings, tm); extTag != "" {
-					inferred = resolver.TypeInfo{
-						Name:       "external:" + extTag,
-						Origin:     resolver.OriginReturnType,
-						Confidence: 0.90,
-						Line:       lv.Line,
+				}
+				if !hasInferred && (!foundTarget || (target.Kind == graph.KindVariable && target.Type == "")) {
+					if extTag := detectTSExternalInit(rc, lv, bindings, tm); extTag != "" {
+						extConf := float32(0.90)
+						if lv.IsConstructor {
+							extConf = 0.96
+						}
+						inferred = resolver.TypeInfo{
+							Name:       "external:" + extTag,
+							Origin:     resolver.OriginReturnType,
+							Confidence: extConf,
+							Line:       lv.Line,
+						}
+						hasInferred = true
 					}
-					hasInferred = true
 				}
 
 			case lv.InitAlias != "":
@@ -875,6 +882,23 @@ func (r *TypeScriptResolver) resolveOneCall(
 				Status:      graph.CallStatusExternal,
 				Tier:        resolver.TierUnresolved,
 				Reason:      "external JS/TS package import",
+			}
+		}
+
+		// Local alias bound to an external re-export (`const Router = express.Router`).
+		if info, ok := LookupScopedReceiverType(rc, call.CallerQName, enclosingClass.QName, call.CalleeName, types, localClassesByQName); ok && strings.HasPrefix(info.Name, "external:") {
+			extPkg := strings.TrimPrefix(info.Name, "external:")
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey("", extPkg, call.CalleeName),
+				Status:      graph.CallStatusExternal,
+				Tier:        resolver.TierUnresolved,
+				Reason:      "external JS/TS re-export alias: " + extPkg,
 			}
 		}
 
@@ -2357,15 +2381,25 @@ func detectTSExternalInit(rc *resolver.ResolutionContext, lv parser.ParsedLocalV
 			return top
 		}
 		if tm != nil {
-			if recvInfo, ok := tm.LookupReceiver(lv.ScopeQName, top); ok && IsBuiltinOrExternalReceiver("typescript", recvInfo.Name) {
-				return recvInfo.Name
+			if recvInfo, ok := tm.LookupReceiver(lv.ScopeQName, top); ok {
+				if strings.HasPrefix(recvInfo.Name, "external:") {
+					return strings.TrimPrefix(recvInfo.Name, "external:")
+				}
+				if IsBuiltinOrExternalReceiver("typescript", recvInfo.Name) {
+					return recvInfo.Name
+				}
 			}
 		}
 	}
 	if lv.InitCallee != "" {
 		if tm != nil {
-			if cInfo, ok := LookupScopedReceiverType(rc, lv.ScopeQName, "", lv.InitCallee, tm.ToFlatMap(), nil); ok && IsBuiltinOrExternalReceiver("typescript", cInfo.Name) {
-				return cInfo.Name
+			if cInfo, ok := LookupScopedReceiverType(rc, lv.ScopeQName, "", lv.InitCallee, tm.ToFlatMap(), nil); ok {
+				if strings.HasPrefix(cInfo.Name, "external:") {
+					return strings.TrimPrefix(cInfo.Name, "external:")
+				}
+				if IsBuiltinOrExternalReceiver("typescript", cInfo.Name) {
+					return cInfo.Name
+				}
 			}
 		}
 		if bindings != nil {
@@ -3119,6 +3153,11 @@ func resolveTSStaticOrNamespaceTarget(
 	switch state {
 	case stateModule:
 		if t, hitMod, okSym := resolveTSSymbolOrReexport(rc, curPkg, curFile, callee, make(map[string]struct{}), 0); okSym {
+			if t.Kind == graph.KindVariable && t.Type == "" {
+				if ep, okExt := isTSReexportedExternal(rc, curPkg, curFile, callee, make(map[string]struct{}), 0); okExt {
+					return graph.Node{}, "", ep, true
+				}
+			}
 			return t, hitMod, "", true
 		}
 		if ep, okExt := isTSReexportedExternal(rc, curPkg, curFile, callee, make(map[string]struct{}), 0); okExt {
