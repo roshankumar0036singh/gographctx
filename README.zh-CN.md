@@ -11,7 +11,7 @@
   <a href="README.fr.md">Français</a>
 </p>
 
-<img src="docs/assets/hero-banner.png" alt="GoGraphCtx — 单二进制代码图谱索引器与置信度感知 MCP 服务器" width="100%"/>
+<img src="docs/assets/banner-light-animated.gif" alt="GoGraphCtx — 单二进制代码图谱索引器与置信度感知 MCP 服务器" width="100%"/>
 
 <h1>GoGraphCtx</h1>
 
@@ -40,13 +40,13 @@
 ## 交互式终端演示
 
 <p align="center">
-  <img src="docs/assets/terminal-demo.svg" alt="GoGraphCtx 终端演示" width="100%"/>
+  <video src="docs/assets/gographctx-demo.mp4" controls muted autoplay loop playsinline width="100%"><a href="docs/assets/gographctx-demo.mp4">观看 GoGraphCtx 终端演示 (MP4)</a></video>
 </p>
 
 <details>
 <summary><strong>查看架构与性能对比图解</strong></summary>
 <p align="center">
-  <img src="docs/assets/demo-preview.png" alt="GoGraphCtx 对比传统工具图解" width="100%"/>
+  <img src="docs/assets/comparison-light.png" alt="GoGraphCtx 对比传统工具图解" width="100%"/>
 </p>
 </details>
 
