@@ -568,6 +568,9 @@ func (r *PythonResolver) resolveOneCall(
 	// Respect lexical shadowing: if topSegment(recv) has a local/parameter TypeInfo, prefer Tier 4.
 	_, recvShadowedLocally := resolver.LookupFlat(types, call.CallerQName, topSegment(recv))
 	if !recvShadowedLocally {
+		recvShadowedLocally = isShadowedByPythonParam(file, call.CallerQName, topSegment(recv))
+	}
+	if !recvShadowedLocally {
 		if target, targetMod, isMod, extOnly := resolvePythonModuleCall(rc, bindings, recv, call.CalleeName); isMod {
 			if !target.UID.IsZero() {
 				return makePythonResolvedCall(callerUID, call, target, resolver.TierQualifiedImport, "module import call: "+target.QName, targetMod), nil
@@ -589,8 +592,28 @@ func (r *PythonResolver) resolveOneCall(
 		}
 	}
 
+	// Class-level calls (`Server.basic_response_server()`, `server.Server.basic_response_server()`).
+	if !recvShadowedLocally && !strings.Contains(recv, "(") {
+		if clsNode, clsPkg, okCls := resolvePythonSymbolType(rc, bindings, modScope, recv); okCls && clsNode.Kind == graph.KindClass {
+			if target, viaBase, found := resolvePythonMethodOnHierarchy(rc, clsPkg, clsNode.Name, call.CalleeName, localClassesByName, bindings, modScope); found {
+				tier := resolver.TierQualifiedImport
+				if clsPkg == modScope {
+					tier = resolver.TierLocal
+				}
+				desc := "class-level call: " + clsNode.Name + "." + call.CalleeName
+				if viaBase != "" {
+					desc = "class-level call inherited via " + viaBase + ": " + call.CalleeName
+				}
+				return makePythonResolvedCall(callerUID, call, target, tier, desc, clsPkg), nil
+			}
+		}
+	}
+
 	// Tier 4: Receiver type inference (`self.repo.load()`, `svc.fetch()`, `client.save()`)
 	recvType, hasRecvType := LookupScopedReceiverType(rc, call.CallerQName, enclosingClass.QName, recv, types, localClassesByQName)
+	if !hasRecvType && !recvShadowedLocally {
+		recvType, hasRecvType = resolvePythonModuleCallChainType(rc, bindings, call.CallerQName, recv)
+	}
 	if !hasRecvType {
 		recvType, hasRecvType = resolvePythonImportedVarType(rc, bindings, recv, 0)
 	}
@@ -915,6 +938,75 @@ func resolvePythonSymbolOrReexport(rc *resolver.ResolutionContext, modScope, sym
 	}
 
 	return graph.Node{}, "", false
+}
+
+func isShadowedByPythonParam(file *parser.ParsedFile, callerQName, name string) bool {
+	if file == nil || callerQName == "" || name == "" {
+		return false
+	}
+	for _, fn := range file.Functions {
+		if fn.QName != callerQName {
+			continue
+		}
+		for _, p := range fn.Params {
+			if p.Name == name {
+				return true
+			}
+		}
+		break
+	}
+	return false
+}
+
+func resolvePythonModuleCallChainType(rc *resolver.ResolutionContext, b *pyBindings, callerQName, recv string) (resolver.TypeInfo, bool) {
+	if rc == nil || b == nil || !strings.Contains(recv, "(") {
+		return resolver.TypeInfo{}, false
+	}
+	parts := splitReceiverChain(recv)
+	if len(parts) < 2 {
+		return resolver.TypeInfo{}, false
+	}
+	for i := 1; i < len(parts); i++ {
+		rawCall, isCall := stripCallSuffix(strings.TrimSpace(parts[i]))
+		if !isCall {
+			continue
+		}
+		var prefixParts []string
+		for _, p := range parts[:i] {
+			prefixParts = append(prefixParts, strings.TrimSpace(p))
+		}
+		modExpr := strings.Join(prefixParts, ".")
+		fnName := strings.TrimSpace(rawCall)
+		if idx := strings.IndexByte(fnName, '['); idx > 0 {
+			fnName = strings.TrimSpace(fnName[:idx])
+		}
+		target, hitMod, isMod, extOnly := resolvePythonModuleCall(rc, b, modExpr, fnName)
+		if !isMod {
+			return resolver.TypeInfo{}, false
+		}
+		if extOnly {
+			return resolver.TypeInfo{Name: "external:" + hitMod, Package: hitMod}, true
+		}
+		if target.UID.IsZero() {
+			return resolver.TypeInfo{}, false
+		}
+		clsNode, pkg, okType := inferTargetReturnOrClass(rc, target)
+		if !okType {
+			return resolver.TypeInfo{}, false
+		}
+		cur := resolver.TypeInfo{
+			Name:    clsNode.Name,
+			QName:   clsNode.QName,
+			Package: pkgOrDefault(pkg, hitMod),
+		}
+		if i == len(parts)-1 {
+			return cur, true
+		}
+		tmpTypes := map[string]resolver.TypeInfo{callerQName + "::__modchain__": cur}
+		restExpr := "__modchain__." + strings.Join(parts[i+1:], ".")
+		return LookupScopedReceiverType(rc, callerQName, "", restExpr, tmpTypes, nil)
+	}
+	return resolver.TypeInfo{}, false
 }
 
 func resolvePythonModuleCall(rc *resolver.ResolutionContext, b *pyBindings, recv, callee string) (target graph.Node, modPath string, isMod bool, extOnly bool) {
