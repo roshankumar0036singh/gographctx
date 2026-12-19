@@ -969,3 +969,14 @@ func TestJSConstructorFuncAndReturnThisFluentChain(t *testing.T) {
 	assertResolvedTarget(t, results["app.js"], "res.status", "lib/res::status")
 	assertResolvedTarget(t, results["app.js"], "res.status(200).send", "lib/res::send")
 }
+
+func TestJSExternalMemberReexportAlias(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/express.js": "var Router = require('router');\nexports.Route = Router.Route;\n",
+		"index.js":       "module.exports = require('./lib/express');\n",
+		"test/route.js":  "var express = require('../');\nvar Route = express.Route;\nfunction run() { var route = new Route('/foo'); route.all(); route.dispatch(); }\n",
+	})
+	assertExternalCall(t, results["test/route.js"], "Route")
+	assertExternalCall(t, results["test/route.js"], "route.all")
+	assertExternalCall(t, results["test/route.js"], "route.dispatch")
+}

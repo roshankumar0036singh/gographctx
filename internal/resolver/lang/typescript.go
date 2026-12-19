@@ -2487,6 +2487,22 @@ func isTSReexportedExternal(rc *resolver.ResolutionContext, targetPkg, targetFil
 			if !found || isExt {
 				return imp.Path, true
 			}
+			continue
+		}
+		for _, orig := range imp.Names {
+			exportedAs := orig
+			if imp.Alias != "" && len(imp.Names) == 1 {
+				exportedAs = imp.Alias
+			}
+			if exportedAs == sym {
+				nextFile, nextPkg, isExt, found := resolveTSImportTargetWithMeta(rc, meta, tsCfg, pfDir, imp.Path)
+				if !found || isExt {
+					return imp.Path, true
+				}
+				if extPath, ok := isTSReexportedExternal(rc, nextPkg, nextFile, orig, visited, depth+1); ok {
+					return extPath, true
+				}
+			}
 		}
 	}
 	return "", false
