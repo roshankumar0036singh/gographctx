@@ -732,10 +732,17 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 				}
 			}
 		}
+		var fallbackType string
 		for _, lv := range pf.LocalVars {
 			if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitAlias {
 				if lv.ExplicitType != "" {
-					return resolver.StripTypeDecorations(lv.ExplicitType)
+					et := resolver.StripTypeDecorations(lv.ExplicitType)
+					if et == "Object" {
+						// Prefer later mixin/Object.assign/Object.setPrototypeOf aliases over generic `{}`.
+						fallbackType = et
+						continue
+					}
+					return et
 				}
 				if lv.InitCallee != "" || lv.InitAlias != "" || lv.IsConstructor {
 					if r := resolveParsedReturnExpr(rc, pf, fn, lv, depth+1); r != "" {
@@ -743,6 +750,9 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 					}
 				}
 			}
+		}
+		if fallbackType != "" {
+			return fallbackType
 		}
 		for _, imp := range pf.Imports {
 			if imp.Alias == re.InitAlias && len(imp.Names) == 0 && imp.IsRelative && !imp.Exported {
@@ -761,10 +771,39 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		return ""
 	}
 	if re.IsConstructor {
+		ctorName := resolver.StripTypeDecorations(re.InitCallee)
 		if re.InitCallee == "new" && re.InitReceiver != "" {
-			return resolver.StripTypeDecorations(re.InitReceiver)
+			ctorName = resolver.StripTypeDecorations(re.InitReceiver)
 		}
-		return resolver.StripTypeDecorations(re.InitCallee)
+		if pf.Language == "javascript" && re.InitReceiver == "" {
+			hasLocalClass := false
+			for _, cls := range pf.Classes {
+				if cls.Name == ctorName {
+					hasLocalClass = true
+					break
+				}
+			}
+			if !hasLocalClass {
+				for _, imp := range pf.Imports {
+					if imp.IsRelative || imp.Exported {
+						continue
+					}
+					if len(imp.Names) == 0 && imp.Alias == ctorName {
+						return "external:" + imp.Path
+					}
+					for _, orig := range imp.Names {
+						bound := orig
+						if imp.Alias != "" && len(imp.Names) == 1 {
+							bound = imp.Alias
+						}
+						if bound == ctorName {
+							return "external:" + imp.Path
+						}
+					}
+				}
+			}
+		}
+		return ctorName
 	}
 	// Check local/package classes matching constructor name.
 	for _, cls := range pf.Classes {
@@ -851,11 +890,11 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 	if re.InitReceiver == "self" || re.InitReceiver == "this" {
 		recvType = resolver.StripTypeDecorations(fn.ReceiverType)
 	} else {
+		topRecv := re.InitReceiver
+		if dot := strings.IndexByte(topRecv, '.'); dot >= 0 {
+			topRecv = topRecv[:dot]
+		}
 		for _, imp := range pf.Imports {
-			topRecv := re.InitReceiver
-			if dot := strings.IndexByte(topRecv, '.'); dot >= 0 {
-				topRecv = topRecv[:dot]
-			}
 			if imp.Alias == topRecv && !imp.IsRelative {
 				return "external:" + imp.Path
 			}
@@ -880,10 +919,43 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 			for _, lv := range pf.LocalVars {
 				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitReceiver {
 					recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+					if recvType != "" {
+						break
+					}
+				}
+			}
+		}
+		if recvType == "" && topRecv != re.InitReceiver {
+			for _, lv := range pf.LocalVars {
+				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == topRecv {
+					cand := resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+					if strings.HasPrefix(cand, "external:") {
+						return cand
+					}
+				}
+			}
+		}
+		if recvType == "" && strings.HasPrefix(re.InitReceiver, "this.") {
+			fnParent := PackageScopePrefix(fn.QName)
+			for _, lv := range pf.LocalVars {
+				if lv.Name != re.InitReceiver {
+					continue
+				}
+				if lv.ScopeQName == fn.QName && lv.InitCallee == re.InitCallee && lv.InitReceiver == re.InitReceiver {
+					continue
+				}
+				if fnParent != "" && PackageScopePrefix(lv.ScopeQName) != fnParent {
+					continue
+				}
+				recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+				if recvType != "" {
 					break
 				}
 			}
 		}
+	}
+	if strings.HasPrefix(recvType, "external:") {
+		return recvType
 	}
 	if recvType != "" {
 		for _, n := range rc.LookupByName(re.InitCallee) {

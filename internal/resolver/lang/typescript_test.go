@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/roshankumar0036singh/gographctx/internal/graph"
@@ -889,4 +890,248 @@ export function checkAll(): void {
 	assertExternalCall(t, specRes, `f.text`)
 	assertExternalCall(t, specRes, `items.find`)
 	assertResolvedTarget(t, specRes, "hit?.validate", "src/spec::Item::validate")
+}
+
+func TestJSExplicitCommonJSDefaultFactory(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"factory.js": "exports.other = function other() {};\nfunction createApp() { return 1; }\nmodule.exports = createApp;\n",
+		"index.js":   "module.exports = require('./factory');\n",
+		"app.js":     "const create = require('./index');\nfunction run() { create(); }\n",
+	})
+	assertResolvedTarget(t, results["app.js"], "create", "factory::createApp")
+	for _, call := range results["app.js"].Resolved {
+		if call.TargetQName == "factory::other" {
+			t.Errorf("default import incorrectly resolves to named export %s", call.TargetQName)
+		}
+	}
+}
+
+func assertUnresolvedAtLine(t *testing.T, fr *resolver.FileResolution, desc string, line uint32, wantStatus graph.CallStatus) {
+	t.Helper()
+	if fr == nil {
+		t.Fatalf("missing FileResolution for %s", desc)
+	}
+	wantCallee := desc
+	if dot := strings.LastIndexByte(desc, '.'); dot >= 0 && dot < len(desc)-1 {
+		wantCallee = desc[dot+1:]
+	}
+	for _, r := range fr.Resolved {
+		if r.Line == line && strings.HasSuffix(r.LookupKey, "::"+wantCallee) {
+			t.Fatalf("expected %s at line %d to be unresolved/status=%d, got resolved to %s", desc, line, wantStatus, r.TargetQName)
+		}
+	}
+	for _, u := range fr.Unresolved {
+		if u.Line == line && u.Status == wantStatus && u.CalleeExpr == desc {
+			return
+		}
+	}
+	t.Fatalf("expected %s at line %d with status=%d not found (unresolved=%+v)", desc, line, wantStatus, fr.Unresolved)
+}
+
+func assertResolvedAtLine(t *testing.T, fr *resolver.FileResolution, desc string, line uint32, targetQName string) {
+	t.Helper()
+	if fr == nil {
+		t.Fatalf("missing FileResolution for %s", desc)
+	}
+	for _, r := range fr.Resolved {
+		if r.Line == line && r.TargetQName == targetQName {
+			return
+		}
+	}
+	t.Fatalf("expected %s at line %d to resolve to %s (resolved=%+v)", desc, line, targetQName, fr.Resolved)
+}
+
+func TestJSCommonJSDefaultAssignmentAmbiguity(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"multiple.js": "function first() {}\nfunction second() {}\nmodule.exports = first;\nmodule.exports = second;\n",
+		"replaced.js": "function first() {}\nmodule.exports = first;\nmodule.exports = {};\n",
+		"unknown.js":  "exports.other = function other() {};\nmodule.exports = unknown;\n",
+		"app.js":      "const a = require('./multiple');\nconst b = require('./replaced');\nconst c = require('./unknown');\nfunction run() {\n  a();\n  b();\n  c();\n}\n",
+	})
+	assertUnresolvedAtLine(t, results["app.js"], "a", 5, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["app.js"], "b", 6, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["app.js"], "c", 7, graph.CallStatusUnresolved)
+}
+
+func TestJSExternalReexportAliasAndCall(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/express.js": "var Router = require('router');\nfunction createApp() {}\nexports = module.exports = createApp;\nexports.Router = Router;\n",
+		"index.js":       "module.exports = require('./lib/express');\n",
+		"test/router.js": "var express = require('../');\nvar Router = express.Router;\nfunction run() { var r = new Router(); r.use(); }\n",
+	})
+	assertExternalCall(t, results["test/router.js"], "Router")
+	assertExternalCall(t, results["test/router.js"], "r.use")
+}
+
+func TestJSChainedVarModuleExportsFactoryInit(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/proto.js":   "exports.use = function use(fn) {};\n",
+		"lib/factory.js": "var proto = require('./proto');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"app.js":         "var factory = require('./lib/factory');\nvar app = module.exports = factory();\napp.use();\n",
+	})
+	assertResolvedTarget(t, results["app.js"], "factory", "lib/factory::createApp")
+	assertResolvedTarget(t, results["app.js"], "app.use", "lib/proto::use")
+}
+
+func TestJSMixinObjectLiteralAndObjectCreate(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/proto.js":   "exports.use = function use(fn) {};\nexports.send = function send(body) {};\n",
+		"lib/factory.js": "var proto = require('./proto');\nfunction createObj() { var app = {}; mixin(app, proto, false); return app; }\nfunction createChild() { return Object.create(proto); }\nfunction createProto() { var target = {}; Object.setPrototypeOf(target, proto); return target; }\nexports.createObj = createObj;\nexports.createChild = createChild;\nexports.createProto = createProto;\n",
+		"app.js":         "var f = require('./lib/factory');\nvar a = f.createObj();\nvar b = f.createChild();\nvar c = f.createProto();\na.use();\nb.send();\nc.use();\n",
+	})
+	assertResolvedAtLine(t, results["app.js"], "a.use", 5, "lib/proto::use")
+	assertResolvedAtLine(t, results["app.js"], "b.send", 6, "lib/proto::send")
+	assertResolvedAtLine(t, results["app.js"], "c.use", 7, "lib/proto::use")
+}
+
+func TestJSLazyDefinePropertyGetterExternal(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/app.js": "var Router = require('router');\nvar app = exports = module.exports = {};\napp.init = function init() {\n  var router = null;\n  Object.defineProperty(this, 'router', {\n    get: function getrouter() {\n      if (router === null) {\n        router = new Router();\n      }\n      return router;\n    }\n  });\n};\napp.use = function use(fn) { this.init(); var router = this.router; router.use(fn); };\napp.handle = function handle() { this.router.handle(); };\n",
+	})
+	assertExternalCall(t, results["lib/app.js"], "router.use")
+	assertExternalCall(t, results["lib/app.js"], "this.router.handle")
+}
+
+func TestJSConstructorFuncAndReturnThisFluentChain(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"user.js":    "function User(name) { this.name = name; }\nvar u = new User('Tobi');\n",
+		"lib/res.js": "exports.status = function status(code) { this.code = code; return this; };\nexports.send = function send(body) { return this; };\n",
+		"app.js":     "var res = require('./lib/res');\nfunction run() { res.status(200).send('ok'); }\n",
+	})
+	assertResolvedTarget(t, results["user.js"], "User", "user::User")
+	assertResolvedTarget(t, results["app.js"], "res.status", "lib/res::status")
+	assertResolvedTarget(t, results["app.js"], "res.status(200).send", "lib/res::send")
+}
+
+func TestJSExternalMemberReexportAlias(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/express.js": "var Router = require('router');\nexports.Route = Router.Route;\n",
+		"index.js":       "module.exports = require('./lib/express');\n",
+		"test/route.js":  "var express = require('../');\nvar Route = express.Route;\nfunction run() { var route = new Route('/foo'); route.all(); route.dispatch(); }\n",
+	})
+	assertExternalCall(t, results["test/route.js"], "Route")
+	assertExternalCall(t, results["test/route.js"], "route.all")
+	assertExternalCall(t, results["test/route.js"], "route.dispatch")
+}
+
+func TestJSHttpMiddlewareCallbackReqResAndNodeProto(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "exports.use = function use(fn) {};\n",
+		"lib/request.js":     "var http = require('node:http');\nvar req = module.exports = Object.create(http.IncomingMessage.prototype);\nreq.is = function is(types) {};\n",
+		"lib/response.js":    "var http = require('node:http');\nvar res = module.exports = Object.create(http.ServerResponse.prototype);\nres.send = function send(body) { return this; };\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"app.js":             "var express = require('./lib/express');\nvar app = express();\napp.use(function (req, res) { req.is('json'); res.send('ok'); res.end(); });\n",
+	})
+	assertResolvedTarget(t, results["app.js"], "req.is", "lib/request::is")
+	assertResolvedTarget(t, results["app.js"], "res.send", "lib/response::send")
+	assertExternalCall(t, results["app.js"], "res.end")
+}
+
+func TestJSExternalReturnPropagationFromThisAndLocal(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "var http = require('node:http');\nvar Router = require('router');\nvar app = exports = module.exports = {};\napp.init = function init() {\n  var router = null;\n  Object.defineProperty(this, 'router', {\n    get: function getrouter() {\n      if (router === null) {\n        router = new Router();\n      }\n      return router;\n    }\n  });\n};\napp.route = function route(path) { return this.router.route(path); };\napp.listen = function listen() { var server = http.createServer(this); return server.listen.apply(server, arguments); };\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/app.js":        "var express = require('../lib/express');\nfunction run() { var app = express(); var route = app.route('/foo'); route.all(); var srv = app.listen(0); srv.close(); }\n",
+	})
+	assertResolvedTarget(t, results["test/app.js"], "app.route", "lib/application::route")
+	assertResolvedTarget(t, results["test/app.js"], "app.listen", "lib/application::listen")
+	assertExternalCall(t, results["test/app.js"], "route.all")
+	assertExternalCall(t, results["test/app.js"], "srv.close")
+}
+
+func TestJSDynamicHTTPMethodForEachAndThisApp(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/utils.js":       "var { METHODS } = require('node:http');\nexports.methods = METHODS.map((m) => m.toLowerCase());\n",
+		"lib/application.js": "var methods = require('./utils').methods;\nvar app = exports = module.exports = {};\napp.set = function set(k, v) {};\nmethods.forEach(function (method) {\n  app[method] = function (path) {\n    if (method === 'get' && arguments.length === 1) return this.set(path);\n    return this;\n  };\n});\napp.check = function check() { return this.get('env'); };\n",
+		"lib/request.js":     "exports.host = function host() { return this.app.get('trust proxy'); };\n",
+		"lib/response.js":    "exports.render = function render() { var app = this.app; return app.get('views'); };\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/app.js":        "var express = require('../lib/express');\nfunction run() {\n  var app = express();\n  app.get('/a');\n  app.post('/b');\n  app.nonExistent();\n}\n",
+		"lib/limited.js":     "var obj = exports = module.exports = {};\n['get'].forEach(function (verb) {\n  obj[verb] = function () {};\n});\n",
+		"test/limited.js":    "var lim = require('../lib/limited');\nfunction run() {\n  lim.get();\n  lim.post();\n}\n",
+	})
+	assertResolvedAtLine(t, results["test/app.js"], "app.get", 4, "lib/application::[method]")
+	assertResolvedAtLine(t, results["test/app.js"], "app.post", 5, "lib/application::[method]")
+	assertUnresolvedAtLine(t, results["test/app.js"], "app.nonExistent", 6, graph.CallStatusUnresolved)
+	assertResolvedTarget(t, results["lib/application.js"], "this.get", "lib/application::[method]")
+	assertResolvedTarget(t, results["lib/request.js"], "this.app.get", "lib/application::[method]")
+	assertResolvedTarget(t, results["lib/response.js"], "app.get", "lib/application::[method]")
+	assertResolvedAtLine(t, results["test/limited.js"], "lim.get", 3, "lib/limited::[method]")
+	assertUnresolvedAtLine(t, results["test/limited.js"], "lim.post", 4, graph.CallStatusUnresolved)
+}
+
+func TestJSRouteChainedMiddlewareReqRes(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "var Router = require('router');\nvar app = exports = module.exports = {};\napp.route = function route(path) { return this.router.route(path); };\n",
+		"lib/request.js":     "exports.is = function is(types) {};\n",
+		"lib/response.js":    "exports.send = function send(body) { return this; };\nexports.render = function render(view) {};\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/route.js":      "var express = require('../lib/express');\nfunction run() { var app = express(); app.route('/foo').all(function(req, res, next) { req.is('json'); }).get(function(req, res) { res.send('ok'); }); var r = app.route('/bar'); r.post(function(req, res) { res.render('x'); }); }\n",
+	})
+	assertResolvedTarget(t, results["test/route.js"], "req.is", "lib/request::is")
+	assertResolvedTarget(t, results["test/route.js"], "res.send", "lib/response::send")
+	assertResolvedTarget(t, results["test/route.js"], "res.render", "lib/response::render")
+}
+
+func TestJSProtoExtResponseAndRequestScoped(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "exports.use = function use(fn) {};\n",
+		"lib/request.js":     "exports.get = function get(k) {};\n",
+		"lib/response.js":    "exports.send = function send(body) {};\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/ext.js":        "var express = require('../lib/express');\nfunction run() {\n  var app = express();\n  var app2 = express();\n  app.response.shout = function(str) { this.send(str); };\n  app.use(function(req, res) {\n    res.shout('hi');\n  });\n  app2.use(function(req, res) {\n    res.shout('nope');\n  });\n}\n",
+		"test/other.js":      "var express = require('../lib/express');\nfunction run() { var app = express(); app.use(function(req, res) { res.shout('hi'); }); }\n",
+	})
+	assertResolvedAtLine(t, results["test/ext.js"], "this.send", 5, "lib/response::send")
+	assertResolvedAtLine(t, results["test/ext.js"], "res.shout", 7, "test/ext::response::shout")
+	assertUnresolvedAtLine(t, results["test/ext.js"], "res.shout", 10, graph.CallStatusUnresolved)
+	for _, r := range results["test/other.js"].Resolved {
+		if r.TargetQName == "test/ext::response::shout" {
+			t.Fatalf("file-local proto-ext leaked into test/other.js: %+v", r)
+		}
+	}
+}
+
+func TestJSMochaDoneCallbackAndShadowingGuard(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"test/spec.js":     "describe('suite', function() {\n  it('works', function(done) {\n    done();\n  });\n  before(function(done) {\n    done();\n  });\n});\n",
+		"test/outer.js":    "function run(done) {\n  it('works', function(done) {\n    done();\n  });\n  done();\n}\n",
+		"test/shadowed.js": "function it(name, fn) {}\nit('local', function(done) {\n  done();\n});\n",
+	})
+	assertUnresolvedAtLine(t, results["test/spec.js"], "done", 3, graph.CallStatusExternal)
+	assertUnresolvedAtLine(t, results["test/spec.js"], "done", 6, graph.CallStatusExternal)
+	assertUnresolvedAtLine(t, results["test/outer.js"], "done", 3, graph.CallStatusExternal)
+	assertUnresolvedAtLine(t, results["test/outer.js"], "done", 5, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["test/shadowed.js"], "done", 3, graph.CallStatusUnresolved)
+}
+
+func TestJSHttpMiddlewareNextAndGuard(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "exports.use = function use(fn) {};\n",
+		"lib/request.js":     "exports.get = function get(k) {};\n",
+		"lib/response.js":    "exports.send = function send(body) {};\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/mw.js":         "var express = require('../lib/express');\nfunction run() {\n  var app = express();\n  app.use(function(req, res, next) {\n    next();\n  });\n  app.use(function(err, req, res, next) {\n    req.get('host');\n    res.send('err');\n    next(err);\n  });\n}\nfunction helper(a, b, next) {\n  next();\n}\n",
+	})
+	assertUnresolvedAtLine(t, results["test/mw.js"], "next", 5, graph.CallStatusExternal)
+	assertResolvedAtLine(t, results["test/mw.js"], "req.get", 8, "lib/request::get")
+	assertResolvedAtLine(t, results["test/mw.js"], "res.send", 9, "lib/response::send")
+	assertUnresolvedAtLine(t, results["test/mw.js"], "next", 10, graph.CallStatusExternal)
+	assertUnresolvedAtLine(t, results["test/mw.js"], "next", 14, graph.CallStatusUnresolved)
+}
+
+func TestJSCodeRabbitRegressions(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/alias.js":   "function impl() {}\nexports.impl = impl;\nconst alias = impl;\nmodule.exports = alias;\n",
+		"test/alias.js":  "const fn = require('../lib/alias');\nfunction run() {\n  fn();\n}\n",
+		"lib/barrel.ts":  "export { run } from './missing';\n",
+		"test/barrel.ts": "import { run } from '../lib/barrel';\nexport function go() {\n  run();\n}\n",
+		"lib/mixed.js":   "exports.choose = function choose(flag) {\n  if (flag) return this;\n  return new Other();\n};\nexports.send = function send() {};\n",
+		"test/mixed.js":  "const res = require('../lib/mixed');\nfunction run() {\n  res.choose(false).send();\n}\n",
+		"test/ctor.js":   "function Widget() {}\nfunction run(Widget) {\n  new Widget();\n}\n",
+	})
+	assertResolvedAtLine(t, results["test/alias.js"], "fn", 3, "lib/alias::impl")
+	assertUnresolvedAtLine(t, results["test/barrel.ts"], "run", 3, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["test/mixed.js"], "res.choose(false).send", 3, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["test/ctor.js"], "Widget", 3, graph.CallStatusUnresolved)
 }

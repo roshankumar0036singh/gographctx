@@ -24,7 +24,7 @@ import (
 )
 
 // Version is injected at build time via -ldflags; defaults to dev version.
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 type commonFlags struct {
 	configPath string
@@ -75,6 +75,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer, errOut
 		return runExport(rest, out, errOut)
 	case "import":
 		return runImport(rest, out, errOut)
+	case "clean":
+		return runClean(rest, out, errOut)
+	case "doctor":
+		return runDoctor(rest, out, errOut)
+	case "completion":
+		return runCompletion(rest, out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q\n\n", subcmd)
 		printUsage(errOut)
@@ -398,18 +404,22 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 	fs := flag.NewFlagSet("query", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var cf commonFlags
-	var repoPath, rawArgsJSON, symbolArg, fileArg string
+	var repoPath, rawArgsJSON, symbolArg, fileArg, targetArg, fromArg, toArg string
 	var limitArg, depthArg int
 	registerCommonFlags(fs, &cf, "json")
 	fs.StringVar(&repoPath, "path", ".", "repository root path")
 	fs.StringVar(&rawArgsJSON, "args", "", "JSON tool arguments object")
 	fs.StringVar(&symbolArg, "symbol", "", "symbol name or QName shorthand")
 	fs.StringVar(&fileArg, "file", "", "repo-relative file path shorthand")
+	fs.StringVar(&targetArg, "target", "", "get_dependencies target path or package")
 	fs.IntVar(&limitArg, "limit", 0, "max results")
-	fs.IntVar(&depthArg, "depth", 0, "max traversal depth (get_impact)")
+	fs.IntVar(&depthArg, "depth", 0, "max traversal depth (get_impact, get_hierarchy, trace_path)")
+	fs.StringVar(&fromArg, "from", "", "trace_path source symbol")
+	fs.StringVar(&toArg, "to", "", "trace_path target symbol")
 	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{
 		"format": true, "config": true, "workers": true, "path": true,
-		"args": true, "symbol": true, "file": true, "limit": true, "depth": true,
+		"args": true, "symbol": true, "file": true, "target": true, "limit": true, "depth": true,
+		"from": true, "to": true,
 	})); err != nil {
 		return 2
 	}
@@ -424,17 +434,32 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 	}
 
 	toolName := fs.Arg(0)
-	if fs.NArg() > 1 && symbolArg == "" && rawArgsJSON == "" {
+	if fs.NArg() > 1 && rawArgsJSON == "" {
 		arg1 := fs.Arg(1)
 		switch toolName {
-		case "file_outline":
-			fileArg = arg1
+		case "file_outline", "find_dead_code":
+			if fileArg == "" {
+				fileArg = arg1
+			}
 		case "repo_overview":
 			if repoPath == "." {
 				repoPath = arg1
 			}
+		case "get_dependencies":
+			if targetArg == "" && symbolArg == "" && fileArg == "" {
+				targetArg = arg1
+			}
+		case "trace_path":
+			if fromArg == "" {
+				fromArg = arg1
+			}
+			if fs.NArg() > 2 && toArg == "" {
+				toArg = fs.Arg(2)
+			}
 		default:
-			symbolArg = arg1
+			if symbolArg == "" {
+				symbolArg = arg1
+			}
 		}
 	}
 
@@ -477,19 +502,51 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 			if fileArg != "" {
 				argMap["file"] = fileArg
 			}
-		case "get_callers", "get_callees", "get_impact":
+		case "get_callers", "get_callees", "get_impact", "get_hierarchy", "find_references", "get_symbol_source":
 			if symbolArg != "" {
 				argMap["symbol"] = symbolArg
 			}
 			if fileArg != "" {
 				argMap["file"] = fileArg
 			}
-			if depthArg > 0 && toolName == "get_impact" {
+			if depthArg > 0 && (toolName == "get_impact" || toolName == "get_hierarchy") {
+				argMap["max_depth"] = depthArg
+			}
+		case "find_dead_code":
+			if fileArg != "" {
+				argMap["file_pattern"] = fileArg
+			}
+		case "get_dependencies":
+			target := targetArg
+			if target == "" {
+				target = symbolArg
+			}
+			if target == "" {
+				target = fileArg
+			}
+			if target != "" {
+				argMap["target"] = target
+			}
+		case "trace_path":
+			if fromArg != "" {
+				argMap["from_symbol"] = fromArg
+			}
+			if toArg != "" {
+				argMap["to_symbol"] = toArg
+			}
+			if depthArg > 0 {
 				argMap["max_depth"] = depthArg
 			}
 		}
 		if limitArg > 0 {
-			argMap["limit"] = limitArg
+			switch toolName {
+			case "trace_path":
+				argMap["max_paths"] = limitArg
+			case "get_symbol_source":
+				argMap["max_lines"] = limitArg
+			default:
+				argMap["limit"] = limitArg
+			}
 		}
 		encoded, _ := json.Marshal(argMap)
 		payloadJSON = encoded
@@ -784,7 +841,10 @@ Commands:
   stats <path>                 Display index statistics without tree-sitter overhead
   export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
   import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
+  clean [path]                 Remove index artifacts from the store directory
+  doctor [path]                Validate config, ignore files, snapshot integrity, and print MCP snippet
   version                      Print gographctx and index format version
+  completion <shell>           Generate shell completion script
 
 Common Flags:
   --config <file>              Path to .ggctxrc config file

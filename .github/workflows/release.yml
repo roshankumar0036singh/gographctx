@@ -90,3 +90,13 @@ jobs:
             dist/*.zip
             dist/checksums.txt
             dist/mcpb/*.mcpb
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: goreleaser
+    permissions:
+      id-token: write
+      contents: read
+    uses: ./.github/workflows/mcp-registry.yml
+    with:
+      tag: ${{ github.event.inputs.tag || github.ref_name }}

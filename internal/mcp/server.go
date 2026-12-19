@@ -16,7 +16,7 @@ import (
 )
 
 // ServerVersion identifies the GoGraphCtx MCP server implementation.
-const ServerVersion = "0.2.0"
+const ServerVersion = "0.3.0"
 
 // DefaultProtocolVersion matches standard MCP JSON-RPC stdio negotiation.
 const DefaultProtocolVersion = "2024-11-05"
