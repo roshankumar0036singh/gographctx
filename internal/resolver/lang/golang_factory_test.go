@@ -190,3 +190,93 @@ func RunShadowed() {
 		}
 	})
 }
+
+func TestGoOnceValueAndBuildTagDisambiguation(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.test/gin\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{Path: "binding/binding.go", Source: []byte("package binding\nfunc validate(obj any) error { return nil }\nfunc Bind(obj any) error { return validate(obj) }\n")},
+		{Path: "binding/binding_nomsgpack.go", Source: []byte("//go:build nomsgpack\n\npackage binding\nfunc validate(obj any) error { return nil }\n")},
+		{Path: "ginS/gins.go", Source: []byte(`package ginS
+import "sync"
+type Engine struct{}
+func (Engine) Run(addr ...string) {}
+type Other struct{}
+var engineOnce = sync.OnceValue(func() *Engine { return &Engine{} })
+var otherOnce = sync.OnceValue(func() *Other { return &Other{} })
+func Start() {
+  engineOnce().Run(":8080")
+  otherOnce().Run(":8080")
+}
+`)},
+	})
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse: %v %v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex, RepoRoot: repo}
+		rc.IndexFiles(batch.Files)
+		valNodes := v.GetByQName("binding::validate")
+		if len(valNodes) != 2 {
+			t.Fatalf("expected 2 distinct binding::validate nodes (default + nomsgpack), got %d: %+v", len(valNodes), valNodes)
+		}
+		for _, pf := range batch.Files {
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch pf.Path {
+			case "binding/binding.go":
+				found := false
+				for _, call := range fr.Resolved {
+					if call.Line == 3 && call.TargetQName == "binding::validate" {
+						targetNode, ok := v.GetNode(call.TargetUID)
+						if !ok || targetNode.File != "binding/binding.go" {
+							t.Fatalf("expected Bind -> binding/binding.go::validate, got file=%q (%+v)", targetNode.File, call)
+						}
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("missing Bind -> validate edge; resolved=%+v", fr.Resolved)
+				}
+			case "ginS/gins.go":
+				foundRun := false
+				for _, call := range fr.Resolved {
+					if call.Line == 10 {
+						t.Fatalf("negative: otherOnce().Run() unexpectedly resolved to %+v", call)
+					}
+					if call.Line == 9 && call.TargetQName == "ginS::Engine::Run" {
+						foundRun = true
+					}
+				}
+				if !foundRun {
+					t.Fatalf("missing engineOnce().Run() -> ginS::Engine::Run; resolved=%+v unresolved=%+v", fr.Resolved, fr.Unresolved)
+				}
+			}
+		}
+	})
+}

@@ -433,6 +433,12 @@ func resolveInitialCallSegmentType(
 		return resolver.TypeInfo{}, false
 	}
 	if info, ok := resolver.LookupFlat(types, callerQName, callName); ok && info.CallableQName == "" {
+		if strings.HasPrefix(info.Name, "func()") {
+			if ret := extractPrimaryInnerType(strings.TrimSpace(strings.TrimPrefix(info.Name, "func()"))); ret != "" {
+				return resolver.TypeInfo{Name: ret, Package: info.Package}, true
+			}
+			return resolver.TypeInfo{}, false
+		}
 		return info, true
 	}
 	for _, cls := range localClassesByQName {
@@ -466,6 +472,17 @@ func resolveInitialCallSegmentType(
 			if candRet == "" {
 				candRet = InferUnannotatedReturnType(rc, n, 0)
 			}
+			if candRet == "" {
+				continue
+			}
+			if retType == "" {
+				retType = candRet
+				srcPkg = PackageScopePrefix(n.QName)
+			} else if retType != candRet {
+				return resolver.TypeInfo{}, false
+			}
+		} else if n.Kind == graph.KindVariable && strings.HasPrefix(n.Type, "func()") {
+			candRet := strings.TrimSpace(strings.TrimPrefix(n.Type, "func()"))
 			if candRet == "" {
 				continue
 			}
@@ -1286,12 +1303,22 @@ func AddParsedFileToGraph(g *graph.Graph, pf *parser.ParsedFile) error {
 		Language: pf.Language,
 	})
 
+	var occOffset uint16
+	if pf.BuildTags != "" {
+		var h uint32 = 2166136261
+		for i := 0; i < len(pf.BuildTags); i++ {
+			h ^= uint32(pf.BuildTags[i])
+			h *= 16777619
+		}
+		occOffset = uint16(h) | 0x8000
+	}
+
 	counts := make(map[string]uint16)
 	nextOcc := func(kind graph.NodeKind, qname string) uint16 {
 		key := kind.String() + "|" + qname
 		occ := counts[key]
 		counts[key] = occ + 1
-		return occ
+		return occOffset + occ
 	}
 
 	for _, cls := range pf.Classes {
