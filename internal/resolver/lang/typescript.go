@@ -987,6 +987,11 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierSelf, "this."+call.CalleeName, modScope), nil
 			}
+			if extMod, okExt := resolveJSProtoExtThisModule(rc, file, call.CallerQName, types, modScope); okExt {
+				if target, hitMod, okSym := resolveTSSymbolOrReexport(rc, extMod, "", call.CalleeName, make(map[string]struct{}), 0); okSym {
+					return makeTSResolvedCall(callerUID, call, target, resolver.TierSelf, "proto-ext this."+call.CalleeName, hitMod), nil
+				}
+			}
 			if target, ok := resolveJSDynamicMethodHandler(rc, modScope, call.CalleeName); ok {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierSelf, "this."+call.CalleeName+" (dynamic HTTP method)", modScope), nil
 			}
@@ -1040,6 +1045,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 			}
 			if target, okDyn := resolveJSDynamicMethodHandler(rc, modTarget, call.CalleeName); okDyn {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "dynamic HTTP method: "+modTarget+"."+call.CalleeName, modTarget), nil
+			}
+			if target, okExt := resolveJSProtoExtMethodOnMod(rc, file, modTarget, call.CalleeName); okExt {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "file-local proto-ext: "+modTarget+"."+call.CalleeName, modScope), nil
 			}
 			if isJSNodeProtoMethod(call.CalleeName) {
 				if modPF := lookupTSFileByPathOrPkg(rc, modTarget, ""); modPF != nil {
@@ -3955,6 +3963,80 @@ func resolveJSDynamicMethodHandler(rc *resolver.ResolutionContext, modTarget, ca
 		if n.Kind == graph.KindFunction {
 			for _, d := range n.Decorators {
 				if d == "js:dynamic-method" {
+					return n, true
+				}
+			}
+		}
+	}
+	return graph.Node{}, false
+}
+
+func resolveJSProtoExtThisModule(rc *resolver.ResolutionContext, file *parser.ParsedFile, callerQName string, types map[string]resolver.TypeInfo, modScope string) (string, bool) {
+	if rc == nil || file == nil || callerQName == "" {
+		return "", false
+	}
+	var appVar, kind, extScope string
+	for _, fn := range file.Functions {
+		if fn.QName != callerQName {
+			continue
+		}
+		for _, d := range fn.Decorators {
+			if strings.HasPrefix(d, "js:proto-ext-app:") {
+				appVar = strings.TrimPrefix(d, "js:proto-ext-app:")
+			} else if strings.HasPrefix(d, "js:proto-ext-kind:") {
+				kind = strings.TrimPrefix(d, "js:proto-ext-kind:")
+			} else if strings.HasPrefix(d, "js:proto-ext-scope:") {
+				extScope = strings.TrimPrefix(d, "js:proto-ext-scope:")
+			}
+		}
+		break
+	}
+	if appVar == "" || (kind != "response" && kind != "request") {
+		return "", false
+	}
+	for _, scope := range []string{extScope, modScope + "::<module>"} {
+		if scope == "" {
+			continue
+		}
+		if info, ok := resolver.LookupFlat(types, scope, appVar); ok && strings.HasPrefix(info.Name, "mod:") {
+			appMod := strings.TrimPrefix(info.Name, "mod:")
+			dir := path.Dir(appMod)
+			if dir == "." {
+				dir = ""
+			}
+			sibMod := path.Join(dir, kind)
+			if lookupTSFileByPathOrPkg(rc, sibMod, "") != nil {
+				return sibMod, true
+			}
+		}
+	}
+	return "", false
+}
+
+func resolveJSProtoExtMethodOnMod(rc *resolver.ResolutionContext, file *parser.ParsedFile, modTarget, callee string) (graph.Node, bool) {
+	if rc == nil || rc.View == nil || file == nil || callee == "" {
+		return graph.Node{}, false
+	}
+	kind := path.Base(modTarget)
+	if kind != "response" && kind != "request" {
+		return graph.Node{}, false
+	}
+	for _, fn := range file.Functions {
+		if fn.Name != callee {
+			continue
+		}
+		isProtoExt := false
+		matchesKind := false
+		for _, d := range fn.Decorators {
+			if d == "js:proto-ext" {
+				isProtoExt = true
+			} else if d == "js:proto-ext-kind:"+kind {
+				matchesKind = true
+			}
+		}
+		if isProtoExt && matchesKind {
+			for _, n := range rc.View.GetByQName(fn.QName) {
+				if n.Kind == graph.KindFunction {
 					return n, true
 				}
 			}

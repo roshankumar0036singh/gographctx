@@ -1038,3 +1038,21 @@ func TestJSRouteChainedMiddlewareReqRes(t *testing.T) {
 	assertResolvedTarget(t, results["test/route.js"], "res.send", "lib/response::send")
 	assertResolvedTarget(t, results["test/route.js"], "res.render", "lib/response::render")
 }
+
+func TestJSProtoExtResponseAndRequestScoped(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "exports.use = function use(fn) {};\n",
+		"lib/request.js":     "exports.get = function get(k) {};\n",
+		"lib/response.js":    "exports.send = function send(body) {};\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/ext.js":        "var express = require('../lib/express');\nfunction run() { var app = express(); app.response.shout = function(str) { this.send(str); }; app.use(function(req, res) { res.shout('hi'); }); }\n",
+		"test/other.js":      "var express = require('../lib/express');\nfunction run() { var app = express(); app.use(function(req, res) { res.shout('hi'); }); }\n",
+	})
+	assertResolvedTarget(t, results["test/ext.js"], "this.send", "lib/response::send")
+	assertResolvedTarget(t, results["test/ext.js"], "res.shout", "test/ext::response::shout")
+	for _, r := range results["test/other.js"].Resolved {
+		if r.TargetQName == "test/ext::response::shout" {
+			t.Fatalf("file-local proto-ext leaked into test/other.js: %+v", r)
+		}
+	}
+}

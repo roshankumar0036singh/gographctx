@@ -1500,6 +1500,32 @@ func (e *jstsExtractor) tryExtractJSDynamicMethodForEach(stmt *gotreesitter.Node
 	return extracted
 }
 
+// tryExtractJSProtoExtAssign detects `app.response.shout = function(...) { this.send(...); }`
+// and `app.request.foobar = function(...) { ... }` inside nested scopes, extracting a
+// file-local `js:proto-ext` function so `this` binds cleanly without polluting outer scopes.
+func (e *jstsExtractor) tryExtractJSProtoExtAssign(assign *gotreesitter.Node, callerQName string) bool {
+	if assign == nil {
+		return false
+	}
+	left := assign.ChildByFieldName("left", e.lang)
+	right := assign.ChildByFieldName("right", e.lang)
+	if left == nil || right == nil {
+		return false
+	}
+	if right.Type(e.lang) != "function_expression" && right.Type(e.lang) != "arrow_function" {
+		return false
+	}
+	leftTxt := cleanJSReceiverExpr(CollapseWhitespace(left.Text(e.src)))
+	parts := strings.Split(leftTxt, ".")
+	if len(parts) != 3 || !isSimpleJSIdent(parts[0]) || (parts[1] != "response" && parts[1] != "request") || !isSimpleJSIdent(parts[2]) {
+		return false
+	}
+	baseScope := e.out.Package
+	extScope := JoinQName(baseScope, parts[1])
+	e.extractFunctionValue(right, parts[2], extScope, false, LeadingDocComment(assign, e.src, e.lang), []string{"js:proto-ext", "js:proto-ext-app:" + parts[0], "js:proto-ext-kind:" + parts[1], "js:proto-ext-scope:" + callerQName})
+	return true
+}
+
 func (e *jstsExtractor) findLazyInitInBody(root *gotreesitter.Node, targetName string) (parser.ParsedLocalVar, bool) {
 	if root == nil || targetName == "" {
 		return parser.ParsedLocalVar{}, false
@@ -1815,6 +1841,9 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 
 	case "assignment_expression", "augmented_assignment_expression":
 		if node.Type(e.lang) == "assignment_expression" {
+			if e.tryExtractJSProtoExtAssign(node, callerQName) {
+				return
+			}
 			e.recordJSTSLocalAssign(node, callerQName)
 		}
 		if left := node.ChildByFieldName("left", e.lang); left != nil {
