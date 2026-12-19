@@ -1005,3 +1005,23 @@ func TestJSExternalReturnPropagationFromThisAndLocal(t *testing.T) {
 	assertExternalCall(t, results["test/app.js"], "route.all")
 	assertExternalCall(t, results["test/app.js"], "srv.close")
 }
+
+func TestJSDynamicHTTPMethodForEachAndThisApp(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "var methods = require('./utils').methods;\nvar app = exports = module.exports = {};\napp.set = function set(k, v) {};\nmethods.forEach(function (method) {\n  app[method] = function (path) {\n    if (method === 'get' && arguments.length === 1) return this.set(path);\n    return this;\n  };\n});\napp.check = function check() { return this.get('env'); };\n",
+		"lib/request.js":     "exports.host = function host() { return this.app.get('trust proxy'); };\n",
+		"lib/response.js":    "exports.render = function render() { var app = this.app; return app.get('views'); };\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/app.js":        "var express = require('../lib/express');\nfunction run() { var app = express(); app.get('/a'); app.post('/b'); app.nonExistent(); }\n",
+	})
+	assertResolvedTarget(t, results["test/app.js"], "app.get", "lib/application::[method]")
+	assertResolvedTarget(t, results["test/app.js"], "app.post", "lib/application::[method]")
+	assertResolvedTarget(t, results["lib/application.js"], "this.get", "lib/application::[method]")
+	assertResolvedTarget(t, results["lib/request.js"], "this.app.get", "lib/application::[method]")
+	assertResolvedTarget(t, results["lib/response.js"], "app.get", "lib/application::[method]")
+	for _, u := range results["test/app.js"].Unresolved {
+		if u.CalleeExpr == "app.nonExistent" && u.Status != graph.CallStatusUnresolved {
+			t.Fatalf("expected app.nonExistent to remain unresolved, got status=%d", u.Status)
+		}
+	}
+}

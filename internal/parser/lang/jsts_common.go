@@ -1428,7 +1428,76 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 			}
 		}
 	}
+	if e.tryExtractJSDynamicMethodForEach(stmt, scopeQName, callerQName) {
+		return
+	}
 	e.collectCalls(stmt, callerQName)
+}
+
+// tryExtractJSDynamicMethodForEach detects top-level `methods.forEach(function (method) { obj[method] = function (...) { ... }; })`
+// and extracts the handler function once as `[method]` with decorator `js:dynamic-method` instead of fabricating per-verb nodes.
+func (e *jstsExtractor) tryExtractJSDynamicMethodForEach(stmt *gotreesitter.Node, scopeQName, callerQName string) bool {
+	if stmt == nil || stmt.NamedChildCount() != 1 {
+		return false
+	}
+	callNode := stmt.NamedChild(0)
+	if callNode == nil || callNode.Type(e.lang) != "call_expression" {
+		return false
+	}
+	fnNode := callNode.ChildByFieldName("function", e.lang)
+	if fnNode == nil || fnNode.Type(e.lang) != "member_expression" {
+		return false
+	}
+	prop := fnNode.ChildByFieldName("property", e.lang)
+	if prop == nil || strings.TrimSpace(prop.Text(e.src)) != "forEach" {
+		return false
+	}
+	args := callNode.ChildByFieldName("arguments", e.lang)
+	if args == nil || args.NamedChildCount() < 1 {
+		return false
+	}
+	cb := args.NamedChild(0)
+	if cb == nil || (cb.Type(e.lang) != "function_expression" && cb.Type(e.lang) != "arrow_function") {
+		return false
+	}
+	cbParams, _ := e.extractJSParams(cb.ChildByFieldName("parameters", e.lang), cb)
+	if len(cbParams) == 0 || cbParams[0].Name == "" {
+		return false
+	}
+	paramName := cbParams[0].Name
+	cbBody := cb.ChildByFieldName("body", e.lang)
+	if cbBody == nil || cbBody.Type(e.lang) != "statement_block" {
+		return false
+	}
+	extracted := false
+	for i := 0; i < cbBody.NamedChildCount(); i++ {
+		inner := cbBody.NamedChild(i)
+		if inner == nil || inner.Type(e.lang) != "expression_statement" || inner.NamedChildCount() != 1 {
+			continue
+		}
+		assign := inner.NamedChild(0)
+		if assign == nil || assign.Type(e.lang) != "assignment_expression" {
+			continue
+		}
+		left := assign.ChildByFieldName("left", e.lang)
+		right := assign.ChildByFieldName("right", e.lang)
+		if left == nil || right == nil || left.Type(e.lang) != "subscript_expression" {
+			continue
+		}
+		if right.Type(e.lang) != "function_expression" && right.Type(e.lang) != "arrow_function" && right.Type(e.lang) != "generator_function" {
+			continue
+		}
+		idxNode := left.ChildByFieldName("index", e.lang)
+		if idxNode == nil || strings.TrimSpace(idxNode.Text(e.src)) != paramName {
+			continue
+		}
+		e.extractFunctionValue(right, "[method]", scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), []string{"js:dynamic-method"})
+		extracted = true
+	}
+	if extracted {
+		e.recordJSCall(callNode, callerQName)
+	}
+	return extracted
 }
 
 func (e *jstsExtractor) findLazyInitInBody(root *gotreesitter.Node, targetName string) (parser.ParsedLocalVar, bool) {

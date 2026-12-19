@@ -548,6 +548,10 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 							target = n
 							modPkg = hitMod
 							foundTarget = true
+						} else if n, okDyn := resolveJSDynamicMethodHandler(rc, modTarget, lv.InitCallee); okDyn {
+							target = n
+							modPkg = PackageScopePrefix(n.QName)
+							foundTarget = true
 						}
 					} else if n, _, okMeth := resolveTSMethodOnHierarchyWithCache(rc, recvPkg, resolver.StripTypeDecorations(recvInfo.Name), lv.InitCallee, localClassesByName, recvBindings, modScope, fileBindingsCache); okMeth {
 						target = n
@@ -646,6 +650,11 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 				} else if lv.InitAlias == "this" {
 					inferred = resolver.TypeInfo{Name: "self:this", Origin: resolver.OriginReturnType, Confidence: 0.95, Line: lv.Line}
 					hasInferred = true
+				} else if lv.InitAlias == "this.app" {
+					if appMod, okApp := resolveSiblingAppModule(rc, modScope); okApp {
+						inferred = resolver.TypeInfo{Name: "mod:" + appMod, Package: appMod, Origin: resolver.OriginReturnType, Confidence: 0.90, Line: lv.Line}
+						hasInferred = true
+					}
 				} else if nb, ok := bindings.Namespaces[lv.InitAlias]; ok {
 					if nb.IsExternal {
 						inferred = resolver.TypeInfo{Name: "external:" + nb.ImportPath, Origin: resolver.OriginReturnType, Confidence: 0.90, Line: lv.Line}
@@ -978,6 +987,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierSelf, "this."+call.CalleeName, modScope), nil
 			}
+			if target, ok := resolveJSDynamicMethodHandler(rc, modScope, call.CalleeName); ok {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierSelf, "this."+call.CalleeName+" (dynamic HTTP method)", modScope), nil
+			}
 			// If this module inherits from an external Node prototype (e.g. http.ServerResponse.prototype or EventEmitter),
 			// standard Node methods like this.end / this.on are external calls rather than unresolved.
 			if isJSNodeProtoMethod(call.CalleeName) && hasExternalProtoInherit(file, bindings) {
@@ -1025,6 +1037,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 			modTarget := strings.TrimPrefix(recvType.Name, "mod:")
 			if target, hitMod, okSym := resolveTSSymbolOrReexport(rc, modTarget, "", call.CalleeName, make(map[string]struct{}), 0); okSym {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "module-object receiver: "+modTarget+"."+call.CalleeName, hitMod), nil
+			}
+			if target, okDyn := resolveJSDynamicMethodHandler(rc, modTarget, call.CalleeName); okDyn {
+				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "dynamic HTTP method: "+modTarget+"."+call.CalleeName, modTarget), nil
 			}
 			if isJSNodeProtoMethod(call.CalleeName) {
 				if modPF := lookupTSFileByPathOrPkg(rc, modTarget, ""); modPF != nil {
@@ -3227,6 +3242,9 @@ func resolveTSStaticOrNamespaceTarget(
 		if ep, okExt := isTSReexportedExternal(rc, curPkg, curFile, callee, make(map[string]struct{}), 0); okExt {
 			return graph.Node{}, "", ep, true
 		}
+		if target, okDyn := resolveJSDynamicMethodHandler(rc, curPkg, callee); okDyn {
+			return target, curPkg, "", true
+		}
 		if file != nil && curFile == "" && curPkg == "" {
 			return graph.Node{}, "", "", false
 		}
@@ -3286,6 +3304,11 @@ func lookupTSReceiverType(
 	modScope string,
 	cache map[string]*tsBindings,
 ) (resolver.TypeInfo, bool) {
+	if recv == "this.app" {
+		if appMod, okApp := resolveSiblingAppModule(rc, modScope); okApp {
+			return resolver.TypeInfo{Name: "mod:" + appMod, Package: appMod, Origin: resolver.OriginReturnType, Confidence: 0.90}, true
+		}
+	}
 	if info, ok := LookupScopedReceiverType(rc, callerQName, enclosingClsQName, recv, types, localClassesByQName); ok && info.Name != "" {
 		if info.QName == "" && !strings.HasPrefix(info.Name, "external:") && !strings.HasPrefix(info.Name, "mod:") && !strings.HasPrefix(info.Name, "self:") {
 			base := stripTSPromiseWrapper(resolver.StripTypeDecorations(info.Name))
@@ -3851,6 +3874,53 @@ func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, meth
 		return resolver.TypeInfo{Name: "mod:" + resPkg, Package: resPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
 	}
 	return resolver.TypeInfo{}, false
+}
+
+func resolveSiblingAppModule(rc *resolver.ResolutionContext, modScope string) (string, bool) {
+	if rc == nil || modScope == "" {
+		return "", false
+	}
+	base := path.Base(modScope)
+	if base != "request" && base != "response" {
+		return "", false
+	}
+	dir := path.Dir(modScope)
+	if dir == "." {
+		dir = ""
+	}
+	appPkg := path.Join(dir, "application")
+	if lookupTSFileByPathOrPkg(rc, appPkg, "") == nil {
+		return "", false
+	}
+	return appPkg, true
+}
+
+func resolveJSDynamicMethodHandler(rc *resolver.ResolutionContext, modTarget, callee string) (graph.Node, bool) {
+	if rc == nil || rc.View == nil || modTarget == "" || !isJSStandardHTTPMethod(callee) {
+		return graph.Node{}, false
+	}
+	for _, n := range rc.View.GetByQName(modTarget + "::[method]") {
+		if n.Kind == graph.KindFunction {
+			for _, d := range n.Decorators {
+				if d == "js:dynamic-method" {
+					return n, true
+				}
+			}
+		}
+	}
+	return graph.Node{}, false
+}
+
+func isJSStandardHTTPMethod(name string) bool {
+	switch name {
+	case "acl", "bind", "checkout", "connect", "copy", "delete", "get", "head",
+		"link", "lock", "m-search", "merge", "mkactivity", "mkcalendar", "mkcol",
+		"move", "notify", "options", "patch", "post", "propfind", "proppatch",
+		"purge", "put", "query", "rebind", "report", "search", "source",
+		"subscribe", "trace", "unbind", "unlink", "unlock", "unsubscribe":
+		return true
+	}
+	return false
 }
 
 func isHTTPMiddlewareMethod(name string) bool {
