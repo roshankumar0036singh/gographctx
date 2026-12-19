@@ -1289,10 +1289,55 @@ func lookupCrossFileFieldType(rc *resolver.ResolutionContext, cur resolver.TypeI
 						}
 					}
 				}
+				if pf.Language == "python" {
+					if info, ok := lookupPythonCrossFileSelfAttr(rc, pf, n.QName, fieldName); ok {
+						return info, true
+					}
+				}
 			}
 		}
 	}
 	return resolver.TypeInfo{}, false
+}
+
+func lookupPythonCrossFileSelfAttr(rc *resolver.ResolutionContext, pf *parser.ParsedFile, clsQName, fieldName string) (resolver.TypeInfo, bool) {
+	clsPrefix := clsQName + "::"
+	clsPkg := PackageScopePrefix(clsQName)
+	var unanimous string
+	for _, lv := range pf.LocalVars {
+		if !strings.HasPrefix(lv.ScopeQName, clsPrefix) {
+			continue
+		}
+		if lv.Name != "self."+fieldName && lv.Name != "cls."+fieldName {
+			continue
+		}
+		var cand string
+		if lv.ExplicitType != "" {
+			cand = resolver.StripTypeDecorations(lv.ExplicitType)
+		} else {
+			var ownerFn parser.ParsedFunction
+			for _, fn := range pf.Functions {
+				if fn.QName == lv.ScopeQName {
+					ownerFn = fn
+					break
+				}
+			}
+			cand = resolveParsedReturnExpr(rc, pf, ownerFn, lv, 0)
+		}
+		cand = resolver.StripTypeDecorations(cand)
+		if cand == "" || cand == "None" || cand == "NoneType" {
+			continue
+		}
+		if unanimous == "" {
+			unanimous = cand
+		} else if unanimous != cand {
+			return resolver.TypeInfo{}, false
+		}
+	}
+	if unanimous == "" {
+		return resolver.TypeInfo{}, false
+	}
+	return resolver.TypeInfo{Name: unanimous, Package: clsPkg}, true
 }
 
 // AddParsedFileToGraph materializes nodes from pf into g cleanly (useful for

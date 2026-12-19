@@ -515,6 +515,9 @@ func (r *GoResolver) ResolveCalls(
 		if res, unres, handled := r.resolveOneCall(ctx, file, rc, callerUID, call, fileScope, fnByQName, localClassByName, impByAlias, dotImports, types); handled {
 			if res != nil {
 				resolved = append(resolved, *res)
+				if extra := resolveGoInterfaceImplementerCalls(rc, *res, call); len(extra) > 0 {
+					resolved = append(resolved, extra...)
+				}
 			}
 			if unres != nil {
 				unresolved = append(unresolved, *unres)
@@ -1015,6 +1018,77 @@ func (r *GoResolver) resolveGoReceiverMethod(
 
 // resolveGoUniqueImplementerMethod resolves an interface call to a unique concrete
 // struct linked via EdgeImplements when the interface method node itself is absent.
+func resolveGoInterfaceImplementerCalls(rc *resolver.ResolutionContext, ifaceCall resolver.ResolvedCall, call parser.ParsedCall) []resolver.ResolvedCall {
+	if rc == nil || rc.View == nil || ifaceCall.TargetUID.IsZero() {
+		return nil
+	}
+	targetNode, ok := rc.View.GetNode(ifaceCall.TargetUID)
+	if !ok {
+		return nil
+	}
+	isIfaceMethod := false
+	for _, d := range targetNode.Decorators {
+		if d == "go:interface_method" {
+			isIfaceMethod = true
+			break
+		}
+	}
+	if !isIfaceMethod {
+		return nil
+	}
+	lastSep := strings.LastIndex(targetNode.QName, "::")
+	if lastSep <= 0 {
+		return nil
+	}
+	ifaceQName := targetNode.QName[:lastSep]
+	var ifaceNode graph.Node
+	for _, n := range rc.View.GetByQName(ifaceQName) {
+		if n.Kind == graph.KindInterface {
+			ifaceNode = n
+			break
+		}
+	}
+	if ifaceNode.UID.IsZero() {
+		return nil
+	}
+	pkgScope := PackageScopePrefix(ifaceQName)
+	const maxImplementerEdges = 5
+	var out []resolver.ResolvedCall
+	seen := make(map[graph.UID]struct{})
+	for _, edge := range rc.View.GetIncomingEdges(ifaceNode.UID, graph.EdgeImplements) {
+		implCls, ok := rc.View.GetNode(edge.Source)
+		if !ok {
+			continue
+		}
+		if m, found, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(implCls.QName+"::"+call.CalleeName), false, nil); found {
+			implPkg := PackageScopePrefix(m.QName)
+			if !m.Exported && implPkg != "" && implPkg != pkgScope {
+				continue
+			}
+			if _, dup := seen[m.UID]; dup {
+				continue
+			}
+			seen[m.UID] = struct{}{}
+			out = append(out, resolver.ResolvedCall{
+				CallerUID:   ifaceCall.CallerUID,
+				CallerQName: ifaceCall.CallerQName,
+				TargetUID:   m.UID,
+				TargetQName: m.QName,
+				Tier:        resolver.TierTypeNarrowed,
+				EdgeKind:    graph.EdgeLikelyCalls,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				Method:      "interface implementer dispatch: " + implCls.Name + "." + call.CalleeName,
+				LookupKey:   ifaceCall.LookupKey,
+			})
+			if len(out) >= maxImplementerEdges {
+				break
+			}
+		}
+	}
+	return out
+}
+
 func resolveGoUniqueImplementerMethod(rc *resolver.ResolutionContext, pkgScope, ifaceName, methodName string) (graph.Node, bool) {
 	if rc == nil || rc.View == nil || ifaceName == "" || methodName == "" {
 		return graph.Node{}, false

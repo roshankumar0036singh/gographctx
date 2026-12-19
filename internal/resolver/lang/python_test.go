@@ -511,3 +511,87 @@ def test_shadowed(Server):
 		}
 	})
 }
+
+func TestPythonCrossFileSelfAttrChain(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython failed: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{
+			Path: "models.py",
+			Source: []byte(`class Body:
+    def read(self) -> str:
+        return ""
+
+class Req:
+    def __init__(self):
+        self.body = Body()
+
+class EmptyReq:
+    def __init__(self):
+        self.body = None
+`),
+		},
+		{
+			Path: "caller.py",
+			Source: []byte(`from models import Req, EmptyReq
+
+def go():
+    r = Req()
+    r.body.read()
+    e = EmptyReq()
+    e.body.read()
+`),
+		},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles failed: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph failed: %v", err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewPythonResolver())
+
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			if pf.Path != "caller.py" {
+				continue
+			}
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatalf("ResolveFile failed: %v", err)
+			}
+			foundRead := false
+			for _, c := range fr.Resolved {
+				if c.Line == 7 {
+					t.Fatalf("negative: EmptyReq.body=None must NOT resolve e.body.read(): %+v", c)
+				}
+				if c.Line == 5 && c.TargetQName == "models::Body::read" {
+					foundRead = true
+				}
+			}
+			if !foundRead {
+				t.Fatalf("expected r.body.read() -> models::Body::read; resolved=%+v unresolved=%+v", fr.Resolved, fr.Unresolved)
+			}
+		}
+	})
+}

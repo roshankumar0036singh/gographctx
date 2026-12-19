@@ -280,3 +280,85 @@ func Start() {
 		}
 	})
 }
+
+func TestGoInterfaceImplementerLikelyCalls(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.test/iface\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{Path: "app/runner.go", Source: []byte(`package app
+type Runner interface {
+  Run()
+}
+type Worker struct{}
+func (Worker) Run() {}
+type Unrelated struct{}
+func (Unrelated) Ping() {}
+func Start(r Runner) {
+  r.Run()
+}
+`)},
+	})
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse: %v %v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	var implEdge graph.Edge
+	g.View(func(v *graph.ReadView) {
+		workers := v.GetByQName("app::Worker")
+		runners := v.GetByQName("app::Runner")
+		if len(workers) == 1 && len(runners) == 1 {
+			implEdge = graph.Edge{Source: workers[0].UID, Target: runners[0].UID, Kind: graph.EdgeImplements, Tier: resolver.TierStructural}
+		}
+	})
+	if implEdge.Source.IsZero() || implEdge.Target.IsZero() {
+		t.Fatalf("missing Worker or Runner nodes")
+	}
+	if err := g.AddEdge(implEdge); err != nil {
+		t.Fatal(err)
+	}
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex, RepoRoot: repo}
+		rc.IndexFiles(batch.Files)
+		fr, err := rr.ResolveFile(context.Background(), batch.Files[0], rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotIface, gotWorker bool
+		for _, c := range fr.Resolved {
+			if c.TargetQName == "app::Unrelated::Ping" {
+				t.Fatalf("negative: unexpected edge to Unrelated: %+v", c)
+			}
+			if c.TargetQName == "app::Runner::Run" && c.EdgeKind == graph.EdgeCalls {
+				gotIface = true
+			}
+			if c.TargetQName == "app::Worker::Run" && c.EdgeKind == graph.EdgeLikelyCalls && c.Tier == resolver.TierTypeNarrowed {
+				gotWorker = true
+			}
+		}
+		if !gotIface || !gotWorker {
+			t.Fatalf("expected CALLS to Runner::Run (%v) and LIKELY_CALLS to Worker::Run (%v); resolved=%+v", gotIface, gotWorker, fr.Resolved)
+		}
+	})
+}

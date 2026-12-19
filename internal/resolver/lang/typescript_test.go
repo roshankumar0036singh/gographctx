@@ -1138,10 +1138,10 @@ func TestJSCodeRabbitRegressions(t *testing.T) {
 
 func TestJSNestedArrowNestedClassAndObjectLiteralMethods(t *testing.T) {
 	g, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
-		"lib/validators.js": "export const validators = {\n  spelling(name) { return name; },\n  [Symbol.iterator]() { return this; }\n};\n",
-		"lib/use_obj.js":    "import { validators } from './validators';\nexport function run(x) {\n  validators.spelling('foo');\n  x.spelling();\n}\n",
+		"lib/validators.js":   "export const validators = {\n  spelling(name) { return name; },\n  [Symbol.iterator]() { return this; }\n};\n",
+		"lib/use_obj.js":      "import { validators } from './validators';\nexport function run(x) {\n  validators.spelling('foo');\n  x.spelling();\n}\n",
 		"test/nested.spec.js": "function outer() {\n  const own = () => {};\n  own();\n}\ndescribe('suite', () => {\n  class HookAgent {\n    connect() {}\n  }\n  const a = new HookAgent();\n  a.connect();\n});\n",
-		"test/other.spec.js": "function run(agent) {\n  agent.connect();\n}\n",
+		"test/other.spec.js":  "function run(agent) {\n  agent.connect();\n}\n",
 	})
 	g.View(func(v *graph.ReadView) {
 		if len(v.GetByQName("test/nested.spec::outer::own")) == 0 {
@@ -1156,4 +1156,15 @@ func TestJSNestedArrowNestedClassAndObjectLiteralMethods(t *testing.T) {
 	assertResolvedAtLine(t, results["test/nested.spec.js"], "own", 3, "test/nested.spec::outer::own")
 	assertResolvedAtLine(t, results["test/nested.spec.js"], "a.connect", 10, "test/nested.spec::<module>::HookAgent::connect")
 	assertUnresolvedAtLine(t, results["test/other.spec.js"], "agent.connect", 2, graph.CallStatusUnresolved)
+}
+
+func TestJSJSDocParamAndReturnsNarrowing(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/headers.js": "export class AxiosHeaders {\n  normalize() { return this; }\n}\n",
+		"lib/use.js":     "import { AxiosHeaders } from './headers';\n/**\n * @param {AxiosHeaders} headers\n */\nexport function applyHeaders(headers) {\n  headers.normalize();\n}\nexport function untyped(x) {\n  x.get();\n  x.post();\n  x.normalize();\n}\n",
+	})
+	assertResolvedAtLine(t, results["lib/use.js"], "headers.normalize", 6, "lib/headers::AxiosHeaders::normalize")
+	assertUnresolvedAtLine(t, results["lib/use.js"], "x.get", 9, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["lib/use.js"], "x.post", 10, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["lib/use.js"], "x.normalize", 11, graph.CallStatusUnresolved)
 }
