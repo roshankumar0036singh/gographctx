@@ -14,8 +14,11 @@ Thank you for your interest in contributing to **GoGraphCtx**! Every PR—whethe
 ```bash
 git clone https://github.com/roshankumar0036singh/gographctx.git
 cd gographctx
+git checkout staging
+git pull origin staging
+git checkout -b feat/your-change
 
-# Build the CLI binary (~15.8 MB stripped)
+# Build the CLI binary (~16.5 MB stripped)
 make build
 
 # Run fast unit tests
@@ -44,7 +47,7 @@ internal/
     lang/               # Language-specific import, call & hierarchy resolvers
   pipeline/             # Discovery -> parse -> skeleton -> resolve -> compact snapshot
   watcher/              # DepTracker, incremental engine & debounced fsnotify watcher
-  mcp/                  # Stdio JSON-RPC server, 7 tool handlers, token-budget formatter
+  mcp/                  # Stdio JSON-RPC server, 13 tool handlers, token-budget formatter
   bench/                # Performance corpus generators, OS RSS capture, SCIP oracle decoder
 docs/                   # User & contributor documentation
 ```
@@ -79,6 +82,9 @@ go run ./cmd/ggctx-bench --corpus flask-synth --tools all --assert-sla
 
 ## Pull Request Checklist
 
+> **Target Branch:** Always pull the latest **`staging`** branch before starting work and open your pull request against **`staging`** (not `main`). Maintainers promote `staging` to `main` after review and CI checks pass.
+
+- [ ] Changes are branched from the latest `staging` (`git pull origin staging`) and the PR targets **`staging`**
 - [ ] Code formatted cleanly: `gofmt -l .` produces no output
 - [ ] Static checks pass: `go vet ./...` (and `staticcheck ./...` if installed)
 - [ ] Unit tests pass: `go test -short -count=1 ./...`
