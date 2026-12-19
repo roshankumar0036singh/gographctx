@@ -1431,6 +1431,38 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 	e.collectCalls(stmt, callerQName)
 }
 
+func (e *jstsExtractor) findLazyInitInBody(root *gotreesitter.Node, targetName string) (parser.ParsedLocalVar, bool) {
+	if root == nil || targetName == "" {
+		return parser.ParsedLocalVar{}, false
+	}
+	var found parser.ParsedLocalVar
+	var ok bool
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil || ok {
+			return
+		}
+		if n.Type(e.lang) == "assignment_expression" {
+			l := n.ChildByFieldName("left", e.lang)
+			r := n.ChildByFieldName("right", e.lang)
+			if l != nil && r != nil && strings.TrimSpace(l.Text(e.src)) == targetName {
+				lv := parser.ParsedLocalVar{Name: targetName, Line: NodeStartLine(n)}
+				e.populateJSTSRHS(&lv, r)
+				if lv.InitCallee != "" || lv.InitAlias != "" {
+					found = lv
+					ok = true
+					return
+				}
+			}
+		}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return found, ok
+}
+
 func isSimpleJSIdent(s string) bool {
 	if s == "" {
 		return false
@@ -1763,13 +1795,32 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 								k := pair.ChildByFieldName("key", e.lang)
 								v := pair.ChildByFieldName("value", e.lang)
 								if k != nil && v != nil && strings.TrimSpace(k.Text(e.src)) == "get" {
-									if rets := e.extractJSReturnExprs(v.ChildByFieldName("body", e.lang)); len(rets) > 0 && rets[0].InitAlias != "" {
-										e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+									body := v.ChildByFieldName("body", e.lang)
+									if rets := e.extractJSReturnExprs(body); len(rets) > 0 && rets[0].InitAlias != "" {
+										retName := rets[0].InitAlias
+										lv := parser.ParsedLocalVar{
 											ScopeQName: callerQName,
 											Name:       "this." + propName,
-											InitAlias:  rets[0].InitAlias,
+											InitAlias:  retName,
 											Line:       NodeStartLine(node),
-										})
+										}
+										// If the getter lazily initializes the returned var (`router = new Router(...)`), capture that initializer.
+										if initLV, found := e.findLazyInitInBody(body, retName); found {
+											lv.InitAlias = initLV.InitAlias
+											lv.InitCallee = initLV.InitCallee
+											lv.InitReceiver = initLV.InitReceiver
+											lv.IsConstructor = initLV.IsConstructor
+											e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+												ScopeQName:    callerQName,
+												Name:          retName,
+												InitAlias:     initLV.InitAlias,
+												InitCallee:    initLV.InitCallee,
+												InitReceiver:  initLV.InitReceiver,
+												IsConstructor: initLV.IsConstructor,
+												Line:          initLV.Line,
+											})
+										}
+										e.out.LocalVars = append(e.out.LocalVars, lv)
 									}
 								}
 							}

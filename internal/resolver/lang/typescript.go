@@ -680,7 +680,7 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 					}
 				}
 				setFlat(lv.ScopeQName, lv.Name, inferred)
-				promoteTSFieldIfThis(tm, lv, inferred)
+				promoteTSFieldIfThis(tm, lv, inferred, setFlat)
 				resolvedLV[lvIdx] = true
 			}
 		}
@@ -2238,7 +2238,7 @@ func stripTSPromiseWrapper(t string) string {
 	return trimmed
 }
 
-func promoteTSFieldIfThis(tm *resolver.TypeMap, lv parser.ParsedLocalVar, info resolver.TypeInfo) {
+func promoteTSFieldIfThis(tm *resolver.TypeMap, lv parser.ParsedLocalVar, info resolver.TypeInfo, setFlat func(scope, name string, info resolver.TypeInfo)) {
 	if !strings.HasPrefix(lv.Name, "this.") {
 		return
 	}
@@ -2250,14 +2250,21 @@ func promoteTSFieldIfThis(tm *resolver.TypeMap, lv parser.ParsedLocalVar, info r
 		return
 	}
 	attr := strings.TrimPrefix(lv.Name, "this.")
-	tm.Set(clsScope, lv.Name, info)
-	tm.Set(clsScope, attr, info)
+	set := func(scope, name string) {
+		if setFlat != nil {
+			setFlat(scope, name, info)
+		} else {
+			tm.Set(scope, name, info)
+		}
+	}
+	set(clsScope, lv.Name)
+	set(clsScope, attr)
 	tm.SetField(clsScope, attr, info)
-	tm.Set(clsScope, "this."+attr, info)
+	set(clsScope, "this."+attr)
 	if !strings.HasSuffix(clsScope, "::<module>") {
 		modScope := clsScope + "::<module>"
-		tm.Set(modScope, lv.Name, info)
-		tm.Set(modScope, "this."+attr, info)
+		set(modScope, lv.Name)
+		set(modScope, "this."+attr)
 	}
 }
 

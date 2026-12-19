@@ -950,3 +950,11 @@ func TestJSMixinObjectLiteralAndObjectCreate(t *testing.T) {
 	assertResolvedTarget(t, results["app.js"], "b.send", "lib/proto::send")
 	assertResolvedTarget(t, results["app.js"], "c.use", "lib/proto::use")
 }
+
+func TestJSLazyDefinePropertyGetterExternal(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/app.js": "var Router = require('router');\nvar app = exports = module.exports = {};\napp.init = function init() {\n  var router = null;\n  Object.defineProperty(this, 'router', {\n    get: function getrouter() {\n      if (router === null) {\n        router = new Router();\n      }\n      return router;\n    }\n  });\n};\napp.use = function use(fn) { this.init(); var router = this.router; router.use(fn); };\napp.handle = function handle() { this.router.handle(); };\n",
+	})
+	assertExternalCall(t, results["lib/app.js"], "router.use")
+	assertExternalCall(t, results["lib/app.js"], "this.router.handle")
+}
