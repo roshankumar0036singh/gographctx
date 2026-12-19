@@ -1069,3 +1069,23 @@ func TestJSMochaDoneCallbackAndShadowingGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestJSHttpMiddlewareNextAndGuard(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "exports.use = function use(fn) {};\n",
+		"lib/request.js":     "exports.get = function get(k) {};\n",
+		"lib/response.js":    "exports.send = function send(body) {};\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/mw.js":         "var express = require('../lib/express');\nfunction run() { var app = express(); app.use(function(req, res, next) { next(); }); app.use(function(err, req, res, next) { next(err); }); }\nfunction helper(a, b, next) { next(); }\n",
+	})
+	assertExternalCall(t, results["test/mw.js"], "next")
+	unresolvedCount := 0
+	for _, u := range results["test/mw.js"].Unresolved {
+		if u.CalleeExpr == "next" && u.Status == graph.CallStatusUnresolved {
+			unresolvedCount++
+		}
+	}
+	if unresolvedCount != 1 {
+		t.Fatalf("expected plain helper's next() to remain unresolved (1 site), got %d", unresolvedCount)
+	}
+}

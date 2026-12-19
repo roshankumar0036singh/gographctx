@@ -3903,6 +3903,9 @@ func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, meth
 	if pIdx == 1 && (paramName == "res" || paramName == "response") {
 		return resolver.TypeInfo{Name: "mod:" + resPkg, Package: resPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
 	}
+	if (pIdx == 2 || pIdx == 3) && paramName == "next" {
+		return resolver.TypeInfo{Name: "external:http-middleware-next", Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+	}
 	return resolver.TypeInfo{}, false
 }
 
