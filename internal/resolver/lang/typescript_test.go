@@ -993,3 +993,15 @@ func TestJSHttpMiddlewareCallbackReqResAndNodeProto(t *testing.T) {
 	assertResolvedTarget(t, results["app.js"], "res.send", "lib/response::send")
 	assertExternalCall(t, results["app.js"], "res.end")
 }
+
+func TestJSExternalReturnPropagationFromThisAndLocal(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "var http = require('node:http');\nvar Router = require('router');\nvar app = exports = module.exports = {};\napp.init = function init() {\n  var router = null;\n  Object.defineProperty(this, 'router', {\n    get: function getrouter() {\n      if (router === null) {\n        router = new Router();\n      }\n      return router;\n    }\n  });\n};\napp.route = function route(path) { return this.router.route(path); };\napp.listen = function listen() { var server = http.createServer(this); return server.listen.apply(server, arguments); };\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"test/app.js":        "var express = require('../lib/express');\nfunction run() { var app = express(); var route = app.route('/foo'); route.all(); var srv = app.listen(0); srv.close(); }\n",
+	})
+	assertResolvedTarget(t, results["test/app.js"], "app.route", "lib/application::route")
+	assertResolvedTarget(t, results["test/app.js"], "app.listen", "lib/application::listen")
+	assertExternalCall(t, results["test/app.js"], "route.all")
+	assertExternalCall(t, results["test/app.js"], "srv.close")
+}

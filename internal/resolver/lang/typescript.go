@@ -542,7 +542,14 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 							recvBindings = resolveTSBindingsForFile(rc, rpf, fileBindingsCache)
 						}
 					}
-					if n, _, okMeth := resolveTSMethodOnHierarchyWithCache(rc, recvPkg, resolver.StripTypeDecorations(recvInfo.Name), lv.InitCallee, localClassesByName, recvBindings, modScope, fileBindingsCache); okMeth {
+					if strings.HasPrefix(recvInfo.Name, "mod:") {
+						modTarget := strings.TrimPrefix(recvInfo.Name, "mod:")
+						if n, hitMod, okSym := resolveTSSymbolOrReexport(rc, modTarget, "", lv.InitCallee, make(map[string]struct{}), 0); okSym && !n.UID.IsZero() {
+							target = n
+							modPkg = hitMod
+							foundTarget = true
+						}
+					} else if n, _, okMeth := resolveTSMethodOnHierarchyWithCache(rc, recvPkg, resolver.StripTypeDecorations(recvInfo.Name), lv.InitCallee, localClassesByName, recvBindings, modScope, fileBindingsCache); okMeth {
 						target = n
 						modPkg = PackageScopePrefix(n.QName)
 						foundTarget = true
@@ -1640,6 +1647,10 @@ func inferTSTargetReturnOrClassWithCache(rc *resolver.ResolutionContext, target 
 	if strings.HasPrefix(rawRet, "mod:") {
 		modTarget := strings.TrimPrefix(rawRet, "mod:")
 		return graph.Node{Name: rawRet, QName: modTarget, Kind: graph.KindModule}, modTarget, true
+	}
+	if strings.HasPrefix(rawRet, "external:") {
+		extTarget := strings.TrimPrefix(rawRet, "external:")
+		return graph.Node{Name: rawRet, QName: extTarget, Kind: graph.KindExternal}, extTarget, true
 	}
 	ret := stripTSPromiseWrapper(resolver.StripTypeDecorations(rawRet))
 	if ret != "" {
