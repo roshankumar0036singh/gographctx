@@ -980,3 +980,16 @@ func TestJSExternalMemberReexportAlias(t *testing.T) {
 	assertExternalCall(t, results["test/route.js"], "route.all")
 	assertExternalCall(t, results["test/route.js"], "route.dispatch")
 }
+
+func TestJSHttpMiddlewareCallbackReqResAndNodeProto(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "exports.use = function use(fn) {};\n",
+		"lib/request.js":     "var http = require('node:http');\nvar req = module.exports = Object.create(http.IncomingMessage.prototype);\nreq.is = function is(types) {};\n",
+		"lib/response.js":    "var http = require('node:http');\nvar res = module.exports = Object.create(http.ServerResponse.prototype);\nres.send = function send(body) { return this; };\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nexports = module.exports = createApp;\n",
+		"app.js":             "var express = require('./lib/express');\nvar app = express();\napp.use(function (req, res) { req.is('json'); res.send('ok'); res.end(); });\n",
+	})
+	assertResolvedTarget(t, results["app.js"], "req.is", "lib/request::is")
+	assertResolvedTarget(t, results["app.js"], "res.send", "lib/response::send")
+	assertExternalCall(t, results["app.js"], "res.end")
+}

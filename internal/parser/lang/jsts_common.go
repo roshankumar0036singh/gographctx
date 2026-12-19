@@ -1834,9 +1834,7 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 			e.collectJSTSTypeRefs(ta, callerQName)
 		}
 		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
-			if e.cfg.supportsTypes {
-				e.recordTSCallbackArgParams(node, args, callerQName)
-			}
+			e.recordTSCallbackArgParams(node, args, callerQName)
 			e.walkJSTSBody(args, callerQName, false, false)
 		}
 		return

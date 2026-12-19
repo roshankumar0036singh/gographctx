@@ -1019,6 +1019,25 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if target, hitMod, okSym := resolveTSSymbolOrReexport(rc, modTarget, "", call.CalleeName, make(map[string]struct{}), 0); okSym {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "module-object receiver: "+modTarget+"."+call.CalleeName, hitMod), nil
 			}
+			if isJSNodeProtoMethod(call.CalleeName) {
+				if modPF := lookupTSFileByPathOrPkg(rc, modTarget, ""); modPF != nil {
+					modBindings := resolveTSBindingsForFile(rc, modPF, fileBindingsCache)
+					if hasExternalProtoInherit(modPF, modBindings) {
+						return nil, &resolver.UnresolvedCall{
+							CallerUID:   callerUID,
+							CallerQName: call.CallerQName,
+							File:        file.Path,
+							Line:        call.Line,
+							Column:      uint16(call.Col),
+							CalleeExpr:  recv + "." + call.CalleeName,
+							LookupKey:   resolver.BuildLookupKey(modTarget, modTarget, call.CalleeName),
+							Status:      graph.CallStatusExternal,
+							Tier:        resolver.TierUnresolved,
+							Reason:      "external prototype method on module " + modTarget + ": " + call.CalleeName,
+						}
+					}
+				}
+			}
 		}
 		typeName := stripTSPromiseWrapper(resolver.StripTypeDecorations(recvType.Name))
 		if strings.HasPrefix(recvType.Name, "external:") || IsBuiltinOrExternalReceiver("typescript", typeName) || isTSBuiltinType(typeName) {
@@ -3761,6 +3780,9 @@ func inferTSCallbackArgParamType(
 		targetFn = t
 		found = true
 	} else if recvInfo, okRecv := lookupTSReceiverType(rc, file, realScope, "", lv.InitReceiver, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); okRecv {
+		if info, okMW := inferHTTPMiddlewareParamType(rc, recvInfo.Name, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+			return info, true
+		}
 		recvPkg := pkgOrDefault(recvInfo.Package, modScope)
 		recvType := stripTSPromiseWrapper(resolver.StripTypeDecorations(recvInfo.Name))
 		if m, _, okM := resolveTSMethodOnHierarchyWithCache(rc, recvPkg, recvType, lv.InitCallee, localClassesByName, bindings, modScope, cache); okM {
@@ -3773,6 +3795,11 @@ func inferTSCallbackArgParamType(
 	}
 	cbTypeExpr := strings.TrimSpace(targetFn.Params[argIdx].Type)
 	if cbTypeExpr == "" {
+		if modTarget := PackageScopePrefix(targetFn.QName); modTarget != "" {
+			if info, okMW := inferHTTPMiddlewareParamType(rc, "mod:"+modTarget, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+				return info, true
+			}
+		}
 		return resolver.TypeInfo{}, false
 	}
 	fnPkg := pkgOrDefault(PackageScopePrefix(targetFn.QName), modScope)
@@ -3790,6 +3817,37 @@ func inferTSCallbackArgParamType(
 		}
 	}
 	return resolveTSCallbackParamAtIndex(rc, cbTypeExpr, pIdx, fnPkg, fnBindings, lv.Line, cache)
+}
+
+func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, method string, pIdx int, paramName string, line uint32) (resolver.TypeInfo, bool) {
+	if !strings.HasPrefix(recvName, "mod:") || !isHTTPMiddlewareMethod(method) {
+		return resolver.TypeInfo{}, false
+	}
+	modTarget := strings.TrimPrefix(recvName, "mod:")
+	dir := path.Dir(modTarget)
+	if dir == "." {
+		dir = ""
+	}
+	reqPkg := path.Join(dir, "request")
+	resPkg := path.Join(dir, "response")
+	if lookupTSFileByPathOrPkg(rc, reqPkg, "") == nil || lookupTSFileByPathOrPkg(rc, resPkg, "") == nil {
+		return resolver.TypeInfo{}, false
+	}
+	if pIdx == 0 && (paramName == "req" || paramName == "request") {
+		return resolver.TypeInfo{Name: "mod:" + reqPkg, Package: reqPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+	}
+	if pIdx == 1 && (paramName == "res" || paramName == "response") {
+		return resolver.TypeInfo{Name: "mod:" + resPkg, Package: resPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+	}
+	return resolver.TypeInfo{}, false
+}
+
+func isHTTPMiddlewareMethod(name string) bool {
+	switch name {
+	case "use", "all", "param", "get", "post", "put", "delete", "patch", "head", "options":
+		return true
+	}
+	return false
 }
 
 func lookupTSTargetFirstTypeParam(rc *resolver.ResolutionContext, targetFn graph.Node) string {
