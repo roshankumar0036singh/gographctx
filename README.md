@@ -42,9 +42,7 @@
 
 ## Short Interactive Demo
 
-<p align="center">
-  <video src="docs/assets/gographctx-demo.mp4" controls muted autoplay loop playsinline width="100%"><a href="docs/assets/gographctx-demo.mp4">Watch GoGraphCtx Demo (MP4)</a></video>
-</p>
+https://github.com/user-attachments/assets/1860bab0-2dd6-4f5e-a454-feb57255c113
 
 <details>
 <summary><strong>View Architecture &amp; Comparison Visual</strong></summary>
