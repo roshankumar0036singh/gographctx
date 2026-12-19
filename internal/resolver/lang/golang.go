@@ -666,7 +666,7 @@ func (r *GoResolver) resolveOneCall(
 	// Tier 3: Qualified import package call (e.g. store.NewClient(), fmt.Println())
 	// Respect lexical shadowing: if Call.ReceiverName resolves as a local variable/param/field,
 	// route through Tier 4 receiver inference rather than treating it as an imported package.
-	_, recvShadowedLocally := lookupGoReceiverType(call.CallerQName, call.ReceiverName, types, localClassByName, rc)
+	_, recvShadowedLocally := lookupGoReceiverType(call.CallerQName, call.ReceiverName, types, localClassByName, rc, nil, file.Package)
 	if !recvShadowedLocally {
 		if imp, ok := impByAlias[call.ReceiverName]; ok {
 			if imp.IsExternal {
@@ -701,7 +701,7 @@ func (r *GoResolver) resolveOneCall(
 	}
 
 	// Tier 4: Receiver type inferred (client.Save(), s.repo.Save(), ord.Clone())
-	if recvType, ok := lookupGoReceiverType(call.CallerQName, call.ReceiverName, types, localClassByName, rc); ok {
+	if recvType, ok := lookupGoReceiverType(call.CallerQName, call.ReceiverName, types, localClassByName, rc, impByAlias, file.Package); ok {
 		targetPkg, targetType := splitGoTypePackage(recvType, fileScope, file.Package, impByAlias)
 		if targetPkg != "" && isExternalGoPkg(targetPkg, impByAlias) {
 			return nil, &resolver.UnresolvedCall{
@@ -827,6 +827,8 @@ func lookupGoReceiverType(
 	types map[string]resolver.TypeInfo,
 	localClassByName map[string]parser.ParsedClass,
 	rc *resolver.ResolutionContext,
+	impByAlias map[string]resolver.ResolvedImport,
+	currentFilePkg string,
 ) (resolver.TypeInfo, bool) {
 	if info, ok := LookupScopedReceiverType(rc, callerQName, "", expr, types, nil); ok {
 		return info, true
@@ -835,14 +837,39 @@ func lookupGoReceiverType(
 	if len(parts) < 2 {
 		return resolver.TypeInfo{}, false
 	}
+	startIdx := 1
 	cur, ok := resolver.LookupFlat(types, callerQName, strings.TrimSpace(parts[0]))
+	if !ok && impByAlias != nil && rc != nil && rc.View != nil {
+		if imp, isImp := impByAlias[strings.TrimSpace(parts[0])]; isImp && !imp.IsExternal && imp.TargetPackage != "" {
+			varName := strings.TrimSpace(parts[1])
+			for _, n := range rc.View.GetByQName(imp.TargetPackage + "::" + varName) {
+				if n.Kind == graph.KindVariable && n.Type != "" {
+					cur = resolver.TypeInfo{
+						Name:    resolver.StripTypeDecorations(n.Type),
+						Package: imp.TargetPackage,
+					}
+					ok = true
+					startIdx = 2
+					break
+				}
+			}
+		}
+	}
 	if !ok {
 		return resolver.TypeInfo{}, false
 	}
-	for _, field := range parts[1:] {
+	for _, field := range parts[startIdx:] {
 		fieldName := strings.TrimSpace(field)
 		if fieldName == "" {
 			return resolver.TypeInfo{}, false
+		}
+		if cur.QName == "" && strings.Contains(cur.Name, ".") && impByAlias != nil {
+			pkg, tName := splitGoTypePackage(cur, cur.Package, currentFilePkg, impByAlias)
+			if pkg != "" && tName != "" {
+				cur.Package = pkg
+				cur.Name = tName
+				cur.QName = pkg + "::" + tName
+			}
 		}
 		if cls, found := localClassByName[resolver.StripTypeDecorations(cur.Name)]; found {
 			if next, matched := lookupFieldOnParsedClass(cls, fieldName, cur.Package); matched {

@@ -108,3 +108,85 @@ func TestGoQualifiedFactoryReturnTypes(t *testing.T) {
 		}
 	})
 }
+
+func TestGoEmbeddedSelectorAndPackageVarChain(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.test/gin\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{Path: "codec/codec.go", Source: []byte("package codec\ntype API interface { Marshal(v any) }\nvar Default API\n")},
+		{Path: "web/engine.go", Source: []byte("package web\ntype RouterGroup struct{}\nfunc (RouterGroup) Use() {}\ntype Other struct{}\nfunc (Other) Keep() {}\ntype Engine struct { RouterGroup }\n")},
+		{Path: "cmd/app/main.go", Source: []byte(`package main
+import (
+  "example.test/gin/codec"
+  "example.test/gin/web"
+)
+type Shadow struct{}
+func (Shadow) Marshal(v any) {}
+type FakeCodec struct{ Default Shadow }
+func Run(e *web.Engine) {
+  e.RouterGroup.Use()
+  codec.Default.Marshal(nil)
+  u := web.Other{}
+  u.Use()
+}
+func RunShadowed() {
+  codec := FakeCodec{}
+  codec.Default.Marshal(nil)
+}
+`)},
+	})
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse: %v %v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex, RepoRoot: repo}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			if pf.Path != "cmd/app/main.go" {
+				continue
+			}
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := map[uint32]string{10: "web::RouterGroup::Use", 11: "codec::API::Marshal", 17: "cmd/app::Shadow::Marshal"}
+			for _, call := range fr.Resolved {
+				if call.Line == 13 {
+					t.Errorf("negative: u.Use() on unrelated web.Other unexpectedly resolved to %+v", call)
+				}
+				if target, ok := want[call.Line]; ok {
+					if call.TargetQName != target || call.EdgeKind != graph.EdgeCalls {
+						t.Errorf("line %d want %s, got %+v", call.Line, target, call)
+					}
+					delete(want, call.Line)
+				}
+			}
+			if len(want) > 0 {
+				t.Errorf("missing %+v; resolved=%+v unresolved=%+v", want, fr.Resolved, fr.Unresolved)
+			}
+		}
+	})
+}

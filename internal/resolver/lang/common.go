@@ -1234,6 +1234,12 @@ func lookupFieldOnParsedClass(cls parser.ParsedClass, fieldName, fallbackPkg str
 			return resolver.TypeInfo{Name: resolver.StripTypeDecorations(f.Type), Package: fallbackPkg}, true
 		}
 	}
+	for _, b := range cls.Bases {
+		baseClean := resolver.StripTypeDecorations(b)
+		if baseClean == fieldName || strings.HasSuffix(baseClean, "."+fieldName) {
+			return resolver.TypeInfo{Name: baseClean, Package: fallbackPkg}, true
+		}
+	}
 	return resolver.TypeInfo{}, false
 }
 
