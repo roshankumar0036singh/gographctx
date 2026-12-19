@@ -39,9 +39,7 @@
 
 ## 交互式终端演示
 
-<p align="center">
-  <video src="docs/assets/gographctx-demo.mp4" controls muted autoplay loop playsinline width="100%"><a href="docs/assets/gographctx-demo.mp4">观看 GoGraphCtx 终端演示 (MP4)</a></video>
-</p>
+https://github.com/user-attachments/assets/1860bab0-2dd6-4f5e-a454-feb57255c113
 
 <details>
 <summary><strong>查看架构与性能对比图解</strong></summary>
