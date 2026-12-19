@@ -3,9 +3,11 @@ package lang
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -475,10 +477,10 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 				resolvedLV[lvIdx] = true
 				continue
 			}
-			if strings.HasSuffix(lv.ScopeQName, "::<cb>") {
+			if realScope, sl, sc, el, ec, isCB := parseCBScopeSpan(lv.ScopeQName); isCB {
 				if cbInfo, ok := inferTSCallbackArgParamType(rc, file, lv, flatTypes, modScope, bindings, localClassesByName, localClassesByQName, fileBindingsCache); ok {
-					realScope := strings.TrimSuffix(lv.ScopeQName, "::<cb>")
-					setFlat(realScope, lv.Name, cbInfo)
+					cbKey := fmt.Sprintf("%s::<cb:%d:%d-%d:%d>", realScope, sl, sc, el, ec)
+					setFlat(cbKey, lv.Name, cbInfo)
 					resolvedLV[lvIdx] = true
 				}
 				continue
@@ -519,7 +521,7 @@ func (r *TypeScriptResolver) InferTypes(ctx context.Context, file *parser.Parsed
 			var hasInferred bool
 
 			switch {
-			case lv.InitCallee != "":
+			case lv.InitCallee != "" && lv.InitAlias == "":
 				var target graph.Node
 				var modPkg string
 				var foundTarget bool
@@ -868,7 +870,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if target, okCtor := resolveTSConstructorOrClass(rc, modScope, cls.Name, localClassesByName, bindings, modScope); okCtor {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local class target: "+target.QName, modScope), nil
 			}
-		} else if call.IsConstructor {
+		} else if call.IsConstructor && !isShadowedByTSParam(file, call.CallerQName, call.CalleeName) {
 			// JS constructor functions (`function User() {}` called via `new User()`).
 			if target, ok := FindSameFileFuncUID(rc, file, call.CallerQName, call.CalleeName, ""); ok {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierLocal, "local constructor function: "+target.QName, modScope), nil
@@ -912,8 +914,9 @@ func (r *TypeScriptResolver) resolveOneCall(
 			}
 		}
 
-		// Local alias bound to an external re-export (`const Router = express.Router`).
-		if info, ok := LookupScopedReceiverType(rc, call.CallerQName, enclosingClass.QName, call.CalleeName, types, localClassesByQName); ok && strings.HasPrefix(info.Name, "external:") {
+		// Local alias bound to an external re-export (`const Router = express.Router`)
+		// or span-scoped callback param (`it('...', function(done) { done(); })`).
+		if info, ok := lookupTSScopedWithCB(rc, call.CallerQName, enclosingClass.QName, call.CalleeName, call.Line, call.Col, types, localClassesByQName); ok && strings.HasPrefix(info.Name, "external:") {
 			extPkg := strings.TrimPrefix(info.Name, "external:")
 			return nil, &resolver.UnresolvedCall{
 				CallerUID:   callerUID,
@@ -965,7 +968,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 	// Tier 1: `this.method()`, `super.method()`, or `self.method()` (where `const self = this`).
 	isSelfAlias := false
 	if recv != "this" && recv != "super" {
-		if info, ok := LookupScopedReceiverType(rc, call.CallerQName, enclosingClass.QName, recv, types, localClassesByQName); ok && info.Name == "self:this" {
+		if info, ok := lookupTSScopedWithCB(rc, call.CallerQName, enclosingClass.QName, recv, call.Line, call.Col, types, localClassesByQName); ok && info.Name == "self:this" {
 			isSelfAlias = true
 		}
 	}
@@ -1037,7 +1040,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 	}
 
 	// Tier 4: Receiver type inferred (`this.repo.save()`, `z.string().min()`, `schema.parse()`, `d.write()`).
-	if recvType, ok := lookupTSReceiverType(rc, file, call.CallerQName, enclosingClass.QName, recv, types, localClassesByName, localClassesByQName, bindings, modScope, fileBindingsCache); ok {
+	if recvType, ok := lookupTSReceiverTypeAt(rc, file, call.CallerQName, enclosingClass.QName, recv, call.Line, call.Col, types, localClassesByName, localClassesByQName, bindings, modScope, fileBindingsCache); ok {
 		if strings.HasPrefix(recvType.Name, "mod:") {
 			modTarget := strings.TrimPrefix(recvType.Name, "mod:")
 			if target, hitMod, okSym := resolveTSSymbolOrReexport(rc, modTarget, "", call.CalleeName, make(map[string]struct{}), 0); okSym {
@@ -1046,7 +1049,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 			if target, okDyn := resolveJSDynamicMethodHandler(rc, modTarget, call.CalleeName); okDyn {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "dynamic HTTP method: "+modTarget+"."+call.CalleeName, modTarget), nil
 			}
-			if target, okExt := resolveJSProtoExtMethodOnMod(rc, file, modTarget, call.CalleeName); okExt {
+			if target, okExt := resolveJSProtoExtMethodOnMod(rc, file, modTarget, call.CalleeName, strings.TrimPrefix(recvType.QName, "app:"), call.CallerQName); okExt {
 				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "file-local proto-ext: "+modTarget+"."+call.CalleeName, modScope), nil
 			}
 			if isJSNodeProtoMethod(call.CalleeName) {
@@ -1329,22 +1332,43 @@ func resolveTSSymbolOrReexport(rc *resolver.ResolutionContext, targetPkg, target
 					}
 				}
 			}
-			if ident != "" {
-				// Flow-insensitive extraction cannot choose between assignments.
-				// Do not fall back to a different export when this target is uncertain.
-				if count != 1 || rc.View == nil {
+			if count > 1 {
+				// Flow-insensitive extraction cannot choose between multiple assignments
+				// (including non-identifier ones like `module.exports = fn; module.exports = {}`).
+				return graph.Node{}, "", false
+			}
+			if count == 1 && ident != "" {
+				if rc.View == nil {
 					return graph.Node{}, "", false
 				}
-				qname := targetPkg + "::" + ident
-				if fn, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); ok {
-					return fn, targetPkg, true
-				}
-				for _, n := range rc.View.GetByQName(qname) {
-					if n.Kind == graph.KindClass {
-						if ctor, ok := resolveTSConstructorOrClass(rc, targetPkg, n.Name, nil, nil, targetPkg); ok {
-							return ctor, targetPkg, true
+				// Follow local variable aliases (e.g. `const alias = impl; module.exports = alias`)
+				// with cycle guard before looking up the target symbol.
+				seenAlias := map[string]bool{ident: true}
+				for step := 0; step < 5; step++ {
+					qname := targetPkg + "::" + ident
+					if fn, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); ok {
+						return fn, targetPkg, true
+					}
+					for _, n := range rc.View.GetByQName(qname) {
+						if n.Kind == graph.KindClass {
+							if ctor, ok := resolveTSConstructorOrClass(rc, targetPkg, n.Name, nil, nil, targetPkg); ok {
+								return ctor, targetPkg, true
+							}
 						}
 					}
+					nextAlias := ""
+					aliasHits := 0
+					for _, lv := range pf.LocalVars {
+						if (lv.ScopeQName == targetPkg+"::<module>" || lv.ScopeQName == "") && lv.Name == ident && lv.InitAlias != "" && lv.InitCallee == "" {
+							nextAlias = lv.InitAlias
+							aliasHits++
+						}
+					}
+					if aliasHits != 1 || seenAlias[nextAlias] {
+						break
+					}
+					seenAlias[nextAlias] = true
+					ident = nextAlias
 				}
 				return graph.Node{}, "", false
 			}
@@ -2309,10 +2333,11 @@ func promoteTSFieldIfThis(tm *resolver.TypeMap, lv parser.ParsedLocalVar, info r
 	}
 	attr := strings.TrimPrefix(lv.Name, "this.")
 	set := func(scope, name string) {
+		tm.Set(scope, name, info)
 		if setFlat != nil {
-			setFlat(scope, name, info)
-		} else {
-			tm.Set(scope, name, info)
+			if accepted, ok := tm.Lookup(scope, name); ok {
+				setFlat(scope, name, accepted)
+			}
 		}
 	}
 	set(clsScope, lv.Name)
@@ -2537,7 +2562,7 @@ func isTSReexportedExternal(rc *resolver.ResolutionContext, targetPkg, targetFil
 		}
 		if len(imp.Names) == 0 && imp.Alias == sym {
 			_, _, isExt, found := resolveTSImportTargetWithMeta(rc, meta, tsCfg, pfDir, imp.Path)
-			if !found || isExt {
+			if isExt || (!found && !imp.IsRelative) {
 				return imp.Path, true
 			}
 			continue
@@ -2549,8 +2574,11 @@ func isTSReexportedExternal(rc *resolver.ResolutionContext, targetPkg, targetFil
 			}
 			if exportedAs == sym {
 				nextFile, nextPkg, isExt, found := resolveTSImportTargetWithMeta(rc, meta, tsCfg, pfDir, imp.Path)
-				if !found || isExt {
+				if isExt || (!found && !imp.IsRelative) {
 					return imp.Path, true
+				}
+				if !found {
+					continue
 				}
 				if extPath, ok := isTSReexportedExternal(rc, nextPkg, nextFile, orig, visited, depth+1); ok {
 					return extPath, true
@@ -3312,12 +3340,22 @@ func lookupTSReceiverType(
 	modScope string,
 	cache map[string]*tsBindings,
 ) (resolver.TypeInfo, bool) {
-	if recv == "this.app" {
-		if appMod, okApp := resolveSiblingAppModule(rc, modScope); okApp {
-			return resolver.TypeInfo{Name: "mod:" + appMod, Package: appMod, Origin: resolver.OriginReturnType, Confidence: 0.90}, true
-		}
-	}
-	if info, ok := LookupScopedReceiverType(rc, callerQName, enclosingClsQName, recv, types, localClassesByQName); ok && info.Name != "" {
+	return lookupTSReceiverTypePos(rc, file, callerQName, enclosingClsQName, recv, 0, 0, types, localClassesByName, localClassesByQName, bindings, modScope, cache)
+}
+
+func lookupTSReceiverTypePos(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	callerQName, enclosingClsQName, recv string,
+	line, col uint32,
+	types map[string]resolver.TypeInfo,
+	localClassesByName map[string]parser.ParsedClass,
+	localClassesByQName map[string]parser.ParsedClass,
+	bindings *tsBindings,
+	modScope string,
+	cache map[string]*tsBindings,
+) (resolver.TypeInfo, bool) {
+	if info, ok := lookupTSScopedWithCB(rc, callerQName, enclosingClsQName, recv, line, col, types, localClassesByQName); ok && info.Name != "" {
 		if info.QName == "" && !strings.HasPrefix(info.Name, "external:") && !strings.HasPrefix(info.Name, "mod:") && !strings.HasPrefix(info.Name, "self:") {
 			base := stripTSPromiseWrapper(resolver.StripTypeDecorations(info.Name))
 			if clsNode, pkg, found := resolveTSSymbolType(rc, bindings, modScope, base); found {
@@ -3327,6 +3365,11 @@ func lookupTSReceiverType(
 			}
 		}
 		return info, true
+	}
+	if recv == "this.app" {
+		if appMod, okApp := resolveSiblingAppModule(rc, modScope); okApp {
+			return resolver.TypeInfo{Name: "mod:" + appMod, Package: appMod, Origin: resolver.OriginReturnType, Confidence: 0.90}, true
+		}
 	}
 
 	parts := splitTSReceiverChain(recv)
@@ -3415,7 +3458,7 @@ func lookupTSReceiverType(
 					cur = resolver.TypeInfo{Name: enclosing.Name, QName: enclosing.QName, Package: pkgOrDefault(PackageScopePrefix(enclosing.QName), modScope)}
 					ok = true
 				}
-			} else if info, found := resolver.LookupFlat(types, callerQName, first); found {
+			} else if info, found := lookupTSScopedWithCB(rc, callerQName, enclosingClsQName, first, line, col, types, localClassesByQName); found {
 				cur = info
 				ok = true
 			} else if enclosingClsQName != "" {
@@ -3508,12 +3551,16 @@ func isTSReturnThisFunc(rc *resolver.ResolutionContext, fnNode graph.Node) bool 
 	}
 	for i := range pf.Functions {
 		if pf.Functions[i].QName == fnNode.QName {
-			for _, re := range pf.Functions[i].ReturnExprs {
-				if re.InitAlias == "this" {
-					return true
+			rets := pf.Functions[i].ReturnExprs
+			if len(rets) == 0 {
+				return false
+			}
+			for _, re := range rets {
+				if re.InitAlias != "this" {
+					return false
 				}
 			}
-			break
+			return true
 		}
 	}
 	return false
@@ -3552,6 +3599,17 @@ func lookupTSFieldOnTypeOrAlias(
 			for _, n := range rc.View.GetByQName(key + "::" + fieldName) {
 				if n.Type != "" {
 					return resolveTSFieldTypeInfo(rc, item[0], n.Type, bindings), true
+				}
+			}
+			if pf := lookupTSFileByPathOrPkg(rc, item[0], ""); pf != nil {
+				for _, cls := range pf.Classes {
+					if cls.Name == item[1] {
+						for _, f := range cls.Fields {
+							if f.Name == fieldName && f.Type != "" {
+								return resolveTSFieldTypeInfo(rc, item[0], f.Type, bindings), true
+							}
+						}
+					}
 				}
 			}
 			itemBindings := bindings
@@ -3804,7 +3862,16 @@ func inferTSCallbackArgParamType(
 	if rc == nil || lv.InitCallee == "" {
 		return resolver.TypeInfo{}, false
 	}
-	realScope := strings.TrimSuffix(lv.ScopeQName, "::<cb>")
+	realScope := lv.ScopeQName
+	if rs, _, _, _, _, isCB := parseCBScopeSpan(lv.ScopeQName); isCB {
+		realScope = rs
+	}
+	cbArity := 0
+	if lv.InitAlias != "" {
+		if n, err := strconv.Atoi(lv.InitAlias); err == nil {
+			cbArity = n
+		}
+	}
 	argIdx := int(lv.ResultIndex / 16)
 	pIdx := int(lv.ResultIndex % 16)
 
@@ -3830,7 +3897,7 @@ func inferTSCallbackArgParamType(
 		targetFn = t
 		found = true
 	} else if recvInfo, okRecv := lookupTSReceiverType(rc, file, realScope, "", lv.InitReceiver, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); okRecv {
-		if info, okMW := inferHTTPMiddlewareParamType(rc, recvInfo.Name, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+		if info, okMW := inferHTTPMiddlewareParamType(rc, recvInfo.Name, lv.InitCallee, lv.InitReceiver, pIdx, cbArity, lv.Name, lv.Line); okMW {
 			return info, true
 		}
 		recvPkg := pkgOrDefault(recvInfo.Package, modScope)
@@ -3843,13 +3910,13 @@ func inferTSCallbackArgParamType(
 	if lv.InitReceiver != "" && isHTTPMiddlewareMethod(lv.InitCallee) {
 		if found {
 			if modTarget := PackageScopePrefix(targetFn.QName); modTarget != "" {
-				if info, okMW := inferHTTPMiddlewareParamType(rc, "mod:"+modTarget, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+				if info, okMW := inferHTTPMiddlewareParamType(rc, "mod:"+modTarget, lv.InitCallee, lv.InitReceiver, pIdx, cbArity, lv.Name, lv.Line); okMW {
 					return info, true
 				}
 			}
 		}
-		if appMod, okRoute := resolveRouteChainAppModule(rc, file, realScope, lv.InitReceiver, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); okRoute {
-			if info, okMW := inferHTTPMiddlewareParamType(rc, appMod, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+		if appMod, appRoot, okRoute := resolveRouteChainAppModule(rc, file, realScope, lv.InitReceiver, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); okRoute {
+			if info, okMW := inferHTTPMiddlewareParamType(rc, appMod, lv.InitCallee, appRoot, pIdx, cbArity, lv.Name, lv.Line); okMW {
 				return info, true
 			}
 		}
@@ -3860,7 +3927,7 @@ func inferTSCallbackArgParamType(
 	cbTypeExpr := strings.TrimSpace(targetFn.Params[argIdx].Type)
 	if cbTypeExpr == "" {
 		if modTarget := PackageScopePrefix(targetFn.QName); modTarget != "" {
-			if info, okMW := inferHTTPMiddlewareParamType(rc, "mod:"+modTarget, lv.InitCallee, pIdx, lv.Name, lv.Line); okMW {
+			if info, okMW := inferHTTPMiddlewareParamType(rc, "mod:"+modTarget, lv.InitCallee, lv.InitReceiver, pIdx, cbArity, lv.Name, lv.Line); okMW {
 				return info, true
 			}
 		}
@@ -3883,7 +3950,7 @@ func inferTSCallbackArgParamType(
 	return resolveTSCallbackParamAtIndex(rc, cbTypeExpr, pIdx, fnPkg, fnBindings, lv.Line, cache)
 }
 
-func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, method string, pIdx int, paramName string, line uint32) (resolver.TypeInfo, bool) {
+func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, method, appRecv string, pIdx, cbArity int, paramName string, line uint32) (resolver.TypeInfo, bool) {
 	if !strings.HasPrefix(recvName, "mod:") || !isHTTPMiddlewareMethod(method) {
 		return resolver.TypeInfo{}, false
 	}
@@ -3897,20 +3964,29 @@ func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, meth
 	if lookupTSFileByPathOrPkg(rc, reqPkg, "") == nil || lookupTSFileByPathOrPkg(rc, resPkg, "") == nil {
 		return resolver.TypeInfo{}, false
 	}
-	if pIdx == 0 && (paramName == "req" || paramName == "request") {
-		return resolver.TypeInfo{Name: "mod:" + reqPkg, Package: reqPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+	appTag := ""
+	if appRecv != "" && !strings.ContainsAny(appRecv, ".()") {
+		appTag = "app:" + appRecv
 	}
-	if pIdx == 1 && (paramName == "res" || paramName == "response") {
-		return resolver.TypeInfo{Name: "mod:" + resPkg, Package: resPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+	// Error middleware uses `(err, req, res, next)` (4 args).
+	reqIdx, resIdx := 0, 1
+	if cbArity == 4 {
+		reqIdx, resIdx = 1, 2
 	}
-	if (pIdx == 2 || pIdx == 3) && paramName == "next" {
+	if pIdx == reqIdx && (paramName == "req" || paramName == "request") {
+		return resolver.TypeInfo{Name: "mod:" + reqPkg, QName: appTag, Package: reqPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+	}
+	if pIdx == resIdx && (paramName == "res" || paramName == "response") {
+		return resolver.TypeInfo{Name: "mod:" + resPkg, QName: appTag, Package: resPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+	}
+	if ((cbArity == 4 && pIdx == 3) || (cbArity != 4 && pIdx == 2) || (cbArity == 0 && (pIdx == 2 || pIdx == 3))) && paramName == "next" {
 		return resolver.TypeInfo{Name: "external:http-middleware-next", Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
 	}
 	return resolver.TypeInfo{}, false
 }
 
-// resolveRouteChainAppModule recovers `mod:<dir>/application` from chained calls like
-// `app.route('/foo').all(fn)` or a local `var r = app.route('/foo')`.
+// resolveRouteChainAppModule recovers `mod:<dir>/application` and its root app variable name
+// from chained calls like `app.route('/foo').all(fn)` or a local `var r = app.route('/foo')`.
 func resolveRouteChainAppModule(
 	rc *resolver.ResolutionContext,
 	file *parser.ParsedFile,
@@ -3921,30 +3997,31 @@ func resolveRouteChainAppModule(
 	bindings *tsBindings,
 	modScope string,
 	cache map[string]*tsBindings,
-) (string, bool) {
+) (string, string, bool) {
 	parts := splitTSReceiverChain(recv)
 	if len(parts) >= 2 && strings.HasPrefix(strings.TrimSpace(parts[1]), "route(") {
 		for _, seg := range parts[2:] {
 			s := strings.TrimSpace(seg)
 			paren := strings.IndexByte(s, '(')
 			if paren <= 0 || !isHTTPMiddlewareMethod(s[:paren]) {
-				return "", false
+				return "", "", false
 			}
 		}
-		if rootInfo, ok := lookupTSReceiverType(rc, file, realScope, "", strings.TrimSpace(parts[0]), flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); ok && strings.HasPrefix(rootInfo.Name, "mod:") {
-			return rootInfo.Name, true
+		rootName := strings.TrimSpace(parts[0])
+		if rootInfo, ok := lookupTSReceiverType(rc, file, realScope, "", rootName, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); ok && strings.HasPrefix(rootInfo.Name, "mod:") {
+			return rootInfo.Name, rootName, true
 		}
 	}
 	if file != nil && !strings.Contains(recv, ".") && !strings.Contains(recv, "(") {
 		for _, lv := range file.LocalVars {
 			if (lv.ScopeQName == realScope || lv.ScopeQName == "") && lv.Name == recv && lv.InitCallee == "route" && lv.InitReceiver != "" {
 				if rootInfo, ok := lookupTSReceiverType(rc, file, realScope, "", lv.InitReceiver, flatTypes, localClassesByName, localClassesByQName, bindings, modScope, cache); ok && strings.HasPrefix(rootInfo.Name, "mod:") {
-					return rootInfo.Name, true
+					return rootInfo.Name, lv.InitReceiver, true
 				}
 			}
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 func resolveSiblingAppModule(rc *resolver.ResolutionContext, modScope string) (string, bool) {
@@ -3967,19 +4044,209 @@ func resolveSiblingAppModule(rc *resolver.ResolutionContext, modScope string) (s
 }
 
 func resolveJSDynamicMethodHandler(rc *resolver.ResolutionContext, modTarget, callee string) (graph.Node, bool) {
-	if rc == nil || rc.View == nil || modTarget == "" || !isJSStandardHTTPMethod(callee) {
+	if rc == nil || rc.View == nil || modTarget == "" || callee == "" {
 		return graph.Node{}, false
 	}
 	for _, n := range rc.View.GetByQName(modTarget + "::[method]") {
-		if n.Kind == graph.KindFunction {
-			for _, d := range n.Decorators {
-				if d == "js:dynamic-method" {
-					return n, true
+		if n.Kind != graph.KindFunction {
+			continue
+		}
+		isDyn := false
+		hasExplicitVerbs := false
+		verbMatched := false
+		sourceVar := ""
+		for _, d := range n.Decorators {
+			switch {
+			case d == "js:dynamic-method":
+				isDyn = true
+			case strings.HasPrefix(d, "js:dynamic-verb:"):
+				hasExplicitVerbs = true
+				if strings.TrimPrefix(d, "js:dynamic-verb:") == callee {
+					verbMatched = true
+				}
+			case strings.HasPrefix(d, "js:dynamic-source-var:"):
+				sourceVar = strings.TrimPrefix(d, "js:dynamic-source-var:")
+			}
+		}
+		if !isDyn {
+			continue
+		}
+		if hasExplicitVerbs {
+			if verbMatched {
+				return n, true
+			}
+			continue
+		}
+		if sourceVar != "" && isJSStandardHTTPMethod(callee) && isNodeHTTPMethodsVar(rc, modTarget, sourceVar, 0) {
+			return n, true
+		}
+	}
+	return graph.Node{}, false
+}
+
+func isNodeHTTPMethodsVar(rc *resolver.ResolutionContext, modTarget, varName string, depth int) bool {
+	if rc == nil || depth > 3 || modTarget == "" || varName == "" {
+		return false
+	}
+	pf := lookupTSFileByPathOrPkg(rc, modTarget, "")
+	if pf == nil {
+		return false
+	}
+	dir := path.Dir(strings.ReplaceAll(pf.Path, "\\", "/"))
+	if dir == "." {
+		dir = ""
+	}
+	for _, imp := range pf.Imports {
+		if imp.Exported {
+			continue
+		}
+		matches := imp.Alias == varName
+		origName := varName
+		if !matches {
+			for _, nm := range imp.Names {
+				bound := nm
+				if imp.Alias != "" && len(imp.Names) == 1 {
+					bound = imp.Alias
+				}
+				if bound == varName {
+					matches = true
+					origName = nm
+					break
+				}
+			}
+		}
+		if !matches {
+			continue
+		}
+		if (imp.Path == "node:http" || imp.Path == "http") && origName == "METHODS" {
+			return true
+		}
+		if imp.IsRelative {
+			next := strings.TrimPrefix(path.Clean(path.Join(dir, imp.Path)), "./")
+			nextMod := strings.TrimSuffix(next, path.Ext(next))
+			if nextPF := lookupTSFileByPathOrPkg(rc, nextMod, ""); nextPF != nil {
+				for _, nimp := range nextPF.Imports {
+					if nimp.Path == "node:http" || nimp.Path == "http" {
+						for _, nm := range nimp.Names {
+							if nm == "METHODS" {
+								return true
+							}
+						}
+					}
 				}
 			}
 		}
 	}
-	return graph.Node{}, false
+	return false
+}
+
+func parseCBScopeSpan(scopeQName string) (realScope string, sl, sc, el, ec uint32, ok bool) {
+	idx := strings.LastIndex(scopeQName, "::<cb:")
+	if idx < 0 || !strings.HasSuffix(scopeQName, ">") {
+		return "", 0, 0, 0, 0, false
+	}
+	span := scopeQName[idx+len("::<cb:") : len(scopeQName)-1]
+	parts := strings.SplitN(span, "-", 2)
+	if len(parts) != 2 {
+		return "", 0, 0, 0, 0, false
+	}
+	sParts := strings.SplitN(parts[0], ":", 2)
+	eParts := strings.SplitN(parts[1], ":", 2)
+	if len(sParts) != 2 || len(eParts) != 2 {
+		return "", 0, 0, 0, 0, false
+	}
+	sL, err1 := strconv.ParseUint(sParts[0], 10, 32)
+	sC, err2 := strconv.ParseUint(sParts[1], 10, 32)
+	eL, err3 := strconv.ParseUint(eParts[0], 10, 32)
+	eC, err4 := strconv.ParseUint(eParts[1], 10, 32)
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+		return "", 0, 0, 0, 0, false
+	}
+	return scopeQName[:idx], uint32(sL), uint32(sC), uint32(eL), uint32(eC), true
+}
+
+func lookupTSScopedWithCB(
+	rc *resolver.ResolutionContext,
+	callerQName, enclosingClsQName, name string,
+	line, col uint32,
+	types map[string]resolver.TypeInfo,
+	localClassesByQName map[string]parser.ParsedClass,
+) (resolver.TypeInfo, bool) {
+	if line > 0 && callerQName != "" && len(types) > 0 {
+		prefix := callerQName + "::<cb:"
+		suffix := ">::" + name
+		var best resolver.TypeInfo
+		var bestLineSpan uint32 = ^uint32(0)
+		var bestColSpan uint32 = ^uint32(0)
+		found := false
+		for k, info := range types {
+			if !strings.HasPrefix(k, prefix) || !strings.HasSuffix(k, suffix) {
+				continue
+			}
+			cbScope := strings.TrimSuffix(k, "::"+name)
+			_, sl, sc, el, ec, ok := parseCBScopeSpan(cbScope)
+			if !ok {
+				continue
+			}
+			if line < sl || line > el {
+				continue
+			}
+			if line == sl && col < sc {
+				continue
+			}
+			if line == el && ec > 0 && col > ec {
+				continue
+			}
+			lSpan := el - sl
+			cSpan := uint32(0)
+			if lSpan == 0 && ec >= sc {
+				cSpan = ec - sc
+			}
+			if !found || lSpan < bestLineSpan || (lSpan == bestLineSpan && cSpan < bestColSpan) {
+				best = info
+				bestLineSpan = lSpan
+				bestColSpan = cSpan
+				found = true
+			}
+		}
+		if found {
+			return best, true
+		}
+	}
+	return LookupScopedReceiverType(rc, callerQName, enclosingClsQName, name, types, localClassesByQName)
+}
+
+func lookupTSReceiverTypeAt(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	callerQName, enclosingClsQName, recv string,
+	line, col uint32,
+	types map[string]resolver.TypeInfo,
+	localClassesByName map[string]parser.ParsedClass,
+	localClassesByQName map[string]parser.ParsedClass,
+	bindings *tsBindings,
+	modScope string,
+	cache map[string]*tsBindings,
+) (resolver.TypeInfo, bool) {
+	return lookupTSReceiverTypePos(rc, file, callerQName, enclosingClsQName, recv, line, col, types, localClassesByName, localClassesByQName, bindings, modScope, cache)
+}
+
+func isShadowedByTSParam(file *parser.ParsedFile, callerQName, name string) bool {
+	if file == nil || callerQName == "" || name == "" {
+		return false
+	}
+	for _, fn := range file.Functions {
+		if fn.QName != callerQName {
+			continue
+		}
+		for _, p := range fn.Params {
+			if p.Name == name {
+				return true
+			}
+		}
+		break
+	}
+	return false
 }
 
 func resolveJSProtoExtThisModule(rc *resolver.ResolutionContext, file *parser.ParsedFile, callerQName string, types map[string]resolver.TypeInfo, modScope string) (string, bool) {
@@ -4024,7 +4291,7 @@ func resolveJSProtoExtThisModule(rc *resolver.ResolutionContext, file *parser.Pa
 	return "", false
 }
 
-func resolveJSProtoExtMethodOnMod(rc *resolver.ResolutionContext, file *parser.ParsedFile, modTarget, callee string) (graph.Node, bool) {
+func resolveJSProtoExtMethodOnMod(rc *resolver.ResolutionContext, file *parser.ParsedFile, modTarget, callee, recvApp, callerQName string) (graph.Node, bool) {
 	if rc == nil || rc.View == nil || file == nil || callee == "" {
 		return graph.Node{}, false
 	}
@@ -4038,18 +4305,32 @@ func resolveJSProtoExtMethodOnMod(rc *resolver.ResolutionContext, file *parser.P
 		}
 		isProtoExt := false
 		matchesKind := false
+		extApp := ""
+		extScope := ""
 		for _, d := range fn.Decorators {
-			if d == "js:proto-ext" {
+			switch {
+			case d == "js:proto-ext":
 				isProtoExt = true
-			} else if d == "js:proto-ext-kind:"+kind {
+			case d == "js:proto-ext-kind:"+kind:
 				matchesKind = true
+			case strings.HasPrefix(d, "js:proto-ext-app:"):
+				extApp = strings.TrimPrefix(d, "js:proto-ext-app:")
+			case strings.HasPrefix(d, "js:proto-ext-scope:"):
+				extScope = strings.TrimPrefix(d, "js:proto-ext-scope:")
 			}
 		}
-		if isProtoExt && matchesKind {
-			for _, n := range rc.View.GetByQName(fn.QName) {
-				if n.Kind == graph.KindFunction {
-					return n, true
-				}
+		if !isProtoExt || !matchesKind {
+			continue
+		}
+		if recvApp != "" && extApp != "" && recvApp != extApp {
+			continue
+		}
+		if callerQName != "" && extScope != "" && callerQName != extScope {
+			continue
+		}
+		for _, n := range rc.View.GetByQName(fn.QName) {
+			if n.Kind == graph.KindFunction {
+				return n, true
 			}
 		}
 	}

@@ -321,6 +321,15 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 	imports, err := r.ResolveImports(ctx, file, rc)
 	if err == nil {
 		impByAlias := indexGoImportsByAlias(imports)
+		paramsByFn := make(map[string]map[string]bool, len(file.Functions))
+		for _, fn := range file.Functions {
+			pm := make(map[string]bool, len(fn.Params))
+			for _, p := range fn.Params {
+				pm[p.Name] = true
+			}
+			paramsByFn[fn.QName] = pm
+		}
+		updatedVars := make(map[string]bool)
 		for _, lv := range file.LocalVars {
 			if lv.ExplicitType != "" || lv.InitReceiver == "" || lv.InitCallee == "" {
 				continue
@@ -331,13 +340,17 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 			}
 			// A qualified factory's declared return type is stronger evidence than
 			// the generic name-based inference. Do not treat a shadowed import
-			// alias as a package call.
-			if _, shadowed := tm.Lookup(lv.ScopeQName, lv.InitReceiver); shadowed {
+			// alias as a package call, while allowing `storage := storage.NewClient()`.
+			if paramsByFn[lv.ScopeQName][lv.InitReceiver] {
+				continue
+			}
+			if shadow, shadowed := tm.Lookup(lv.ScopeQName, lv.InitReceiver); shadowed && !(lv.Name == lv.InitReceiver && shadow.Line == lv.Line) {
 				continue
 			}
 			if info, found := r.qualifiedGoFactoryType(ctx, rc, imp, lv); found {
 				if prev, exists := tm.Lookup(lv.ScopeQName, lv.Name); !exists || prev.Line == lv.Line {
 					tm.Set(lv.ScopeQName, lv.Name, info)
+					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
 					continue
 				}
 			}
@@ -348,6 +361,7 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 						prev.QName = imp.TargetPackage + "::" + resolver.StripTypeDecorations(prev.Name)
 					}
 					tm.Set(lv.ScopeQName, lv.Name, prev)
+					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
 				}
 				continue
 			}
@@ -361,6 +375,34 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 					Confidence: 0.88,
 					Line:       lv.Line,
 				})
+				updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+			}
+		}
+		// Propagate corrected factory/package types through dependent alias assignments (`b := a`).
+		if len(updatedVars) > 0 {
+			for pass := 0; pass < 3; pass++ {
+				changed := false
+				for _, lv := range file.LocalVars {
+					if lv.ExplicitType != "" || lv.InitAlias == "" || lv.InitCallee != "" || lv.InitReceiver != "" {
+						continue
+					}
+					srcKey := lv.ScopeQName + "::" + lv.InitAlias
+					if !updatedVars[srcKey] {
+						continue
+					}
+					if srcInfo, ok := tm.Lookup(lv.ScopeQName, lv.InitAlias); ok {
+						dstKey := lv.ScopeQName + "::" + lv.Name
+						if prev, exists := tm.Lookup(lv.ScopeQName, lv.Name); !exists || prev.QName != srcInfo.QName || prev.Package != srcInfo.Package {
+							srcInfo.Line = lv.Line
+							tm.Set(lv.ScopeQName, lv.Name, srcInfo)
+							updatedVars[dstKey] = true
+							changed = true
+						}
+					}
+				}
+				if !changed {
+					break
+				}
 			}
 		}
 	}
@@ -829,6 +871,9 @@ func splitGoTypePackage(info resolver.TypeInfo, defaultScope, currentFilePkg str
 			return imp.TargetPackage, typeName
 		}
 		return alias, typeName
+	}
+	if pkgPrefix := PackageScopePrefix(info.QName); pkgPrefix != "" && pkgPrefix != currentFilePkg && info.QName == pkgPrefix+"::"+raw {
+		return pkgPrefix, raw
 	}
 	if info.Package != "" && info.Package != currentFilePkg {
 		return info.Package, raw

@@ -2,8 +2,10 @@ package lang
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -1435,7 +1437,8 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 }
 
 // tryExtractJSDynamicMethodForEach detects top-level `methods.forEach(function (method) { obj[method] = function (...) { ... }; })`
-// and extracts the handler function once as `[method]` with decorator `js:dynamic-method` instead of fabricating per-verb nodes.
+// and extracts the handler function once as `[method]` with decorator `js:dynamic-method` plus receiver/verb evidence.
+// Calls outside the extracted handler body are still traversed in callerQName.
 func (e *jstsExtractor) tryExtractJSDynamicMethodForEach(stmt *gotreesitter.Node, scopeQName, callerQName string) bool {
 	if stmt == nil || stmt.NamedChildCount() != 1 {
 		return false
@@ -1452,6 +1455,7 @@ func (e *jstsExtractor) tryExtractJSDynamicMethodForEach(stmt *gotreesitter.Node
 	if prop == nil || strings.TrimSpace(prop.Text(e.src)) != "forEach" {
 		return false
 	}
+	iterObj := fnNode.ChildByFieldName("object", e.lang)
 	args := callNode.ChildByFieldName("arguments", e.lang)
 	if args == nil || args.NamedChildCount() < 1 {
 		return false
@@ -1469,6 +1473,26 @@ func (e *jstsExtractor) tryExtractJSDynamicMethodForEach(stmt *gotreesitter.Node
 	if cbBody == nil || cbBody.Type(e.lang) != "statement_block" {
 		return false
 	}
+
+	// Collect verb evidence from the iterable expression.
+	var verbDecs []string
+	if iterObj != nil {
+		switch iterObj.Type(e.lang) {
+		case "array":
+			for k := 0; k < iterObj.NamedChildCount(); k++ {
+				el := iterObj.NamedChild(k)
+				if el != nil && el.Type(e.lang) == "string" {
+					if v := strings.TrimSpace(unquoteJSString(el.Text(e.src))); v != "" {
+						verbDecs = append(verbDecs, "js:dynamic-verb:"+strings.ToLower(v))
+					}
+				}
+			}
+		case "identifier":
+			verbDecs = append(verbDecs, "js:dynamic-source-var:"+strings.TrimSpace(iterObj.Text(e.src)))
+		}
+	}
+
+	extractedStmts := make(map[*gotreesitter.Node]*gotreesitter.Node) // assign -> extracted right
 	extracted := false
 	for i := 0; i < cbBody.NamedChildCount(); i++ {
 		inner := cbBody.NamedChild(i)
@@ -1491,13 +1515,40 @@ func (e *jstsExtractor) tryExtractJSDynamicMethodForEach(stmt *gotreesitter.Node
 		if idxNode == nil || strings.TrimSpace(idxNode.Text(e.src)) != paramName {
 			continue
 		}
-		e.extractFunctionValue(right, "[method]", scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), []string{"js:dynamic-method"})
+		decs := []string{"js:dynamic-method"}
+		if recvObj := left.ChildByFieldName("object", e.lang); recvObj != nil {
+			if recvTxt := cleanJSReceiverExpr(CollapseWhitespace(recvObj.Text(e.src))); recvTxt != "" {
+				decs = append(decs, "js:dynamic-recv:"+recvTxt)
+			}
+		}
+		decs = append(decs, verbDecs...)
+		e.extractFunctionValue(right, "[method]", scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), decs)
+		extractedStmts[assign] = right
 		extracted = true
 	}
-	if extracted {
-		e.recordJSCall(callNode, callerQName)
+	if !extracted {
+		return false
 	}
-	return extracted
+	// Record the outer forEach call and walk every non-extracted part of the statement in callerQName.
+	e.recordJSCall(callNode, callerQName)
+	e.walkJSTSBody(fnNode, callerQName, false, true)
+	for i := 1; i < args.NamedChildCount(); i++ {
+		e.walkJSTSBody(args.NamedChild(i), callerQName, false, false)
+	}
+	for i := 0; i < cbBody.NamedChildCount(); i++ {
+		inner := cbBody.NamedChild(i)
+		if inner != nil && inner.Type(e.lang) == "expression_statement" && inner.NamedChildCount() == 1 {
+			assign := inner.NamedChild(0)
+			if _, wasExtracted := extractedStmts[assign]; wasExtracted {
+				if left := assign.ChildByFieldName("left", e.lang); left != nil {
+					e.walkJSTSBody(left, callerQName, true, false)
+				}
+				continue
+			}
+		}
+		e.walkJSTSBody(inner, callerQName, false, false)
+	}
+	return true
 }
 
 // tryExtractJSProtoExtAssign detects `app.response.shout = function(...) { this.send(...); }`
@@ -1537,7 +1588,10 @@ func (e *jstsExtractor) findLazyInitInBody(root *gotreesitter.Node, targetName s
 		if n == nil || ok {
 			return
 		}
-		if n.Type(e.lang) == "assignment_expression" {
+		switch n.Type(e.lang) {
+		case "function_declaration", "function_expression", "arrow_function", "generator_function", "class", "class_declaration":
+			return
+		case "assignment_expression":
 			l := n.ChildByFieldName("left", e.lang)
 			r := n.ChildByFieldName("right", e.lang)
 			if l != nil && r != nil && strings.TrimSpace(l.Text(e.src)) == targetName {
@@ -2293,15 +2347,14 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 					if prop := fn.ChildByFieldName("property", e.lang); prop != nil {
 						lv.InitCallee = strings.TrimSpace(prop.Text(e.src))
 					}
-					// Treat `Object.create(proto)` as inheriting `proto`'s type/methods.
+					// Treat `Object.create(proto)` as inheriting `proto`'s type/methods
+					// while preserving InitReceiver/InitCallee for hasExternalProtoInherit.
 					if lv.InitReceiver == "Object" && lv.InitCallee == "create" {
 						if args := rhs.ChildByFieldName("arguments", e.lang); args != nil && args.NamedChildCount() >= 1 {
 							arg0 := args.NamedChild(0)
 							if arg0 != nil && (arg0.Type(e.lang) == "identifier" || arg0.Type(e.lang) == "member_expression") {
 								alias := cleanJSReceiverExpr(CollapseWhitespace(arg0.Text(e.src)))
 								if alias != "" && alias != "null" {
-									lv.InitReceiver = ""
-									lv.InitCallee = ""
 									lv.InitAlias = alias
 								}
 							}
@@ -2995,10 +3048,11 @@ func (e *jstsExtractor) recordTSCallbackArgParams(callNode, argsNode *gotreesitt
 					continue
 				}
 				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
-					ScopeQName:       callerQName + "::<cb>",
+					ScopeQName:       fmt.Sprintf("%s::<cb:%d:%d-%d:%d>", callerQName, NodeStartLine(unwrapped), NodeStartCol(unwrapped), NodeEndLine(unwrapped), NodeEndCol(unwrapped)),
 					Name:             p.Name,
 					InitReceiver:     recvExpr,
 					InitCallee:       calleeName,
+					InitAlias:        strconv.Itoa(len(params)),
 					DestructuredProp: firstTypeArg,
 					ResultIndex:      uint8(argIdx*16 + pIdx),
 					Line:             NodeStartLine(arg),

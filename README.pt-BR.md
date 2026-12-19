@@ -91,7 +91,7 @@ Executado com [`cmd/ggctx-bench`](cmd/ggctx-bench/main.go) (`go1.25.1`, `windows
 | **Monorepo Go** (1.000 `.go`) | **1,401.70 ms** / **116.92 MB RSS** | `< 3s` / `< 150 MB` |
 | **Arestas de alta confiança (Flask)** | **100.0%** | `>= 85%` |
 | **Atualização incremental (p50)** | **22.78 ms** (corpo) / **22.77 ms** (export) | `< 50ms` / `< 100ms` |
-| **Latência MCP (p95, stdio aquecido)** | **3,80 ms** | `< 10 ms` |
+| **Latência MCP (p95, em processo)** | **3,80 ms** | `< 10 ms` |
 | **Inicialização a frio da CLI (p50)** | **22,80 ms** | `< 50 ms` |
 | **Binário estático sem símbolos de depuração** | **15,79 MB** | `< 30 MB` |
 

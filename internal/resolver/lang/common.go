@@ -775,7 +775,7 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		if re.InitCallee == "new" && re.InitReceiver != "" {
 			ctorName = resolver.StripTypeDecorations(re.InitReceiver)
 		}
-		if pf.Language == "javascript" {
+		if pf.Language == "javascript" && re.InitReceiver == "" {
 			hasLocalClass := false
 			for _, cls := range pf.Classes {
 				if cls.Name == ctorName {
@@ -917,7 +917,7 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		}
 		if recvType == "" {
 			for _, lv := range pf.LocalVars {
-				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && (lv.Name == re.InitReceiver || (topRecv != re.InitReceiver && lv.Name == topRecv)) {
+				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitReceiver {
 					recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
 					if recvType != "" {
 						break
@@ -925,13 +925,31 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 				}
 			}
 		}
-		if recvType == "" && strings.HasPrefix(re.InitReceiver, "this.") {
+		if recvType == "" && topRecv != re.InitReceiver {
 			for _, lv := range pf.LocalVars {
-				if lv.Name == re.InitReceiver && (lv.ScopeQName != fn.QName || lv.InitCallee != re.InitCallee || lv.InitReceiver != re.InitReceiver) {
-					recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
-					if recvType != "" {
-						break
+				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == topRecv {
+					cand := resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+					if strings.HasPrefix(cand, "external:") {
+						return cand
 					}
+				}
+			}
+		}
+		if recvType == "" && strings.HasPrefix(re.InitReceiver, "this.") {
+			fnParent := PackageScopePrefix(fn.QName)
+			for _, lv := range pf.LocalVars {
+				if lv.Name != re.InitReceiver {
+					continue
+				}
+				if lv.ScopeQName == fn.QName && lv.InitCallee == re.InitCallee && lv.InitReceiver == re.InitReceiver {
+					continue
+				}
+				if fnParent != "" && PackageScopePrefix(lv.ScopeQName) != fnParent {
+					continue
+				}
+				recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+				if recvType != "" {
+					break
 				}
 			}
 		}

@@ -1,8 +1,12 @@
 name: Publish to MCP Registry
 
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to publish to MCP Registry (e.g. v0.3.0)"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
@@ -14,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: mcp-registry-${{ github.event.inputs.tag || github.event.release.tag_name }}
+  group: mcp-registry-${{ inputs.tag || github.event.inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -31,7 +35,7 @@ jobs:
       - name: Determine release tag
         id: meta
         run: |
-          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          TAG="${{ inputs.tag || github.event.inputs.tag }}"
           VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"

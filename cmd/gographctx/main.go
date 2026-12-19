@@ -539,7 +539,14 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 			}
 		}
 		if limitArg > 0 {
-			argMap["limit"] = limitArg
+			switch toolName {
+			case "trace_path":
+				argMap["max_paths"] = limitArg
+			case "get_symbol_source":
+				argMap["max_lines"] = limitArg
+			default:
+				argMap["limit"] = limitArg
+			}
 		}
 		encoded, _ := json.Marshal(argMap)
 		payloadJSON = encoded

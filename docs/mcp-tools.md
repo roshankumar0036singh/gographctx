@@ -154,7 +154,7 @@ Example arguments:
 
 ## 9. `trace_path`
 
-Trace shortest directed paths between two symbols, with edge confidence and call sites. A missing symbol or unreachable target does not imply a path exists.
+Trace directed paths between two symbols, ordered from shortest to longest (may include paths longer than the shortest path), with edge confidence and call sites. A missing symbol or unreachable target does not imply a path exists.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
