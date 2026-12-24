@@ -1,6 +1,9 @@
 package storage
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,5 +62,69 @@ func TestExportAndImportBundleRoundTrip(t *testing.T) {
 	}
 	if loaded.Stats().NodeCount != 2 {
 		t.Fatalf("expected 2 nodes in imported graph, got %+v", loaded.Stats())
+	}
+}
+
+func TestImportBundleRejectsPathTraversalAndSymlinks(t *testing.T) {
+	writeMaliciousBundle := func(t *testing.T, hdr *tar.Header, body []byte) string {
+		t.Helper()
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gz)
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		if len(body) > 0 {
+			if _, err := tw.Write(body); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+		}
+		_ = tw.Close()
+		_ = gz.Close()
+		p := filepath.Join(t.TempDir(), "malicious.ggctx.tar.gz")
+		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		return p
+	}
+
+	cases := []struct {
+		name string
+		hdr  *tar.Header
+		body []byte
+	}{
+		{
+			name: "dotdot traversal",
+			hdr:  &tar.Header{Name: "../index.ggctx", Mode: 0o644, Size: 4, Typeflag: tar.TypeReg},
+			body: []byte("fake"),
+		},
+		{
+			name: "absolute path",
+			hdr:  &tar.Header{Name: "/tmp/index.ggctx", Mode: 0o644, Size: 4, Typeflag: tar.TypeReg},
+			body: []byte("fake"),
+		},
+		{
+			name: "backslash traversal",
+			hdr:  &tar.Header{Name: `..\index.ggctx`, Mode: 0o644, Size: 4, Typeflag: tar.TypeReg},
+			body: []byte("fake"),
+		},
+		{
+			name: "symlink entry",
+			hdr:  &tar.Header{Name: "index.ggctx", Linkname: "/etc/passwd", Mode: 0o777, Typeflag: tar.TypeSymlink},
+		},
+		{
+			name: "hardlink entry",
+			hdr:  &tar.Header{Name: "index.ggctx", Linkname: "/etc/passwd", Mode: 0o644, Typeflag: tar.TypeLink},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bundlePath := writeMaliciousBundle(t, tc.hdr, tc.body)
+			dstStore := filepath.Join(t.TempDir(), ".ggctx")
+			if _, err := ImportBundle(bundlePath, dstStore, true); err == nil {
+				t.Fatalf("expected ImportBundle to reject %s", tc.name)
+			}
+		})
 	}
 }
