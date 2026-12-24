@@ -274,8 +274,10 @@ func runServe(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var cf commonFlags
+	var httpAddr string
 	registerCommonFlags(fs, &cf, "json")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
+	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true})); err != nil {
 		return 2
 	}
 
@@ -305,6 +307,13 @@ func runServe(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 		DefaultTokenBudget: cfg.TokenBudget,
 	})
 	srv := mcp.NewServer(handler, in, out, errOut)
+	if strings.TrimSpace(httpAddr) != "" {
+		if err := srv.ServeHTTP(ctx, httpAddr); err != nil {
+			_, _ = fmt.Fprintf(errOut, "mcp http server error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 	if err := srv.Serve(ctx); err != nil {
 		_, _ = fmt.Fprintf(errOut, "mcp server error: %v\n", err)
 		return 1
@@ -317,9 +326,11 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	var noMCP bool
+	var httpAddr string
 	registerCommonFlags(fs, &cf, "text")
 	fs.BoolVar(&noMCP, "no-mcp", false, "run file watcher only without stdio MCP server")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
+	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true})); err != nil {
 		return 2
 	}
 
@@ -381,8 +392,14 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 			DefaultTokenBudget: cfg.TokenBudget,
 		})
 		srv := mcp.NewServer(handler, in, out, errOut)
-		if err := srv.Serve(watchCtx); err != nil {
-			_, _ = fmt.Fprintf(errOut, "mcp server error: %v\n", err)
+		var srvErr error
+		if strings.TrimSpace(httpAddr) != "" {
+			srvErr = srv.ServeHTTP(watchCtx, httpAddr)
+		} else {
+			srvErr = srv.Serve(watchCtx)
+		}
+		if srvErr != nil {
+			_, _ = fmt.Fprintf(errOut, "mcp server error: %v\n", srvErr)
 			cancel()
 			<-watchErrCh
 			return 1
@@ -835,8 +852,8 @@ Usage:
 
 Commands:
   index <path>                 Index a repository to .ggctx/index.ggctx
-  serve [path]                 Start MCP JSON-RPC server over stdio
-  watch [path]                 Watch repository changes and serve/update live graph
+  serve [path] [--http addr]   Start MCP JSON-RPC server over stdio or HTTP/SSE
+  watch [path] [--http addr]   Watch repository changes and serve/update live graph
   query <tool> [args]          Run an MCP tool query against the indexed graph
   stats <path>                 Display index statistics without tree-sitter overhead
   export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle

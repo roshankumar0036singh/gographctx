@@ -28,8 +28,8 @@ gographctx <command> [flags] [args]
 | Command | Purpose |
 |---|---|
 | `gographctx index <path>` | Discover, parse, resolve, and persist `.ggctx/index.ggctx` + `manifest.json` |
-| `gographctx serve [path]` | Load (or build) the index and start the MCP JSON-RPC stdio server |
-| `gographctx watch [path]` | Watch filesystem changes incrementally while serving MCP over stdio (or `--no-mcp` headless) |
+| `gographctx serve [path] [--http addr]` | Load (or build) the index and start the MCP JSON-RPC server over stdio or Streamable HTTP/SSE (`--http 127.0.0.1:8765`) |
+| `gographctx watch [path] [--http addr]` | Watch filesystem changes incrementally while serving MCP over stdio, HTTP/SSE, or `--no-mcp` headless |
 | `gographctx query <tool> [arguments] --path <repo>` | Execute any of the 13 MCP tools from the CLI (`--format json` or `text`) |
 | `gographctx stats <path>` | Read repository graph & resolution stats directly from `.ggctx/index.ggctx` |
 | `gographctx export [path] --out <bundle.ggctx.tar.gz>` | Export the existing index store to a portable bundle |

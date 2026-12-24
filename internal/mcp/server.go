@@ -198,7 +198,9 @@ func (s *Server) handleRawMessage(ctx context.Context, raw []byte) *RPCResponse 
 	// JSON-RPC notifications must never emit a response.
 	if isNotification {
 		if req.Method != "notifications/initialized" && req.Method != "notifications/cancelled" {
+			s.writeMu.Lock()
 			_, _ = fmt.Fprintf(s.errOut, "mcp notification: %s\n", req.Method)
+			s.writeMu.Unlock()
 		}
 		return nil
 	}
