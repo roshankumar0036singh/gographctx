@@ -1534,6 +1534,33 @@ func DetectInterfaceSatisfaction(view *graph.ReadView) []InterfaceSatisfaction {
 	return detectInterfaceSatisfactionForStructs(view, nil)
 }
 
+type goInterfaceSatCache struct {
+	byIfaceUID    map[graph.UID][]graph.Node
+	byStructQName map[string][]InterfaceSatisfaction
+}
+
+func getGoInterfaceSatCache(rc *resolver.ResolutionContext) *goInterfaceSatCache {
+	if rc == nil || rc.View == nil {
+		return nil
+	}
+	val := rc.GetOrComputeCache("go:iface_sat", func() any {
+		sats := DetectInterfaceSatisfaction(rc.View)
+		cache := &goInterfaceSatCache{
+			byIfaceUID:    make(map[graph.UID][]graph.Node),
+			byStructQName: make(map[string][]InterfaceSatisfaction),
+		}
+		for _, sat := range sats {
+			cache.byStructQName[sat.StructQName] = append(cache.byStructQName[sat.StructQName], sat)
+			if implCls, ok := rc.View.GetNode(sat.StructUID); ok {
+				cache.byIfaceUID[sat.InterfaceUID] = append(cache.byIfaceUID[sat.InterfaceUID], implCls)
+			}
+		}
+		return cache
+	})
+	c, _ := val.(*goInterfaceSatCache)
+	return c
+}
+
 func goInterfaceImplementers(rc *resolver.ResolutionContext, ifaceNode graph.Node) []graph.Node {
 	if rc == nil || rc.View == nil || ifaceNode.UID.IsZero() {
 		return nil
@@ -1551,17 +1578,10 @@ func goInterfaceImplementers(rc *resolver.ResolutionContext, ifaceNode graph.Nod
 		})
 		return out
 	}
-	sats := detectInterfaceSatisfactionFiltered(rc.View, nil, []graph.Node{ifaceNode})
-	if len(sats) == 0 {
-		return nil
+	if cache := getGoInterfaceSatCache(rc); cache != nil {
+		return cache.byIfaceUID[ifaceNode.UID]
 	}
-	out := make([]graph.Node, 0, len(sats))
-	for _, sat := range sats {
-		if implCls, ok := rc.View.GetNode(sat.StructUID); ok {
-			out = append(out, implCls)
-		}
-	}
-	return out
+	return nil
 }
 
 func detectInterfaceSatisfactionForStructs(view *graph.ReadView, targetStructs []graph.Node) []InterfaceSatisfaction {
@@ -1580,17 +1600,12 @@ func detectInterfaceSatisfactionFiltered(view *graph.ReadView, targetStructs, ta
 		return nil
 	}
 
-	structs := targetStructs
-	if structs == nil {
-		structs = view.GetByKind(graph.KindStruct)
-	}
-	if len(structs) == 0 {
-		return nil
-	}
-
 	// Collect required methods for each interface, including methods from embedded interfaces.
 	ifaceMethodsByQName := make(map[string]map[string]graph.Node, len(interfaces))
-	allIfaces := view.GetByKind(graph.KindInterface)
+	allIfaces := interfaces
+	if targetInterfaces != nil {
+		allIfaces = view.GetByKind(graph.KindInterface)
+	}
 	ifaceByQName := make(map[string]graph.Node, len(allIfaces))
 	for _, iface := range allIfaces {
 		ifaceByQName[iface.QName] = iface
@@ -1654,6 +1669,16 @@ func detectInterfaceSatisfactionFiltered(view *graph.ReadView, targetStructs, ta
 		if len(merged) > 0 {
 			ifaceMethodsByQName[iface.QName] = merged
 		}
+	}
+	if len(ifaceMethodsByQName) == 0 {
+		return nil
+	}
+	structs := targetStructs
+	if structs == nil {
+		structs = view.GetByKind(graph.KindStruct)
+	}
+	if len(structs) == 0 {
+		return nil
 	}
 
 	lookupStructMethod := func(st graph.Node, methodName string) (graph.Node, bool) {
@@ -1837,18 +1862,15 @@ func (r *GoResolver) ResolveLinks(ctx context.Context, file *parser.ParsedFile, 
 	}
 
 	if rc.View != nil && len(localClassByQName) > 0 {
-		var localStructs []graph.Node
-		for _, cls := range file.Classes {
-			if cls.EffectiveKind() == graph.KindStruct {
-				if stNode, ok := lookupGoClassNode(rc, cls.QName); ok && stNode.Kind == graph.KindStruct {
-					localStructs = append(localStructs, stNode)
+		if cache := getGoInterfaceSatCache(rc); cache != nil && len(cache.byStructQName) > 0 {
+			for _, cls := range file.Classes {
+				if cls.EffectiveKind() != graph.KindStruct {
+					continue
 				}
-			}
-		}
-		for _, sat := range detectInterfaceSatisfactionForStructs(rc.View, localStructs) {
-			if cls, ok := localClassByQName[sat.StructQName]; ok {
-				if ifaceNode, okIface := lookupGoClassNode(rc, sat.InterfaceQName); okIface {
-					links = append(links, MakeResolvedLink(sat.StructUID, sat.StructQName, ifaceNode, graph.EdgeImplements, resolver.TierStructural, cls.StartLine, "structural interface satisfaction"))
+				for _, sat := range cache.byStructQName[cls.QName] {
+					if ifaceNode, okIface := lookupGoClassNode(rc, sat.InterfaceQName); okIface {
+						links = append(links, MakeResolvedLink(sat.StructUID, sat.StructQName, ifaceNode, graph.EdgeImplements, resolver.TierStructural, cls.StartLine, "structural interface satisfaction"))
+					}
 				}
 			}
 		}

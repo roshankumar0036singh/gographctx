@@ -162,6 +162,36 @@ type ResolutionContext struct {
 	Files     map[string]*parser.ParsedFile `json:"-"`
 	RepoRoot  string
 	Module    string
+
+	cacheMu sync.Mutex
+	caches  map[string]*rcCacheEntry
+}
+
+type rcCacheEntry struct {
+	once sync.Once
+	val  any
+}
+
+// GetOrComputeCache returns a per-ResolutionContext cached value computed at most once for key.
+func (rc *ResolutionContext) GetOrComputeCache(key string, compute func() any) any {
+	if rc == nil || compute == nil {
+		return nil
+	}
+	rc.cacheMu.Lock()
+	if rc.caches == nil {
+		rc.caches = make(map[string]*rcCacheEntry)
+	}
+	entry, ok := rc.caches[key]
+	if !ok {
+		entry = &rcCacheEntry{}
+		rc.caches[key] = entry
+	}
+	rc.cacheMu.Unlock()
+
+	entry.once.Do(func() {
+		entry.val = compute()
+	})
+	return entry.val
 }
 
 // IndexFiles populates Files keyed by cleaned slash path so resolvers can inspect
