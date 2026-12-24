@@ -81,6 +81,11 @@ AI coding agents struggle on real codebases for three reasons:
 curl -fsSL https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.sh | sh
 ```
 
+**Homebrew (macOS / Linux):**
+```bash
+brew install --formula https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/Formula/gographctx.rb
+```
+
 **Windows (PowerShell):**
 ```powershell
 irm https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/scripts/install.ps1 | iex

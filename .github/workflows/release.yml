@@ -82,6 +82,17 @@ jobs:
             --out-dir dist/mcpb
           gh release upload "$TAG" dist/mcpb/*.mcpb --clobber
 
+      - name: Generate & Attach Homebrew Formula
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          python3 scripts/build_homebrew_formula.py \
+            --version "$TAG" \
+            --checksums dist/checksums.txt \
+            --out dist/gographctx.rb
+          gh release upload "$TAG" dist/gographctx.rb --clobber
+
       - name: Attest Release Checksums & Archives
         uses: actions/attest-build-provenance@v2
         with:
