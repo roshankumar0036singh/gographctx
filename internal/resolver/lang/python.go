@@ -659,7 +659,7 @@ func (r *PythonResolver) resolveOneCall(
 			if target, unique, cands := filterPythonUniqueFunctionMatches(rc.View.GetByName(call.CalleeName), func(n graph.Node) bool {
 				return resolver.StripTypeDecorations(n.Receiver) == typeName && IsArityCompatible(n, call.ArgumentCount, true)
 			}); unique {
-				return makePythonResolvedCall(callerUID, call, target, resolver.TierReceiverType, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
+				return makePythonResolvedCall(callerUID, call, target, resolver.TierTypeNarrowed, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
 			} else if len(cands) > 1 {
 				return nil, &resolver.UnresolvedCall{
 					CallerUID:   callerUID,
@@ -1660,7 +1660,7 @@ func makePythonResolvedCall(callerUID graph.UID, call parser.ParsedCall, target 
 		TargetUID:   target.UID,
 		TargetQName: target.QName,
 		Tier:        tier,
-		EdgeKind:    graph.EdgeCalls,
+		EdgeKind:    resolver.EdgeKindForTier(tier),
 		Line:        call.Line,
 		Column:      uint16(call.Col),
 		Method:      methodDesc,

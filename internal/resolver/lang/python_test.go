@@ -595,3 +595,77 @@ def go():
 		}
 	})
 }
+
+func TestPythonRepoWideClassFallbackEmitsLikelyCallsTier(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("treesitter.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{
+			Path: "pkg_a/store.py",
+			Source: []byte(`class UnimportedClient:
+    def fetch_data(self):
+        return 1
+`),
+		},
+		{
+			Path: "pkg_b/caller.py",
+			Source: []byte(`def run(c: UnimportedClient, other):
+    c.fetch_data()
+    other.fetch_data()
+`),
+		},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles failed: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph failed: %v", err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewPythonResolver())
+
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			if pf.Path != "pkg_b/caller.py" {
+				continue
+			}
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatalf("ResolveFile failed: %v", err)
+			}
+			var gotLikely bool
+			for _, c := range fr.Resolved {
+				if c.Line == 3 {
+					t.Fatalf("negative: untyped other.fetch_data() must not resolve: %+v", c)
+				}
+				if c.Line == 2 && c.TargetQName == "pkg_a.store::UnimportedClient::fetch_data" {
+					if c.Tier != resolver.TierTypeNarrowed || c.EdgeKind != graph.EdgeLikelyCalls {
+						t.Fatalf("expected repo-wide fallback to emit TierTypeNarrowed/LIKELY_CALLS, got tier=%d kind=%s: %+v", c.Tier, c.EdgeKind, c)
+					}
+					gotLikely = true
+				}
+			}
+			if !gotLikely {
+				t.Fatalf("expected c.fetch_data() fallback to emit LIKELY_CALLS; resolved=%+v", fr.Resolved)
+			}
+		}
+	})
+}

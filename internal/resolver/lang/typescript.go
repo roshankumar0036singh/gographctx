@@ -1673,6 +1673,33 @@ func resolveTSSymbolTypeOrReexport(rc *resolver.ResolutionContext, targetPkg, ta
 	}
 	visited[vKey] = struct{}{}
 
+	if sym == "default" {
+		if pf := lookupTSFileByPathOrPkg(rc, targetPkg, targetFile); pf != nil && rc.View != nil {
+			var defaultCls []graph.Node
+			var singleCls []graph.Node
+			for _, cls := range pf.Classes {
+				if !cls.Exported {
+					continue
+				}
+				for _, n := range rc.View.GetByQName(cls.QName) {
+					if n.Kind == graph.KindClass || n.Kind == graph.KindInterface {
+						singleCls = append(singleCls, n)
+						if slices.Contains(cls.Decorators, "js:default-export") || cls.Name == "default" {
+							defaultCls = append(defaultCls, n)
+						}
+						break
+					}
+				}
+			}
+			if len(defaultCls) == 1 {
+				return defaultCls[0], targetPkg, true
+			}
+			if len(defaultCls) == 0 && len(singleCls) == 1 {
+				return singleCls[0], targetPkg, true
+			}
+		}
+	}
+
 	if rc.View != nil && targetPkg != "" {
 		var aliasNode graph.Node
 		for _, n := range rc.View.GetByQName(targetPkg + "::" + sym) {

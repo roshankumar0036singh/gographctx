@@ -1240,3 +1240,24 @@ func TestJSDefaultExportVsNamedExportDisambiguation(t *testing.T) {
 	}
 	assertResolvedAtLine(t, results["lib/core/Other.js"], "encode", 3, "lib/helpers/buildURL::encode")
 }
+
+func TestJSUnionJSDocPrefersSpecificClassOverObjectOrRecord(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/headers.js": "export default class AxiosHeaders {\n  normalize() { return this; }\n}\n",
+		"lib/use.js":     "import AxiosHeaders from './headers.js';\n/**\n * @param {Record<string, any>|AxiosHeaders|null} headers\n */\nexport function send(headers, plain) {\n  headers.normalize();\n  plain.normalize();\n}\n",
+	})
+	res := results["lib/use.js"]
+	var got bool
+	for _, c := range res.Resolved {
+		if c.Line == 7 {
+			t.Fatalf("negative: plain.normalize() must not resolve: %+v", c)
+		}
+		if c.Line == 6 && c.TargetQName == "lib/headers::AxiosHeaders::normalize" {
+			got = true
+		}
+	}
+	if !got {
+		t.Fatalf("expected union JSDoc headers.normalize() to resolve; resolved=%+v unresolved=%+v", res.Resolved, res.Unresolved)
+	}
+	assertUnresolvedAtLine(t, res, "plain.normalize", 7, graph.CallStatusUnresolved)
+}

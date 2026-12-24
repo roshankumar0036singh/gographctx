@@ -2947,15 +2947,23 @@ func cleanJSDocTypeExpr(raw string) string {
 	if strings.HasSuffix(s, "[]") {
 		return "Array"
 	}
-	// Pick first concrete non-nullish branch from union `String|Array` or `OrderService|null`
+	// Pick first concrete non-nullish/non-generic branch from union `Object|AxiosHeaders` or `Record<string, any>|AxiosHeaders`
 	if strings.Contains(s, "|") {
+		var fallback string
 		for _, part := range strings.Split(s, "|") {
 			c := cleanJSDocTypeExpr(part)
-			if c != "" && c != "null" && c != "undefined" {
-				return c
+			if c == "" || c == "null" || c == "undefined" {
+				continue
 			}
+			if isWeakJSDocUnionBranch(c) {
+				if fallback == "" {
+					fallback = c
+				}
+				continue
+			}
+			return c
 		}
-		return ""
+		return fallback
 	}
 	if strings.HasPrefix(s, "Array<") || strings.HasPrefix(s, "ReadonlyArray<") {
 		return "Array"
@@ -2964,6 +2972,17 @@ func cleanJSDocTypeExpr(raw string) string {
 		return s
 	}
 	return cleanTSTypeAnnotation(s)
+}
+
+func isWeakJSDocUnionBranch(t string) bool {
+	if lt := strings.IndexByte(t, '<'); lt > 0 {
+		t = strings.TrimSpace(t[:lt])
+	}
+	switch t {
+	case "Object", "object", "Record", "Function", "function", "Array", "boolean", "string", "number", "symbol":
+		return true
+	}
+	return false
 }
 
 func applyJSDocFunctionTypes(doc string, params []graph.Param, retType string) ([]graph.Param, string) {
