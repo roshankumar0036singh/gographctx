@@ -83,7 +83,7 @@ curl -fsSL https://raw.githubusercontent.com/roshankumar0036singh/gographctx/mai
 
 **Homebrew (macOS / Linux):**
 ```bash
-brew install --formula https://raw.githubusercontent.com/roshankumar0036singh/gographctx/main/Formula/gographctx.rb
+brew install --formula https://github.com/roshankumar0036singh/gographctx/releases/latest/download/gographctx.rb
 ```
 
 **Windows (PowerShell):**
