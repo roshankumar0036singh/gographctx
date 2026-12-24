@@ -1149,17 +1149,6 @@ func (r *GoResolver) lookupGoChainedMethodReturn(ctx context.Context, rc *resolv
 	return r.resolveGoDeclType(ctx, rc, candNode.File, declPkg, firstRet), true
 }
 
-func lookupGoReceiverType(
-	callerQName, expr string,
-	types map[string]resolver.TypeInfo,
-	localClassByName map[string]parser.ParsedClass,
-	rc *resolver.ResolutionContext,
-	impByAlias map[string]resolver.ResolvedImport,
-	currentFilePkg string,
-) (resolver.TypeInfo, bool) {
-	return (*GoResolver)(nil).lookupGoReceiverTypeWithResolver(context.Background(), rc, callerQName, expr, types, localClassByName, impByAlias, currentFilePkg)
-}
-
 func splitGoTypePackage(info resolver.TypeInfo, defaultScope, currentFilePkg string, impByAlias map[string]resolver.ResolvedImport) (pkg, typeName string) {
 	raw := resolver.StripTypeDecorations(info.Name)
 	if idx := strings.LastIndexByte(raw, '.'); idx >= 0 {
