@@ -201,7 +201,11 @@ func ImportBundle(bundlePath, targetStoreDir string, overwrite bool) (BundleMeta
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			if hdr.Typeflag == tar.TypeDir {
-				if _, vErr := validateBundleEntryName(strings.TrimSuffix(hdr.Name, "/")); vErr != nil {
+				trimmed := strings.TrimSuffix(hdr.Name, "/")
+				if trimmed == "." {
+					continue
+				}
+				if _, vErr := validateBundleEntryName(trimmed); vErr != nil {
 					return BundleMetadata{}, vErr
 				}
 				continue
@@ -214,6 +218,9 @@ func ImportBundle(bundlePath, targetStoreDir string, overwrite bool) (BundleMeta
 		}
 		if hdr.Size < 0 || hdr.Size > 512*1024*1024 {
 			return BundleMetadata{}, fmt.Errorf("storage: invalid entry size for %q", hdr.Name)
+		}
+		if base != SnapshotFileName && base != "manifest.json" && base != bundleMetaFileName {
+			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
 		if err != nil {

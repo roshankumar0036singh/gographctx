@@ -128,3 +128,55 @@ func TestImportBundleRejectsPathTraversalAndSymlinks(t *testing.T) {
 		})
 	}
 }
+
+func TestImportBundleAllowsRootDirAndSkipsUnknownEntries(t *testing.T) {
+	srcStore := filepath.Join(t.TempDir(), ".ggctx")
+	g := graph.New()
+	_, _ = g.AddNode(graph.Node{Kind: graph.KindFile, Name: "a.go", File: "a.go", StartLine: 1})
+	snapPath := filepath.Join(srcStore, SnapshotFileName)
+	if err := os.MkdirAll(srcStore, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if _, err := WriteSnapshot(snapPath, g, WriteOptions{Compress: true}); err != nil {
+		t.Fatalf("WriteSnapshot: %v", err)
+	}
+	snapBytes, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{Name: "./", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+		t.Fatalf("WriteHeader dir: %v", err)
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "extra.txt", Mode: 0o644, Size: 5, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatalf("WriteHeader extra: %v", err)
+	}
+	if _, err := tw.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write extra: %v", err)
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "./" + SnapshotFileName, Mode: 0o644, Size: int64(len(snapBytes)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatalf("WriteHeader snap: %v", err)
+	}
+	if _, err := tw.Write(snapBytes); err != nil {
+		t.Fatalf("Write snap: %v", err)
+	}
+	_ = tw.Close()
+	_ = gz.Close()
+
+	bundlePath := filepath.Join(t.TempDir(), "rootdir.ggctx.tar.gz")
+	if err := os.WriteFile(bundlePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	dstStore := filepath.Join(t.TempDir(), ".ggctx")
+	meta, err := ImportBundle(bundlePath, dstStore, true)
+	if err != nil {
+		t.Fatalf("expected ImportBundle to allow root ./ dir and skip extra.txt, got: %v", err)
+	}
+	if meta.NodeCount != 1 {
+		t.Fatalf("expected 1 node, got %+v", meta)
+	}
+}
