@@ -332,21 +332,99 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 			paramsByFn[fn.QName] = pm
 		}
 		updatedVars := make(map[string]bool)
+		localClassByName := make(map[string]parser.ParsedClass, len(file.Classes))
+		for _, cls := range file.Classes {
+			localClassByName[cls.Name] = cls
+		}
+		fileScope := file.Package
+		if len(file.Functions) > 0 {
+			if p := PackageScopePrefix(file.Functions[0].QName); p != "" {
+				fileScope = p
+			}
+		} else if len(file.Classes) > 0 {
+			if p := PackageScopePrefix(file.Classes[0].QName); p != "" {
+				fileScope = p
+			}
+		}
 		for _, lv := range file.LocalVars {
-			if lv.ExplicitType != "" || lv.InitReceiver == "" || lv.InitCallee == "" {
+			if lv.ExplicitType != "" {
 				continue
 			}
-			imp, ok := impByAlias[lv.InitReceiver]
-			if !ok || imp.IsExternal || imp.TargetPackage == "" {
+			// Unwrap range loops over dotted struct fields (e.g. `for _, cmd := range rootCmd.commands`).
+			if lv.UnwrapElement && lv.InitAlias != "" && strings.Contains(lv.InitAlias, ".") {
+				if info, ok := r.lookupGoReceiverTypeWithResolver(ctx, rc, lv.ScopeQName, lv.InitAlias, tm.ToFlatMap(), localClassByName, impByAlias, fileScope); ok {
+					elem := info.ElementType
+					if elem == "" {
+						elem = resolver.ExtractContainerElementType(info.Name)
+					}
+					if elem != "" {
+						base := resolver.StripTypeDecorations(elem)
+						elemPkg := pkgOrDefault(info.Package, fileScope)
+						qname := ""
+						if elemPkg != "" && !strings.ContainsAny(base, ".:") {
+							qname = elemPkg + "::" + base
+						}
+						tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+							Name:        base,
+							QName:       qname,
+							ElementType: resolver.ExtractContainerElementType(elem),
+							Package:     elemPkg,
+							Origin:      resolver.OriginAssignment,
+							Confidence:  0.88,
+							Line:        lv.Line,
+						})
+						updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+						continue
+					}
+				}
+			}
+			if lv.InitReceiver == "" || lv.InitCallee == "" {
 				continue
 			}
-			// A qualified factory's declared return type is stronger evidence than
-			// the generic name-based inference. Do not treat a shadowed import
-			// alias as a package call, while allowing `storage := storage.NewClient()`.
 			if paramsByFn[lv.ScopeQName][lv.InitReceiver] {
 				continue
 			}
 			if shadow, shadowed := tm.Lookup(lv.ScopeQName, lv.InitReceiver); shadowed && !(lv.Name == lv.InitReceiver && shadow.Line == lv.Line) {
+				continue
+			}
+			imp, ok := impByAlias[lv.InitReceiver]
+			if !ok {
+				// Method call on a typed receiver whose declared return type has an imported qualifier
+				// (e.g., `inherited := child1.InheritedFlags()` where InheritedFlags returns `*flag.FlagSet`).
+				if recvInfo, okRecv := r.lookupGoReceiverTypeWithResolver(ctx, rc, lv.ScopeQName, lv.InitReceiver, tm.ToFlatMap(), localClassByName, impByAlias, fileScope); okRecv {
+					if retInfo, okRet := r.lookupGoChainedMethodReturn(ctx, rc, recvInfo, lv.InitCallee); okRet && (strings.HasPrefix(retInfo.Name, "external:") || retInfo.QName != "") {
+						retInfo.Origin = resolver.OriginReturnType
+						retInfo.Confidence = 0.90
+						retInfo.Line = lv.Line
+						tm.Set(lv.ScopeQName, lv.Name, retInfo)
+						updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+					}
+				}
+				continue
+			}
+			if imp.IsExternal {
+				if lv.ResultIndex == 0 {
+					tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+						Name:       "external:" + imp.ImportPath,
+						Package:    imp.ImportPath,
+						Origin:     resolver.OriginReturnType,
+						Confidence: 0.90,
+						Line:       lv.Line,
+					})
+					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+				} else if lv.Name == "err" {
+					tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+						Name:       "external:builtin::error",
+						Package:    "builtin",
+						Origin:     resolver.OriginReturnType,
+						Confidence: 0.90,
+						Line:       lv.Line,
+					})
+					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+				}
+				continue
+			}
+			if imp.TargetPackage == "" {
 				continue
 			}
 			if info, found := r.qualifiedGoFactoryType(ctx, rc, imp, lv); found {
@@ -630,7 +708,26 @@ func (r *GoResolver) resolveOneCall(
 			}
 		}
 
-		// Unresolved / built-in (make, len, append, etc.)
+		if isGoPredeclaredBuiltin(call.CalleeName) || (call.IsDynamic && call.CalleeName == "<anonymous>") {
+			reason := "Go predeclared builtin: " + call.CalleeName
+			if call.IsDynamic && call.CalleeName == "<anonymous>" {
+				reason = "anonymous Go closure invocation"
+			}
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey("", "builtin", call.CalleeName),
+				Status:      graph.CallStatusExternal,
+				Tier:        resolver.TierUnresolved,
+				Reason:      reason,
+			}, true
+		}
+
+		// Unresolved function call
 		return nil, &resolver.UnresolvedCall{
 			CallerUID:   callerUID,
 			CallerQName: call.CallerQName,
@@ -671,7 +768,7 @@ func (r *GoResolver) resolveOneCall(
 	// Tier 3: Qualified import package call (e.g. store.NewClient(), fmt.Println())
 	// Respect lexical shadowing: if Call.ReceiverName resolves as a local variable/param/field,
 	// route through Tier 4 receiver inference rather than treating it as an imported package.
-	_, recvShadowedLocally := lookupGoReceiverType(call.CallerQName, call.ReceiverName, types, localClassByName, rc, nil, file.Package)
+	_, recvShadowedLocally := r.lookupGoReceiverTypeWithResolver(ctx, rc, call.CallerQName, call.ReceiverName, types, localClassByName, nil, fileScope)
 	if !recvShadowedLocally {
 		if imp, ok := impByAlias[call.ReceiverName]; ok {
 			if imp.IsExternal {
@@ -706,9 +803,27 @@ func (r *GoResolver) resolveOneCall(
 	}
 
 	// Tier 4: Receiver type inferred (client.Save(), s.repo.Save(), ord.Clone())
-	if recvType, ok := lookupGoReceiverType(call.CallerQName, call.ReceiverName, types, localClassByName, rc, impByAlias, file.Package); ok {
+	if recvType, ok := r.lookupGoReceiverTypeWithResolver(ctx, rc, call.CallerQName, call.ReceiverName, types, localClassByName, impByAlias, fileScope); ok {
+		if strings.HasPrefix(recvType.Name, "external:") {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.ReceiverName + "." + call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey(recvType.Name, recvType.Package, call.CalleeName),
+				Status:      graph.CallStatusExternal,
+				Tier:        resolver.TierUnresolved,
+				Reason:      "method on external package type " + strings.TrimPrefix(recvType.Name, "external:"),
+			}, true
+		}
 		targetPkg, targetType := splitGoTypePackage(recvType, fileScope, file.Package, impByAlias)
-		if targetPkg != "" && isExternalGoPkg(targetPkg, impByAlias) {
+		if (targetPkg != "" && isExternalGoPkg(targetPkg, impByAlias)) || (targetType == "error" && targetPkg == fileScope && !hasGoTypeInPkg(rc, fileScope, "error")) {
+			reason := "method on external package type " + targetType
+			if targetType == "error" {
+				reason = "Go builtin error interface method"
+			}
 			return nil, &resolver.UnresolvedCall{
 				CallerUID:   callerUID,
 				CallerQName: call.CallerQName,
@@ -719,7 +834,7 @@ func (r *GoResolver) resolveOneCall(
 				LookupKey:   resolver.BuildLookupKey(targetType, targetPkg, call.CalleeName),
 				Status:      graph.CallStatusExternal,
 				Tier:        resolver.TierUnresolved,
-				Reason:      "method on external package type " + targetType,
+				Reason:      reason,
 			}, true
 		}
 		if target, viaEmbed, found := r.resolveGoReceiverMethod(ctx, rc, file, fileScope, targetPkg, targetType, call.CalleeName, localClassByName, impByAlias); found {
@@ -827,35 +942,75 @@ func isCallerReceiverExpr(expr string, callerFn parser.ParsedFunction, types map
 	return false
 }
 
-func lookupGoReceiverType(
+func isGoPredeclaredBuiltin(name string) bool {
+	switch name {
+	case "append", "cap", "clear", "close", "complex", "copy", "delete", "imag",
+		"len", "make", "max", "min", "new", "panic", "print", "println", "real", "recover":
+		return true
+	}
+	return false
+}
+
+func hasGoTypeInPkg(rc *resolver.ResolutionContext, pkgScope, typeName string) bool {
+	if rc == nil || rc.View == nil || pkgScope == "" || typeName == "" {
+		return false
+	}
+	for _, n := range rc.View.GetByQName(pkgScope + "::" + typeName) {
+		if n.Kind == graph.KindStruct || n.Kind == graph.KindInterface || n.Kind == graph.KindTypeAlias {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *GoResolver) lookupGoReceiverTypeWithResolver(
+	ctx context.Context,
+	rc *resolver.ResolutionContext,
 	callerQName, expr string,
 	types map[string]resolver.TypeInfo,
 	localClassByName map[string]parser.ParsedClass,
-	rc *resolver.ResolutionContext,
 	impByAlias map[string]resolver.ResolvedImport,
-	currentFilePkg string,
+	fileScope string,
 ) (resolver.TypeInfo, bool) {
-	if info, ok := LookupScopedReceiverType(rc, callerQName, "", expr, types, nil); ok {
-		return info, true
+	if !strings.Contains(expr, "(") {
+		if info, ok := LookupScopedReceiverType(rc, callerQName, "", expr, types, nil); ok {
+			return info, true
+		}
 	}
 	parts := splitReceiverChain(expr)
-	if len(parts) < 2 {
+	if len(parts) == 0 {
 		return resolver.TypeInfo{}, false
 	}
+
+	lookupSamePkgVar := func(pkgScope, varName string) (resolver.TypeInfo, bool) {
+		if rc == nil || rc.View == nil || pkgScope == "" || varName == "" {
+			return resolver.TypeInfo{}, false
+		}
+		for _, n := range rc.View.GetByQName(pkgScope + "::" + varName) {
+			if n.Kind == graph.KindVariable && n.Type != "" {
+				return r.resolveGoDeclType(ctx, rc, n.File, pkgScope, n.Type), true
+			}
+		}
+		return resolver.TypeInfo{}, false
+	}
+
 	startIdx := 1
-	cur, ok := resolver.LookupFlat(types, callerQName, strings.TrimSpace(parts[0]))
-	if !ok && impByAlias != nil && rc != nil && rc.View != nil {
-		if imp, isImp := impByAlias[strings.TrimSpace(parts[0])]; isImp && !imp.IsExternal && imp.TargetPackage != "" {
-			varName := strings.TrimSpace(parts[1])
-			for _, n := range rc.View.GetByQName(imp.TargetPackage + "::" + varName) {
-				if n.Kind == graph.KindVariable && n.Type != "" {
-					cur = resolver.TypeInfo{
-						Name:    resolver.StripTypeDecorations(n.Type),
-						Package: imp.TargetPackage,
-					}
+	var cur resolver.TypeInfo
+	var ok bool
+	first := strings.TrimSpace(parts[0])
+	if rawCall, isCall := stripCallSuffix(first); isCall {
+		cur, ok = resolveInitialCallSegmentType(rc, callerQName, rawCall, types, nil)
+	} else {
+		cur, ok = resolver.LookupFlat(types, callerQName, first)
+		if !ok {
+			cur, ok = lookupSamePkgVar(fileScope, first)
+		}
+		if !ok && len(parts) >= 2 && impByAlias != nil && rc != nil && rc.View != nil {
+			if imp, isImp := impByAlias[first]; isImp && !imp.IsExternal && imp.TargetPackage != "" {
+				if info, hit := lookupSamePkgVar(imp.TargetPackage, strings.TrimSpace(parts[1])); hit {
+					cur = info
 					ok = true
 					startIdx = 2
-					break
 				}
 			}
 		}
@@ -863,21 +1018,40 @@ func lookupGoReceiverType(
 	if !ok {
 		return resolver.TypeInfo{}, false
 	}
-	for _, field := range parts[startIdx:] {
-		fieldName := strings.TrimSpace(field)
+	for _, seg := range parts[startIdx:] {
+		fieldName := strings.TrimSpace(seg)
 		if fieldName == "" {
 			return resolver.TypeInfo{}, false
 		}
+		if strings.HasPrefix(cur.Name, "external:") {
+			return cur, true
+		}
 		if cur.QName == "" && strings.Contains(cur.Name, ".") && impByAlias != nil {
-			pkg, tName := splitGoTypePackage(cur, cur.Package, currentFilePkg, impByAlias)
+			pkg, tName := splitGoTypePackage(cur, cur.Package, fileScope, impByAlias)
+			if pkg != "" && isExternalGoPkg(pkg, impByAlias) {
+				return resolver.TypeInfo{Name: "external:" + pkg + "::" + tName, Package: pkg}, true
+			}
 			if pkg != "" && tName != "" {
 				cur.Package = pkg
 				cur.Name = tName
 				cur.QName = pkg + "::" + tName
 			}
 		}
+		if methodName, isCall := stripCallSuffix(fieldName); isCall {
+			if r != nil {
+				if next, matched := r.lookupGoChainedMethodReturn(ctx, rc, cur, methodName); matched {
+					cur = next
+					continue
+				}
+			}
+			if next, matched := lookupChainedMethodReturnType(rc, cur, methodName); matched {
+				cur = next
+				continue
+			}
+			return resolver.TypeInfo{}, false
+		}
 		if cls, found := localClassByName[resolver.StripTypeDecorations(cur.Name)]; found {
-			if next, matched := lookupFieldOnParsedClass(cls, fieldName, cur.Package); matched {
+			if next, matched := lookupFieldOnParsedClass(cls, fieldName, pkgOrDefault(cur.Package, fileScope)); matched {
 				cur = next
 				continue
 			}
@@ -889,6 +1063,101 @@ func lookupGoReceiverType(
 		return resolver.TypeInfo{}, false
 	}
 	return cur, true
+}
+
+func (r *GoResolver) resolveGoDeclType(ctx context.Context, rc *resolver.ResolutionContext, declFile, fallbackPkg, rawType string) resolver.TypeInfo {
+	stripped := resolver.StripTypeDecorations(rawType)
+	elem := resolver.ExtractContainerElementType(rawType)
+	if alias, member, okCut := strings.Cut(stripped, "."); okCut && token.IsIdentifier(alias) {
+		if r != nil && rc != nil && declFile != "" {
+			if decl := rc.LookupFile(declFile); decl != nil {
+				if imports, err := r.ResolveImports(ctx, decl, rc); err == nil {
+					if imp, found := indexGoImportsByAlias(imports)[alias]; found {
+						if imp.IsExternal {
+							return resolver.TypeInfo{
+								Name:        "external:" + imp.ImportPath + "::" + member,
+								Package:     imp.ImportPath,
+								ElementType: elem,
+							}
+						}
+						if imp.TargetPackage != "" {
+							return resolver.TypeInfo{
+								Name:        member,
+								Package:     imp.TargetPackage,
+								QName:       imp.TargetPackage + "::" + member,
+								ElementType: elem,
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	qname := ""
+	if fallbackPkg != "" && !strings.ContainsAny(stripped, ".:") {
+		qname = fallbackPkg + "::" + stripped
+	}
+	return resolver.TypeInfo{
+		Name:        stripped,
+		ElementType: elem,
+		Package:     fallbackPkg,
+		QName:       qname,
+	}
+}
+
+func (r *GoResolver) lookupGoChainedMethodReturn(ctx context.Context, rc *resolver.ResolutionContext, cur resolver.TypeInfo, methodName string) (resolver.TypeInfo, bool) {
+	if rc == nil || rc.View == nil || methodName == "" {
+		return resolver.TypeInfo{}, false
+	}
+	recvBase := resolver.StripTypeDecorations(cur.Name)
+	var candNode graph.Node
+	if cur.QName != "" {
+		for _, n := range rc.View.GetByQName(cur.QName + "::" + methodName) {
+			if n.Kind == graph.KindFunction && n.ReturnType != "" {
+				candNode = n
+				break
+			}
+		}
+	}
+	if candNode.UID.IsZero() && recvBase != "" {
+		pkg := pkgOrDefault(cur.Package, PackageScopePrefix(cur.QName))
+		if pkg != "" {
+			for _, n := range rc.View.GetByQName(pkg + "::" + recvBase + "::" + methodName) {
+				if n.Kind == graph.KindFunction && n.ReturnType != "" {
+					candNode = n
+					break
+				}
+			}
+		}
+	}
+	if candNode.UID.IsZero() && recvBase != "" {
+		for _, n := range rc.LookupByName(methodName) {
+			if n.Kind == graph.KindFunction && resolver.StripTypeDecorations(n.Receiver) == recvBase && n.ReturnType != "" {
+				candNode = n
+				break
+			}
+		}
+	}
+	if candNode.UID.IsZero() || candNode.ReturnType == "" {
+		return resolver.TypeInfo{}, false
+	}
+	firstRet := strings.TrimSpace(resolver.PickReturnElement(candNode.ReturnType, 0))
+	if firstRet == "" {
+		return resolver.TypeInfo{}, false
+	}
+	declPkg := pkgOrDefault(PackageScopePrefix(candNode.QName), cur.Package)
+	return r.resolveGoDeclType(ctx, rc, candNode.File, declPkg, firstRet), true
+}
+
+func lookupGoReceiverType(
+	callerQName, expr string,
+	types map[string]resolver.TypeInfo,
+	localClassByName map[string]parser.ParsedClass,
+	rc *resolver.ResolutionContext,
+	impByAlias map[string]resolver.ResolvedImport,
+	currentFilePkg string,
+) (resolver.TypeInfo, bool) {
+	return (*GoResolver)(nil).lookupGoReceiverTypeWithResolver(context.Background(), rc, callerQName, expr, types, localClassByName, impByAlias, currentFilePkg)
 }
 
 func splitGoTypePackage(info resolver.TypeInfo, defaultScope, currentFilePkg string, impByAlias map[string]resolver.ResolvedImport) (pkg, typeName string) {

@@ -279,7 +279,12 @@ func (e *goExtractor) extractValueSpec(spec *gotreesitter.Node, isConst bool, de
 	}
 	valueNode := spec.ChildByFieldName("value", e.lang)
 	if typeStr == "" && valueNode != nil {
-		typeStr = e.extractGoHigherOrderFuncReturnType(valueNode)
+		if len(names) == 1 {
+			typeStr = e.inferGoVarValueType(valueNode)
+		}
+		if typeStr == "" {
+			typeStr = e.extractGoHigherOrderFuncReturnType(valueNode)
+		}
 	}
 
 	var varQNames []string
@@ -329,6 +334,72 @@ func extractGoBuildTags(source []byte) string {
 		}
 	}
 	return strings.Join(tags, ";")
+}
+
+func (e *goExtractor) inferGoVarValueType(val *gotreesitter.Node) string {
+	for val != nil {
+		switch val.Type(e.lang) {
+		case "expression_list":
+			if val.NamedChildCount() != 1 {
+				return ""
+			}
+			val = val.NamedChild(0)
+			continue
+		case "parenthesized_expression":
+			val = val.NamedChild(0)
+			continue
+		}
+		break
+	}
+	if val == nil {
+		return ""
+	}
+	switch val.Type(e.lang) {
+	case "composite_literal":
+		if t := val.ChildByFieldName("type", e.lang); t != nil {
+			return CollapseWhitespace(t.Text(e.src))
+		}
+	case "unary_expression":
+		if op := val.ChildByFieldName("operand", e.lang); op != nil && op.Type(e.lang) == "composite_literal" {
+			if t := op.ChildByFieldName("type", e.lang); t != nil {
+				return "*" + CollapseWhitespace(t.Text(e.src))
+			}
+		}
+	case "call_expression":
+		if t := e.extractGoNewCallType(val); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func (e *goExtractor) extractGoNewCallType(callNode *gotreesitter.Node) string {
+	if callNode == nil || callNode.Type(e.lang) != "call_expression" {
+		return ""
+	}
+	fn := callNode.ChildByFieldName("function", e.lang)
+	for fn != nil && fn.Type(e.lang) == "parenthesized_expression" {
+		fn = fn.NamedChild(0)
+	}
+	if fn == nil || fn.Type(e.lang) != "identifier" || strings.TrimSpace(fn.Text(e.src)) != "new" {
+		return ""
+	}
+	args := callNode.ChildByFieldName("arguments", e.lang)
+	if args == nil || args.NamedChildCount() != 1 {
+		return ""
+	}
+	arg0 := args.NamedChild(0)
+	if arg0 == nil {
+		return ""
+	}
+	switch arg0.Type(e.lang) {
+	case "identifier", "selector_expression", "qualified_type", "type_identifier", "pointer_type", "generic_type":
+		raw := CollapseWhitespace(arg0.Text(e.src))
+		if raw != "" && !isGoBuiltinType(raw) {
+			return "*" + raw
+		}
+	}
+	return ""
 }
 
 func (e *goExtractor) extractGoHigherOrderFuncReturnType(val *gotreesitter.Node) string {
@@ -1299,6 +1370,11 @@ func (e *goExtractor) populateGoLocalRHS(lv *parser.ParsedLocalVar, rhs *gotrees
 			}
 		}
 	case "call_expression":
+		if newType := e.extractGoNewCallType(rhs); newType != "" {
+			lv.ExplicitType = newType
+			lv.IsConstructor = true
+			return
+		}
 		if fn := rhs.ChildByFieldName("function", e.lang); fn != nil {
 			for fn != nil && fn.Type(e.lang) == "parenthesized_expression" {
 				fn = fn.NamedChild(0)

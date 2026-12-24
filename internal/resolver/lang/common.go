@@ -1292,7 +1292,11 @@ func isTestFileRelPath(p string) bool {
 func lookupFieldOnParsedClass(cls parser.ParsedClass, fieldName, fallbackPkg string) (resolver.TypeInfo, bool) {
 	for _, f := range cls.Fields {
 		if f.Name == fieldName && f.Type != "" {
-			return resolver.TypeInfo{Name: resolver.StripTypeDecorations(f.Type), Package: fallbackPkg}, true
+			return resolver.TypeInfo{
+				Name:        resolver.StripTypeDecorations(f.Type),
+				ElementType: resolver.ExtractContainerElementType(f.Type),
+				Package:     fallbackPkg,
+			}, true
 		}
 	}
 	for _, b := range cls.Bases {

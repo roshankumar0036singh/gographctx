@@ -654,3 +654,144 @@ func ContextRender(r Render) error {
 		}
 	})
 }
+
+func TestGoCobraPatternsPackageVarDottedRangeAndExternalFlags(t *testing.T) {
+	repo := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/cobra\n\ngo 1.22\n",
+		"command.go": `package cobra
+
+import flag "example.com/external/pflag"
+
+type Command struct {
+	commands []*Command
+	flags    *flag.FlagSet
+}
+
+func (c *Command) Name() string { return "" }
+func (c *Command) Flags() *flag.FlagSet { return c.flags }
+func RemoveCompCmd(rootCmd *Command) {
+	for _, cmd := range rootCmd.commands {
+		_ = cmd.Name()
+	}
+}
+`,
+		"doc/vars.go": `package doc
+
+import "example.com/cobra"
+
+var echoCmd = &cobra.Command{}
+`,
+		"doc/use_test.go": `package doc
+
+import (
+	"bytes"
+	"testing"
+)
+
+func TestUse(t *testing.T, err error, x any) {
+	_ = echoCmd.Name()
+	_ = len(echoCmd.Name())
+	buf := new(bytes.Buffer)
+	_ = buf.String()
+	_ = err.Error()
+	_ = echoCmd.Flags().String()
+	_ = x.Name()
+}
+`,
+	}
+	var inputs []parser.FileInput
+	for rel, content := range files {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rel != "go.mod" {
+			inputs = append(inputs, parser.FileInput{Path: rel, Source: []byte(content)})
+		}
+	}
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), inputs)
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse errors: %v %+v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex, RepoRoot: repo}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch pf.Path {
+			case "command.go":
+				var gotCmdName bool
+				for _, c := range fr.Resolved {
+					if c.CallerQName == "cobra::RemoveCompCmd" && c.TargetQName == "cobra::Command::Name" {
+						gotCmdName = true
+					}
+				}
+				if !gotCmdName {
+					t.Fatalf("expected dotted range loop cmd.Name() to resolve; resolved=%+v", fr.Resolved)
+				}
+			case "doc/use_test.go":
+				var gotEchoName, gotFlags bool
+				for _, c := range fr.Resolved {
+					if c.Line == 15 {
+						t.Fatalf("negative: untyped x.Name() must not resolve: %+v", c)
+					}
+					if c.CallerQName == "doc::TestUse" && c.TargetQName == "cobra::Command::Name" {
+						gotEchoName = true
+					}
+					if c.CallerQName == "doc::TestUse" && c.TargetQName == "cobra::Command::Flags" {
+						gotFlags = true
+					}
+				}
+				if !gotEchoName || !gotFlags {
+					t.Fatalf("expected cross-file echoCmd.Name() (%v) and echoCmd.Flags() (%v) to resolve; resolved=%+v", gotEchoName, gotFlags, fr.Resolved)
+				}
+				extLines := map[uint32]bool{}
+				var unresX bool
+				for _, u := range fr.Unresolved {
+					if u.Status == graph.CallStatusExternal {
+						extLines[u.Line] = true
+					}
+					if u.CalleeExpr == "x.Name" && u.Status == graph.CallStatusUnresolved {
+						unresX = true
+					}
+				}
+				for _, ln := range []uint32{10, 12, 13, 14} {
+					if !extLines[ln] {
+						t.Fatalf("expected external status at line %d; unresolved=%+v", ln, fr.Unresolved)
+					}
+				}
+				if !unresX {
+					t.Fatalf("expected x.Name() to remain CallStatusUnresolved; unresolved=%+v", fr.Unresolved)
+				}
+			}
+		}
+	})
+}
