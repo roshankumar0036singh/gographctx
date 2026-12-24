@@ -39,7 +39,9 @@
 
 ## 交互式终端演示
 
-https://github.com/user-attachments/assets/1860bab0-2dd6-4f5e-a454-feb57255c113
+<p align="center">
+  <img src="docs/assets/gographctx-demo.gif" alt="GoGraphCtx 终端演示" width="100%"/>
+</p>
 
 <details>
 <summary><strong>查看架构与性能对比图解</strong></summary>

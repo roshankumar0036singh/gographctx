@@ -42,7 +42,9 @@
 
 ## Short Interactive Demo
 
-https://github.com/user-attachments/assets/1860bab0-2dd6-4f5e-a454-feb57255c113
+<p align="center">
+  <img src="docs/assets/gographctx-demo.gif" alt="GoGraphCtx Terminal Demo: 533ms indexing, get_impact MCP response, and 22.8ms live file watch" width="100%"/>
+</p>
 
 <details>
 <summary><strong>View Architecture &amp; Comparison Visual</strong></summary>

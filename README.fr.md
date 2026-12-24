@@ -39,7 +39,9 @@
 
 ## Démo Interactive
 
-https://github.com/user-attachments/assets/1860bab0-2dd6-4f5e-a454-feb57255c113
+<p align="center">
+  <img src="docs/assets/gographctx-demo.gif" alt="Démo terminal GoGraphCtx" width="100%"/>
+</p>
 
 <details>
 <summary><strong>Voir l'Infographie Comparative et d'Architecture</strong></summary>

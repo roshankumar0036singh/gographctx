@@ -39,7 +39,9 @@
 
 ## 터미널 데모
 
-https://github.com/user-attachments/assets/1860bab0-2dd6-4f5e-a454-feb57255c113
+<p align="center">
+  <img src="docs/assets/gographctx-demo.gif" alt="GoGraphCtx 터미널 데모" width="100%"/>
+</p>
 
 <details>
 <summary><strong>아키텍처 및 비교 인포그래픽 보기</strong></summary>
