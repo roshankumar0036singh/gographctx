@@ -674,3 +674,49 @@ func TestRunDoctor(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIFlagErrors(t *testing.T) {
+	repo := t.TempDir()
+	missing := filepath.Join(repo, "missing.rc")
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		code    int
+		message string
+	}{
+		{"no command", nil, 2, "Usage"},
+		{"unknown command", []string{"invalid"}, 2, "unknown command"},
+		{"unknown flag", []string{"version", "--unknown"}, 2, "flag provided but not defined: -unknown"},
+		{"missing value", []string{"version", "--format"}, 2, "flag needs an argument: -format"},
+		{"unsupported format", []string{"index", repo, "--format", "xml"}, 2, "invalid --format"},
+		{"invalid worker count", []string{"index", repo, "--workers", "many"}, 2, "invalid value"},
+		{"missing config", []string{"index", repo, "--config", missing}, 1, "missing.rc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), tc.args, strings.NewReader(""), &stdout, &stderr)
+			if code != tc.code || stdout.Len() != 0 || !strings.Contains(stderr.String(), tc.message) {
+				t.Fatalf("got exit %d, stdout %q, stderr %q; want exit %d, empty stdout and stderr containing %q",
+					code, stdout.String(), stderr.String(), tc.code, tc.message)
+			}
+		})
+	}
+}
+
+func TestWorkerFlagPrecedence(t *testing.T) {
+	repo := t.TempDir()
+	path := filepath.Join(repo, "custom.rc")
+	if err := os.WriteFile(path, []byte("workers = 2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GGCTX_WORKERS", "3")
+	for _, tc := range []struct{ flag, want int }{{0, 3}, {4, 4}} {
+		cfg, err := loadRepoConfig(repo, commonFlags{configPath: path, workers: tc.flag})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Workers != tc.want {
+			t.Errorf("workers flag %d: got %d, want %d", tc.flag, cfg.Workers, tc.want)
+		}
+	}
+}

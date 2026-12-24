@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -195,5 +196,40 @@ func TestConfigValidationAndMalformedErrors(t *testing.T) {
 		if err := c.Validate(); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("%s: Validate() = %v, want ErrInvalidConfig", tc.name, err)
 		}
+	}
+}
+
+func TestInvalidConfigValuesReportKeyAndLine(t *testing.T) {
+	for _, key := range []string{
+		"workers", "token_budget", "debounce_ms", "wal_compact_bytes",
+		"max_call_chain_depth", "max_search_results", "compress_snapshots",
+		"sync_writes", "use_gitignore", "follow_symlinks",
+	} {
+		t.Run(key, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), DefaultRCFileName)
+			if err := os.WriteFile(path, []byte("# settings\n"+key+" = invalid"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadFromFile(path)
+			if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), path+":2") || !strings.Contains(err.Error(), key) {
+				t.Fatalf("got %v, want ErrInvalidConfig identifying %s on line 2 of %s", err, key, path)
+			}
+		})
+	}
+}
+
+func TestLoadFromFileRejectsInvalidOverride(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultRCFileName)
+	if err := os.WriteFile(path, []byte("workers = 2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"many", "0"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("GGCTX_WORKERS", value)
+			_, err := LoadFromFile(path)
+			if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "workers") {
+				t.Fatalf("GGCTX_WORKERS=%q: got %v, want invalid workers error", value, err)
+			}
+		})
 	}
 }
