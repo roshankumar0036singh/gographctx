@@ -199,7 +199,7 @@ func ImportBundle(bundlePath, targetStoreDir string, overwrite bool) (BundleMeta
 		if err != nil {
 			return BundleMetadata{}, fmt.Errorf("storage: read bundle tar: %w", err)
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg {
 			if hdr.Typeflag == tar.TypeDir {
 				trimmed := strings.TrimSuffix(hdr.Name, "/")
 				if trimmed == "." {
