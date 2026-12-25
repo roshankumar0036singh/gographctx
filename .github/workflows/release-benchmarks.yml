@@ -33,7 +33,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.26"
+          check-latest: true
 
       - name: Setup Python & Node toolchains for comparator benchmarks
         uses: actions/setup-python@v5
