@@ -35,6 +35,12 @@ jobs:
       - name: Fuzz storage snapshot and WAL decoder (60s)
         run: go test -run=^$ -fuzz=FuzzSnapshotAndWALDecode -fuzztime=60s ./internal/storage
 
+      - name: Fuzz storage snapshot, WAL, and bundle import (30s each)
+        run: |
+          go test -run=^$ -fuzz=FuzzDecodeSnapshot -fuzztime=30s ./internal/storage
+          go test -run=^$ -fuzz=FuzzReplayWAL -fuzztime=30s ./internal/storage
+          go test -run=^$ -fuzz=FuzzImportBundle -fuzztime=30s ./internal/storage
+
       - name: Fuzz MCP stdio wire framing (45s)
         run: go test -run=^$ -fuzz=FuzzMCPReadRPCMessage -fuzztime=45s ./internal/mcp
 

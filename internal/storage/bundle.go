@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -198,9 +199,28 @@ func ImportBundle(bundlePath, targetStoreDir string, overwrite bool) (BundleMeta
 		if err != nil {
 			return BundleMetadata{}, fmt.Errorf("storage: read bundle tar: %w", err)
 		}
-		base := filepath.Base(hdr.Name)
+		if hdr.Typeflag != tar.TypeReg {
+			if hdr.Typeflag == tar.TypeDir {
+				trimmed := strings.TrimSuffix(hdr.Name, "/")
+				if trimmed == "." {
+					continue
+				}
+				if _, vErr := validateBundleEntryName(trimmed); vErr != nil {
+					return BundleMetadata{}, vErr
+				}
+				continue
+			}
+			return BundleMetadata{}, fmt.Errorf("storage: unsupported non-regular tar entry %q (type %d)", hdr.Name, hdr.Typeflag)
+		}
+		base, err := validateBundleEntryName(hdr.Name)
+		if err != nil {
+			return BundleMetadata{}, err
+		}
 		if hdr.Size < 0 || hdr.Size > 512*1024*1024 {
 			return BundleMetadata{}, fmt.Errorf("storage: invalid entry size for %q", hdr.Name)
+		}
+		if base != SnapshotFileName && base != "manifest.json" && base != bundleMetaFileName {
+			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
 		if err != nil {
@@ -275,4 +295,25 @@ func atomicWriteBytes(dst string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+// validateBundleEntryName enforces strict top-level containment for tar entries
+// inside a .ggctx.tar.gz bundle, rejecting absolute paths, backslashes, and ".." traversal.
+func validateBundleEntryName(raw string) (string, error) {
+	if raw == "" || strings.ContainsRune(raw, '\x00') || strings.ContainsRune(raw, '\\') {
+		return "", fmt.Errorf("storage: invalid bundle entry name %q", raw)
+	}
+	if strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("storage: absolute bundle entry path %q", raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("storage: path traversal in bundle entry %q", raw)
+		}
+	}
+	cleaned := path.Clean(raw)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.ContainsRune(cleaned, '/') {
+		return "", fmt.Errorf("storage: disallowed bundle entry path %q", raw)
+	}
+	return cleaned, nil
 }
