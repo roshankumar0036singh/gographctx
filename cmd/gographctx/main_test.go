@@ -674,3 +674,48 @@ func TestRunDoctor(t *testing.T) {
 		}
 	})
 }
+
+func TestCLISubcommandsQuietFlag(t *testing.T) {
+	ctx := context.Background()
+	repo := createCLIFixtureRepo(t)
+
+	// index --quiet --verbose should suppress both stdout summary and stderr verbose logs.
+	var out, errOut strings.Builder
+	if code := run(ctx, []string{"index", "--quiet", "--verbose", repo}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("index --quiet failed with code %d: %s", code, errOut.String())
+	}
+	if out.Len() != 0 || errOut.Len() != 0 {
+		t.Fatalf("expected no output for index --quiet, got out=%q err=%q", out.String(), errOut.String())
+	}
+
+	// export -q
+	out.Reset()
+	errOut.Reset()
+	bundle := filepath.Join(t.TempDir(), "out.ggctx.tar.gz")
+	if code := run(ctx, []string{"export", "-q", "--out", bundle, repo}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("export -q failed with code %d: %s", code, errOut.String())
+	}
+	if out.Len() != 0 || errOut.Len() != 0 {
+		t.Fatalf("expected no output for export -q, got out=%q err=%q", out.String(), errOut.String())
+	}
+
+	// doctor --quiet
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"doctor", "--quiet", repo}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("doctor --quiet failed with code %d: %s", code, errOut.String())
+	}
+	if out.Len() != 0 || errOut.Len() != 0 {
+		t.Fatalf("expected no output for doctor --quiet, got out=%q err=%q", out.String(), errOut.String())
+	}
+
+	// clean -q
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"clean", "-q", repo}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("clean -q failed with code %d: %s", code, errOut.String())
+	}
+	if out.Len() != 0 || errOut.Len() != 0 {
+		t.Fatalf("expected no output for clean -q, got out=%q err=%q", out.String(), errOut.String())
+	}
+}
