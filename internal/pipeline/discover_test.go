@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -125,5 +126,90 @@ func TestDiscoverFilesSymlinkHandling(t *testing.T) {
 	}
 	if followRes.Stats.MatchedFiles != 2 || followRes.Stats.SymlinksSkipped != 1 {
 		t.Fatalf("expected 2 matched files and 1 circular loop skipped, got files=%+v stats=%+v", followRes.Files, followRes.Stats)
+	}
+}
+
+func TestDiscoverFilesMutualSymlinkCyclesAndBrokenLinks(t *testing.T) {
+	root := t.TempDir()
+	dirA := filepath.Join(root, "a")
+	dirB := filepath.Join(root, "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatalf("MkdirAll(a) failed: %v", err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatalf("MkdirAll(b) failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "a.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(a.go) failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "b.go"), []byte("package b\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(b.go) failed: %v", err)
+	}
+
+	if err := os.Symlink(dirB, filepath.Join(dirA, "to_b")); err != nil {
+		t.Skipf("directory symlinks not permitted in test environment: %v", err)
+	}
+	if err := os.Symlink(dirA, filepath.Join(dirB, "to_a")); err != nil {
+		t.Skipf("directory symlinks not permitted in test environment: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "does_not_exist.go"), filepath.Join(root, "broken.go")); err != nil {
+		t.Skipf("file symlinks not permitted in test environment: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.FollowSymlinks = false
+	skipRes, err := pipeline.DiscoverFiles(context.Background(), root, cfg, nil)
+	if err != nil {
+		t.Fatalf("DiscoverFiles(FollowSymlinks=false) failed: %v", err)
+	}
+	if skipRes.Stats.MatchedFiles != 2 || skipRes.Stats.SymlinksSkipped != 3 {
+		t.Fatalf("expected 2 matched and 3 skipped when FollowSymlinks=false, got files=%+v stats=%+v", skipRes.Files, skipRes.Stats)
+	}
+
+	cfg.FollowSymlinks = true
+	followRes, err := pipeline.DiscoverFiles(context.Background(), root, cfg, nil)
+	if err != nil {
+		t.Fatalf("DiscoverFiles(FollowSymlinks=true) failed: %v", err)
+	}
+	if followRes.Stats.MatchedFiles < 2 || followRes.Stats.SymlinksSkipped != 3 {
+		t.Fatalf("expected >=2 matched and 3 skipped (2 cycles + 1 broken) when FollowSymlinks=true, got files=%+v stats=%+v", followRes.Files, followRes.Stats)
+	}
+}
+
+func TestDiscoverFilesPermissionErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 0000 does not restrict owner reads on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses filesystem permission checks")
+	}
+
+	root := t.TempDir()
+	unreadableFile := filepath.Join(root, "secret.go")
+	if err := os.WriteFile(unreadableFile, []byte("package secret\n"), 0o000); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableFile, 0o600) })
+
+	cfg := config.DefaultConfig()
+	res, err := pipeline.DiscoverFiles(context.Background(), root, cfg, nil)
+	if err != nil {
+		t.Fatalf("DiscoverFiles with unreadable file failed: %v", err)
+	}
+	if res.Stats.MatchedFiles != 1 || res.Files[0].RelPath != "secret.go" {
+		t.Fatalf("expected secret.go to be discovered via stat, got %+v", res.Files)
+	}
+
+	lockedDir := filepath.Join(root, "locked")
+	if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.Chmod(lockedDir, 0o000); err != nil {
+		t.Fatalf("Chmod failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+
+	if _, err := pipeline.DiscoverFiles(context.Background(), root, cfg, nil); err == nil {
+		t.Fatalf("expected permission error when reading chmod 0000 directory")
 	}
 }
