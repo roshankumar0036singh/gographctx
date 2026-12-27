@@ -43,7 +43,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.26"
+          check-latest: true
 
       - name: Run full end-to-end integration and race suite
         shell: bash
