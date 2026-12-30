@@ -323,6 +323,7 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 	imports, err := r.ResolveImports(ctx, file, rc)
 	if err == nil {
 		impByAlias := indexGoImportsByAlias(imports)
+		bindGoTypeParamConstraints(tm, file, impByAlias, file.Package)
 		paramsByFn := make(map[string]map[string]bool, len(file.Functions))
 		for _, fn := range file.Functions {
 			pm := make(map[string]bool, len(fn.Params))
@@ -1895,4 +1896,115 @@ func (r *GoResolver) ResolveReferences(
 		}
 	}
 	return ResolveFileReferences(file, rc, imports, types), nil
+}
+
+func parseGoTypeParamEntry(raw string) (string, string, bool) {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	name := fields[0]
+	constraint := strings.Join(fields[1:], " ")
+	return name, constraint, true
+}
+
+func bindGoTypeParamConstraints(tm *resolver.TypeMap, file *parser.ParsedFile, impByAlias map[string]resolver.ResolvedImport, fileScope string) {
+	if tm == nil || file == nil {
+		return
+	}
+	classTP := make(map[string]map[string]string)
+	for _, cls := range file.Classes {
+		if len(cls.TypeParams) == 0 {
+			continue
+		}
+		m := make(map[string]string, len(cls.TypeParams))
+		for _, tp := range cls.TypeParams {
+			if name, constraint, ok := parseGoTypeParamEntry(tp); ok {
+				m[name] = constraint
+			}
+		}
+		if len(m) > 0 {
+			classTP[cls.Name] = m
+		}
+	}
+
+	for _, fn := range file.Functions {
+		tpMap := make(map[string]string)
+		if fn.ReceiverType != "" {
+			baseRecv := strings.TrimPrefix(strings.TrimSpace(fn.ReceiverType), "*")
+			if idx := strings.IndexByte(baseRecv, '['); idx > 0 {
+				baseRecv = baseRecv[:idx]
+			}
+			for k, v := range classTP[baseRecv] {
+				tpMap[k] = v
+			}
+		}
+		for _, tp := range fn.TypeParams {
+			if name, constraint, ok := parseGoTypeParamEntry(tp); ok {
+				tpMap[name] = constraint
+			}
+		}
+		if len(tpMap) == 0 {
+			continue
+		}
+
+		resolveConstraint := func(rawType string) (resolver.TypeInfo, bool) {
+			base := resolver.StripTypeDecorations(rawType)
+			constraint, ok := tpMap[base]
+			if !ok {
+				return resolver.TypeInfo{}, false
+			}
+			if constraint == "" || constraint == "any" || constraint == "comparable" || constraint == "interface{}" || strings.ContainsAny(constraint, "|~{") {
+				return resolver.TypeInfo{}, false
+			}
+			cBase := resolver.StripTypeDecorations(constraint)
+			if cBase == "" {
+				return resolver.TypeInfo{}, false
+			}
+			pkg := fileScope
+			qname := ""
+			if dot := strings.LastIndexByte(cBase, '.'); dot > 0 {
+				alias := cBase[:dot]
+				sym := cBase[dot+1:]
+				if imp, okImp := impByAlias[alias]; okImp && imp.ImportPath != "" {
+					pkg = imp.ImportPath
+					if imp.TargetFile != "" {
+						qname = imp.ImportPath + "::" + sym
+					}
+				}
+			} else if pkg != "" {
+				qname = pkg + "::" + cBase
+			}
+			return resolver.TypeInfo{
+				Name:       cBase,
+				QName:      qname,
+				Package:    pkg,
+				Origin:     resolver.OriginParameter,
+				Confidence: 0.97,
+			}, true
+		}
+
+		for _, p := range fn.Params {
+			if info, ok := resolveConstraint(p.Type); ok {
+				info.Line = fn.StartLine
+				tm.Set(fn.QName, p.Name, info)
+			} else if elem := resolver.ExtractContainerElementType(p.Type); elem != "" {
+				if elemInfo, okElem := resolveConstraint(elem); okElem {
+					if existing, found := tm.Lookup(fn.QName, p.Name); found {
+						existing.ElementType = elemInfo.Name
+						tm.Set(fn.QName, p.Name, existing)
+					}
+				}
+			}
+		}
+		for _, lv := range file.LocalVars {
+			if lv.ScopeQName != fn.QName || lv.ExplicitType == "" {
+				continue
+			}
+			if info, ok := resolveConstraint(lv.ExplicitType); ok {
+				info.Line = lv.Line
+				tm.Set(fn.QName, lv.Name, info)
+			}
+		}
+	}
 }
