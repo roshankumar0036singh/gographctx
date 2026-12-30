@@ -1,0 +1,106 @@
+name: Publish to MCP Registry
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to publish to MCP Registry (e.g. v0.3.0)"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to MCP Registry (e.g. v0.3.0)"
+        required: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: mcp-registry-${{ inputs.tag || github.event.inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.38
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.event.inputs.tag }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for and download linux_amd64 MCPB bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          ASSET="gographctx_${{ steps.meta.outputs.version }}_linux_amd64.mcpb"
+          mkdir -p dist/mcpb
+          for attempt in $(seq 1 24); do
+            if gh release download "$TAG" --pattern "$ASSET" --dir dist/mcpb --clobber 2>/dev/null; then
+              echo "Downloaded ${ASSET} on attempt ${attempt}"
+              exit 0
+            fi
+            echo "Waiting for ${ASSET} on release ${TAG} (attempt ${attempt}/24)..."
+            sleep 15
+          done
+          echo "::error::Timed out waiting for ${ASSET} on release ${TAG}"
+          exit 1
+
+      - name: Update server.json with release version and MCPB SHA-256
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          ASSET="gographctx_${VER}_linux_amd64.mcpb"
+          SHA256="$(sha256sum "dist/mcpb/${ASSET}" | awk '{print $1}')"
+          TAG="$TAG" VER="$VER" ASSET="$ASSET" SHA256="$SHA256" python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path("server.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          asset = os.environ["ASSET"]
+          sha = os.environ["SHA256"]
+          data["version"] = ver
+          data["packages"] = [
+              {
+                  "registryType": "mcpb",
+                  "identifier": f"https://github.com/roshankumar0036singh/gographctx/releases/download/{tag}/{asset}",
+                  "fileSha256": sha,
+                  "transport": {"type": "stdio"},
+              }
+          ]
+          p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+          cat server.json
+
+      - name: Download mcp-publisher
+        run: |
+          set -euo pipefail
+          ARCHIVE="mcp-publisher_linux_amd64.tar.gz"
+          URL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${ARCHIVE}"
+          curl --fail --location --silent --show-error --output "${ARCHIVE}" "${URL}"
+          tar -xzf "${ARCHIVE}" mcp-publisher
+          chmod +x mcp-publisher
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+
+      - name: Login to MCP Registry (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to MCP Registry
+        run: ./mcp-publisher publish server.json

@@ -58,12 +58,22 @@ func BuildSymbolFragment(pf *parser.ParsedFile) (graph.FileFragment, error) {
 		})
 	}
 
+	var occOffset uint16
+	if pf.BuildTags != "" {
+		var h uint32 = 2166136261
+		for i := 0; i < len(pf.BuildTags); i++ {
+			h ^= uint32(pf.BuildTags[i])
+			h *= 16777619
+		}
+		occOffset = uint16(h) | 0x8000
+	}
+
 	counts := make(map[string]uint16)
 	nextOcc := func(kind graph.NodeKind, qname string) uint16 {
 		key := kind.String() + "|" + qname
 		occ := counts[key]
 		counts[key] = occ + 1
-		return occ
+		return occOffset + occ
 	}
 
 	classUIDByQName := make(map[string]graph.UID, len(pf.Classes))

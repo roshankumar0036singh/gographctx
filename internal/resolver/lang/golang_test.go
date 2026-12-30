@@ -281,7 +281,11 @@ func main() {
 		return false
 	}
 
-	// Verify strong-tier resolutions in internal/service/service.go.
+	// Verify strong-tier resolutions in internal/service/service.go:
+	// - TierLocal: localHelper()
+	// - TierSamePackage: normalizeID() in helpers.go
+	// - TierSelf via embedded struct: s.Audit()
+	// - TierReceiverType: s.repo.Load() -> ReaderStore::Load
 	if !hasResolved(serviceRes, "internal/service::localHelper", resolver.TierLocal) {
 		t.Fatalf("expected TierLocal for localHelper(): %+v", serviceRes.Resolved)
 	}
@@ -295,7 +299,11 @@ func main() {
 		t.Fatalf("expected TierReceiverType for s.repo.Load(): %+v", serviceRes.Resolved)
 	}
 
-	// Verify main.go cross-package calls and inferred receiver methods.
+	// Verify main.go cross-package calls & inferred receiver methods + embedded method:
+	// - store.NewMemoryRepo() -> TierQualifiedImport
+	// - service.NewOrderService() -> TierQualifiedImport
+	// - svc.Fetch() -> TierReceiverType
+	// - svc.Audit() -> TierReceiverType via embedded BaseAuditor
 	if !hasResolved(mainRes, "internal/store::NewMemoryRepo", resolver.TierQualifiedImport) ||
 		!hasResolved(mainRes, "internal/service::NewOrderService", resolver.TierQualifiedImport) ||
 		!hasResolved(mainRes, "internal/service::OrderService::Fetch", resolver.TierReceiverType) ||
@@ -306,7 +314,7 @@ func main() {
 		t.Fatalf("expected 100%% (4/4) internal calls resolved in main.go; got resolved=%d unresolved=%d", len(mainRes.Resolved), len(mainRes.Unresolved))
 	}
 
-	// Verify stdlib fmt.Sprintf in service.go is classified external.
+	// Verify stdlib fmt.Sprintf in service.go is classified external (never emitted as CALLS).
 	var sawFmtExternal bool
 	for _, uc := range serviceRes.Unresolved {
 		if uc.CalleeExpr == "fmt.Sprintf" && uc.Status == graph.CallStatusExternal && uc.Tier == resolver.TierUnresolved {
@@ -317,7 +325,7 @@ func main() {
 		t.Fatalf("expected fmt.Sprintf recorded as CallStatusExternal in service.go: %+v", serviceRes.Unresolved)
 	}
 
-	// Verify MemoryRepo satisfies ReaderStore.
+	// Verify DetectInterfaceSatisfaction recognizes MemoryRepo satisfies ReaderStore.
 	var sawSatisfaction bool
 	for _, sat := range sats {
 		if sat.StructQName == "internal/store::MemoryRepo" &&
@@ -368,7 +376,10 @@ func main() {
 		t.Error("DefinedReaderImpl should not satisfy DefinedReader")
 	}
 
-	// Verify ResolveReferences resolves non-call Go references.
+	// Verify ResolveReferences resolves non-call Go references:
+	// - service.go -> store::Order (type_use from Fetch return type)
+	// - service.go -> OrderService::repo (field_read from s.repo.Load())
+	// - store.go -> Order::ID (composite_field from &Order{ID: id})
 	hasRef := func(fr *resolver.FileResolution, targetQName, refKind string) bool {
 		for _, rr := range fr.References {
 			if rr.TargetQName == targetQName && (refKind == "" || rr.RefKind == refKind) {

@@ -24,7 +24,7 @@ import (
 )
 
 // Version is injected at build time via -ldflags; defaults to dev version.
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 type commonFlags struct {
 	configPath string
@@ -79,6 +79,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer, errOut
 		return runClean(rest, out, errOut)
 	case "doctor":
 		return runDoctor(rest, out, errOut)
+	case "completion":
+		return runCompletion(rest, out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q\n\n", subcmd)
 		printUsage(errOut)
@@ -272,8 +274,10 @@ func runServe(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var cf commonFlags
+	var httpAddr string
 	registerCommonFlags(fs, &cf, "json")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
+	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true})); err != nil {
 		return 2
 	}
 
@@ -303,6 +307,13 @@ func runServe(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 		DefaultTokenBudget: cfg.TokenBudget,
 	})
 	srv := mcp.NewServer(handler, in, out, errOut)
+	if strings.TrimSpace(httpAddr) != "" {
+		if err := srv.ServeHTTP(ctx, httpAddr); err != nil {
+			_, _ = fmt.Fprintf(errOut, "mcp http server error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 	if err := srv.Serve(ctx); err != nil {
 		_, _ = fmt.Fprintf(errOut, "mcp server error: %v\n", err)
 		return 1
@@ -315,9 +326,11 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	var noMCP bool
+	var httpAddr string
 	registerCommonFlags(fs, &cf, "text")
 	fs.BoolVar(&noMCP, "no-mcp", false, "run file watcher only without stdio MCP server")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
+	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true})); err != nil {
 		return 2
 	}
 
@@ -379,8 +392,14 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 			DefaultTokenBudget: cfg.TokenBudget,
 		})
 		srv := mcp.NewServer(handler, in, out, errOut)
-		if err := srv.Serve(watchCtx); err != nil {
-			_, _ = fmt.Fprintf(errOut, "mcp server error: %v\n", err)
+		var srvErr error
+		if strings.TrimSpace(httpAddr) != "" {
+			srvErr = srv.ServeHTTP(watchCtx, httpAddr)
+		} else {
+			srvErr = srv.Serve(watchCtx)
+		}
+		if srvErr != nil {
+			_, _ = fmt.Fprintf(errOut, "mcp server error: %v\n", srvErr)
 			cancel()
 			<-watchErrCh
 			return 1
@@ -537,7 +556,14 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 			}
 		}
 		if limitArg > 0 {
-			argMap["limit"] = limitArg
+			switch toolName {
+			case "trace_path":
+				argMap["max_paths"] = limitArg
+			case "get_symbol_source":
+				argMap["max_lines"] = limitArg
+			default:
+				argMap["limit"] = limitArg
+			}
 		}
 		encoded, _ := json.Marshal(argMap)
 		payloadJSON = encoded
@@ -826,8 +852,8 @@ Usage:
 
 Commands:
   index <path>                 Index a repository to .ggctx/index.ggctx
-  serve [path]                 Start MCP JSON-RPC server over stdio
-  watch [path]                 Watch repository changes and serve/update live graph
+  serve [path] [--http addr]   Start MCP JSON-RPC server over stdio or HTTP/SSE
+  watch [path] [--http addr]   Watch repository changes and serve/update live graph
   query <tool> [args]          Run an MCP tool query against the indexed graph
   stats <path>                 Display index statistics without tree-sitter overhead
   export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
@@ -835,6 +861,7 @@ Commands:
   clean [path]                 Remove index artifacts from the store directory
   doctor [path]                Validate config, ignore files, snapshot integrity, and print MCP snippet
   version                      Print gographctx and index format version
+  completion <shell>           Generate shell completion script
 
 Common Flags:
   --config <file>              Path to .ggctxrc config file

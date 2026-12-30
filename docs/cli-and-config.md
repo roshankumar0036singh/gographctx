@@ -28,16 +28,29 @@ gographctx <command> [flags] [args]
 | Command | Purpose |
 |---|---|
 | `gographctx index <path>` | Discover, parse, resolve, and persist `.ggctx/index.ggctx` + `manifest.json` |
-| `gographctx serve [path]` | Load (or build) the index and start the MCP JSON-RPC stdio server |
-| `gographctx watch [path]` | Watch filesystem changes incrementally while serving MCP over stdio (or `--no-mcp` headless) |
+| `gographctx serve [path] [--http addr]` | Load (or build) the index and start the MCP JSON-RPC server over stdio or Streamable HTTP/SSE (`--http 127.0.0.1:8765`) |
+| `gographctx watch [path] [--http addr]` | Watch filesystem changes incrementally while serving MCP over stdio, HTTP/SSE, or `--no-mcp` headless |
 | `gographctx query <tool> [arguments] --path <repo>` | Execute any of the 13 MCP tools from the CLI (`--format json` or `text`) |
 | `gographctx stats <path>` | Read repository graph & resolution stats directly from `.ggctx/index.ggctx` |
 | `gographctx export [path] --out <bundle.ggctx.tar.gz>` | Export the existing index store to a portable bundle |
 | `gographctx import <bundle.ggctx.tar.gz> [path]` | Import a bundle into the target repository's index store |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
+| `gographctx completion <shell>` | Generate shell tab-completion scripts |
+
+### Shell completion
+
+Generate a script for your shell. Completion suggests commands, MCP tool names
+after `query`, and supported shell names after `completion`.
+
+- **Bash:** `source <(gographctx completion bash)`
+- **Zsh:** run `autoload -Uz compinit && compinit`, then `source <(gographctx completion zsh)`
+- **Fish:** `gographctx completion fish | source`
+- **PowerShell:** `gographctx completion powershell | Out-String | Invoke-Expression`
+
+Run the appropriate command in your shell profile to enable completion in new sessions.
 
 ### Query Flags
-In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>`, `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
+In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>` (mapped to `max_paths` for `trace_path` and `max_lines` for `get_symbol_source`), `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
 
 ### Portable index bundles
 

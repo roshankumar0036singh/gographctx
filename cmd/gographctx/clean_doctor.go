@@ -72,6 +72,69 @@ var cleanArtifactNames = map[string]bool{
 	storage.WALFileName + ".tmp":      true, // interrupted atomic WAL write
 	"wal.log":                         true, // legacy WAL filename retained for cleanup
 	"manifest.json":                   true,
+	"manifest.json.tmp":               true, // interrupted atomic manifest write
+}
+
+func isCleanArtifactName(name string) bool {
+	return cleanArtifactNames[name] || strings.HasPrefix(name, ".ggctx-tmp-")
+}
+
+func isProtectedCleanPath(absRoot, storeDir string) (bool, string) {
+	canonicalPath := func(p string) string {
+		clean := filepath.Clean(p)
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			return filepath.Clean(resolved)
+		}
+		return clean
+	}
+	isSameOrUnder := func(target, base string) bool {
+		rel, err := filepath.Rel(base, target)
+		if err != nil {
+			return false
+		}
+		return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	}
+	canonStore := canonicalPath(storeDir)
+	canonRoot := canonicalPath(absRoot)
+	if canonStore == canonRoot {
+		return true, "repository root"
+	}
+	gitEntry := filepath.Join(canonRoot, ".git")
+	if gi, err := os.Stat(gitEntry); err == nil {
+		if gi.IsDir() {
+			if isSameOrUnder(canonStore, canonicalPath(gitEntry)) {
+				return true, "Git administrative directory"
+			}
+		} else {
+			if raw, rerr := os.ReadFile(gitEntry); rerr == nil {
+				for _, line := range strings.Split(string(raw), "\n") {
+					if strings.HasPrefix(strings.TrimSpace(line), "gitdir:") {
+						gd := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "gitdir:"))
+						if !filepath.IsAbs(gd) {
+							gd = filepath.Join(canonRoot, gd)
+						}
+						canonGD := canonicalPath(gd)
+						if isSameOrUnder(canonStore, canonGD) {
+							return true, "Git worktree metadata directory"
+						}
+						// Check commondir parent for linked worktrees as well.
+						if cdRaw, cdErr := os.ReadFile(filepath.Join(canonGD, "commondir")); cdErr == nil {
+							cd := strings.TrimSpace(string(cdRaw))
+							if cd != "" {
+								if !filepath.IsAbs(cd) {
+									cd = filepath.Join(canonGD, cd)
+								}
+								if isSameOrUnder(canonStore, canonicalPath(cd)) {
+									return true, "Git common administrative directory"
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false, ""
 }
 
 func parseRepoCommandFlags(name string, args []string, errOut io.Writer) (commonFlags, string, string, int) {
@@ -147,6 +210,10 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 		_, _ = fmt.Fprintf(errOut, "store path %s is not a directory\n", storeDir)
 		return 1
 	}
+	if protected, reason := isProtectedCleanPath(absRoot, storeDir); protected {
+		_, _ = fmt.Fprintf(errOut, "refusing to clean %s: resolves to %s\n", storeDir, reason)
+		return 1
+	}
 	report.Existed = true
 
 	entries, err := os.ReadDir(storeDir)
@@ -158,7 +225,7 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 	var toRemove []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !cleanArtifactNames[name] {
+		if entry.IsDir() || !isCleanArtifactName(name) {
 			_, _ = fmt.Fprintf(errOut, "refusing to clean %s: unexpected non-index entry %q\n", storeDir, name)
 			return 1
 		}

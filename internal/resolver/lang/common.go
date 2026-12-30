@@ -433,6 +433,12 @@ func resolveInitialCallSegmentType(
 		return resolver.TypeInfo{}, false
 	}
 	if info, ok := resolver.LookupFlat(types, callerQName, callName); ok && info.CallableQName == "" {
+		if strings.HasPrefix(info.Name, "func()") {
+			if ret := extractPrimaryInnerType(strings.TrimSpace(strings.TrimPrefix(info.Name, "func()"))); ret != "" {
+				return resolver.TypeInfo{Name: ret, Package: info.Package}, true
+			}
+			return resolver.TypeInfo{}, false
+		}
 		return info, true
 	}
 	for _, cls := range localClassesByQName {
@@ -466,6 +472,17 @@ func resolveInitialCallSegmentType(
 			if candRet == "" {
 				candRet = InferUnannotatedReturnType(rc, n, 0)
 			}
+			if candRet == "" {
+				continue
+			}
+			if retType == "" {
+				retType = candRet
+				srcPkg = PackageScopePrefix(n.QName)
+			} else if retType != candRet {
+				return resolver.TypeInfo{}, false
+			}
+		} else if n.Kind == graph.KindVariable && strings.HasPrefix(n.Type, "func()") {
+			candRet := strings.TrimSpace(strings.TrimPrefix(n.Type, "func()"))
 			if candRet == "" {
 				continue
 			}
@@ -732,10 +749,17 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 				}
 			}
 		}
+		var fallbackType string
 		for _, lv := range pf.LocalVars {
 			if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitAlias {
 				if lv.ExplicitType != "" {
-					return resolver.StripTypeDecorations(lv.ExplicitType)
+					et := resolver.StripTypeDecorations(lv.ExplicitType)
+					if et == "Object" {
+						// Prefer later mixin/Object.assign/Object.setPrototypeOf aliases over generic `{}`.
+						fallbackType = et
+						continue
+					}
+					return et
 				}
 				if lv.InitCallee != "" || lv.InitAlias != "" || lv.IsConstructor {
 					if r := resolveParsedReturnExpr(rc, pf, fn, lv, depth+1); r != "" {
@@ -743,6 +767,9 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 					}
 				}
 			}
+		}
+		if fallbackType != "" {
+			return fallbackType
 		}
 		for _, imp := range pf.Imports {
 			if imp.Alias == re.InitAlias && len(imp.Names) == 0 && imp.IsRelative && !imp.Exported {
@@ -761,10 +788,42 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 		return ""
 	}
 	if re.IsConstructor {
+		ctorName := resolver.StripTypeDecorations(re.InitCallee)
 		if re.InitCallee == "new" && re.InitReceiver != "" {
-			return resolver.StripTypeDecorations(re.InitReceiver)
+			ctorName = resolver.StripTypeDecorations(re.InitReceiver)
 		}
-		return resolver.StripTypeDecorations(re.InitCallee)
+		if ctorName == "this" && fn.ReceiverType != "" {
+			return resolver.StripTypeDecorations(fn.ReceiverType)
+		}
+		if pf.Language == "javascript" && re.InitReceiver == "" {
+			hasLocalClass := false
+			for _, cls := range pf.Classes {
+				if cls.Name == ctorName {
+					hasLocalClass = true
+					break
+				}
+			}
+			if !hasLocalClass {
+				for _, imp := range pf.Imports {
+					if imp.IsRelative || imp.Exported {
+						continue
+					}
+					if len(imp.Names) == 0 && imp.Alias == ctorName {
+						return "external:" + imp.Path
+					}
+					for _, orig := range imp.Names {
+						bound := orig
+						if imp.Alias != "" && len(imp.Names) == 1 {
+							bound = imp.Alias
+						}
+						if bound == ctorName {
+							return "external:" + imp.Path
+						}
+					}
+				}
+			}
+		}
+		return ctorName
 	}
 	// Check local/package classes matching constructor name.
 	for _, cls := range pf.Classes {
@@ -851,11 +910,11 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 	if re.InitReceiver == "self" || re.InitReceiver == "this" {
 		recvType = resolver.StripTypeDecorations(fn.ReceiverType)
 	} else {
+		topRecv := re.InitReceiver
+		if dot := strings.IndexByte(topRecv, '.'); dot >= 0 {
+			topRecv = topRecv[:dot]
+		}
 		for _, imp := range pf.Imports {
-			topRecv := re.InitReceiver
-			if dot := strings.IndexByte(topRecv, '.'); dot >= 0 {
-				topRecv = topRecv[:dot]
-			}
 			if imp.Alias == topRecv && !imp.IsRelative {
 				return "external:" + imp.Path
 			}
@@ -864,6 +923,38 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 			if p.Name == re.InitReceiver && p.Type != "" {
 				recvType = resolver.StripTypeDecorations(p.Type)
 				break
+			}
+		}
+		if recvType == "" {
+			for _, cls := range pf.Classes {
+				if cls.Name == topRecv {
+					recvType = cls.Name
+					break
+				}
+			}
+		}
+		if recvType == "" {
+			for _, imp := range pf.Imports {
+				if !imp.IsRelative || imp.Exported {
+					continue
+				}
+				if len(imp.Names) == 0 && imp.Alias == topRecv {
+					recvType = topRecv
+					break
+				}
+				for _, orig := range imp.Names {
+					bound := orig
+					if imp.Alias != "" && len(imp.Names) == 1 {
+						bound = imp.Alias
+					}
+					if bound == topRecv {
+						recvType = orig
+						break
+					}
+				}
+				if recvType != "" {
+					break
+				}
 			}
 		}
 		if recvType == "" {
@@ -880,10 +971,43 @@ func resolveParsedReturnExpr(rc *resolver.ResolutionContext, pf *parser.ParsedFi
 			for _, lv := range pf.LocalVars {
 				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == re.InitReceiver {
 					recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+					if recvType != "" {
+						break
+					}
+				}
+			}
+		}
+		if recvType == "" && topRecv != re.InitReceiver {
+			for _, lv := range pf.LocalVars {
+				if (lv.ScopeQName == fn.QName || lv.ScopeQName == "") && lv.Name == topRecv {
+					cand := resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+					if strings.HasPrefix(cand, "external:") {
+						return cand
+					}
+				}
+			}
+		}
+		if recvType == "" && strings.HasPrefix(re.InitReceiver, "this.") {
+			fnParent := PackageScopePrefix(fn.QName)
+			for _, lv := range pf.LocalVars {
+				if lv.Name != re.InitReceiver {
+					continue
+				}
+				if lv.ScopeQName == fn.QName && lv.InitCallee == re.InitCallee && lv.InitReceiver == re.InitReceiver {
+					continue
+				}
+				if fnParent != "" && PackageScopePrefix(lv.ScopeQName) != fnParent {
+					continue
+				}
+				recvType = resolveParsedReturnExpr(rc, pf, fn, lv, depth+1)
+				if recvType != "" {
 					break
 				}
 			}
 		}
+	}
+	if strings.HasPrefix(recvType, "external:") {
+		return recvType
 	}
 	if recvType != "" {
 		for _, n := range rc.LookupByName(re.InitCallee) {
@@ -1156,10 +1280,29 @@ func IsBuiltinOrExternalReceiver(language, recv string) bool {
 	return false
 }
 
+func isTestFileRelPath(p string) bool {
+	norm := "/" + strings.ToLower(strings.ReplaceAll(p, "\\", "/"))
+	return strings.Contains(norm, "/test/") || strings.Contains(norm, "/tests/") ||
+		strings.Contains(norm, "/__tests__/") ||
+		strings.HasSuffix(norm, ".test.js") || strings.HasSuffix(norm, ".spec.js") ||
+		strings.HasSuffix(norm, ".test.ts") || strings.HasSuffix(norm, ".spec.ts") ||
+		strings.HasSuffix(norm, "_test.go") || strings.HasPrefix(path.Base(norm), "test_")
+}
+
 func lookupFieldOnParsedClass(cls parser.ParsedClass, fieldName, fallbackPkg string) (resolver.TypeInfo, bool) {
 	for _, f := range cls.Fields {
 		if f.Name == fieldName && f.Type != "" {
-			return resolver.TypeInfo{Name: resolver.StripTypeDecorations(f.Type), Package: fallbackPkg}, true
+			return resolver.TypeInfo{
+				Name:        resolver.StripTypeDecorations(f.Type),
+				ElementType: resolver.ExtractContainerElementType(f.Type),
+				Package:     fallbackPkg,
+			}, true
+		}
+	}
+	for _, b := range cls.Bases {
+		baseClean := resolver.StripTypeDecorations(b)
+		if baseClean == fieldName || strings.HasSuffix(baseClean, "."+fieldName) {
+			return resolver.TypeInfo{Name: baseClean, Package: fallbackPkg}, true
 		}
 	}
 	return resolver.TypeInfo{}, false
@@ -1185,10 +1328,55 @@ func lookupCrossFileFieldType(rc *resolver.ResolutionContext, cur resolver.TypeI
 						}
 					}
 				}
+				if pf.Language == "python" {
+					if info, ok := lookupPythonCrossFileSelfAttr(rc, pf, n.QName, fieldName); ok {
+						return info, true
+					}
+				}
 			}
 		}
 	}
 	return resolver.TypeInfo{}, false
+}
+
+func lookupPythonCrossFileSelfAttr(rc *resolver.ResolutionContext, pf *parser.ParsedFile, clsQName, fieldName string) (resolver.TypeInfo, bool) {
+	clsPrefix := clsQName + "::"
+	clsPkg := PackageScopePrefix(clsQName)
+	var unanimous string
+	for _, lv := range pf.LocalVars {
+		if !strings.HasPrefix(lv.ScopeQName, clsPrefix) {
+			continue
+		}
+		if lv.Name != "self."+fieldName && lv.Name != "cls."+fieldName {
+			continue
+		}
+		var cand string
+		if lv.ExplicitType != "" {
+			cand = resolver.StripTypeDecorations(lv.ExplicitType)
+		} else {
+			var ownerFn parser.ParsedFunction
+			for _, fn := range pf.Functions {
+				if fn.QName == lv.ScopeQName {
+					ownerFn = fn
+					break
+				}
+			}
+			cand = resolveParsedReturnExpr(rc, pf, ownerFn, lv, 0)
+		}
+		cand = resolver.StripTypeDecorations(cand)
+		if cand == "" || cand == "None" || cand == "NoneType" {
+			continue
+		}
+		if unanimous == "" {
+			unanimous = cand
+		} else if unanimous != cand {
+			return resolver.TypeInfo{}, false
+		}
+	}
+	if unanimous == "" {
+		return resolver.TypeInfo{}, false
+	}
+	return resolver.TypeInfo{Name: unanimous, Package: clsPkg}, true
 }
 
 // AddParsedFileToGraph materializes nodes from pf into g cleanly (useful for
@@ -1208,12 +1396,22 @@ func AddParsedFileToGraph(g *graph.Graph, pf *parser.ParsedFile) error {
 		Language: pf.Language,
 	})
 
+	var occOffset uint16
+	if pf.BuildTags != "" {
+		var h uint32 = 2166136261
+		for i := 0; i < len(pf.BuildTags); i++ {
+			h ^= uint32(pf.BuildTags[i])
+			h *= 16777619
+		}
+		occOffset = uint16(h) | 0x8000
+	}
+
 	counts := make(map[string]uint16)
 	nextOcc := func(kind graph.NodeKind, qname string) uint16 {
 		key := kind.String() + "|" + qname
 		occ := counts[key]
 		counts[key] = occ + 1
-		return occ
+		return occOffset + occ
 	}
 
 	for _, cls := range pf.Classes {
@@ -1646,10 +1844,13 @@ func ResolveFileReferences(
 			}
 		}
 
-		// Unique cross-file exported type match
+		// Unique cross-file exported type match (never cross-link into unrelated test files)
 		if rc.View != nil {
 			if n, ok, _ := resolver.MatchUniqueNode(rc.View.GetByName(name), func(n graph.Node) bool {
 				if !isTypeKind(n.Kind) {
+					return false
+				}
+				if n.File != file.Path && PackageScopePrefix(n.QName) != fileScope && isTestFileRelPath(n.File) {
 					return false
 				}
 				return n.Exported || PackageScopePrefix(n.QName) == fileScope

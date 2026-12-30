@@ -16,7 +16,7 @@ import (
 )
 
 // ServerVersion identifies the GoGraphCtx MCP server implementation.
-const ServerVersion = "0.2.0"
+const ServerVersion = "0.3.0"
 
 // DefaultProtocolVersion matches standard MCP JSON-RPC stdio negotiation.
 const DefaultProtocolVersion = "2024-11-05"
@@ -198,7 +198,9 @@ func (s *Server) handleRawMessage(ctx context.Context, raw []byte) *RPCResponse 
 	// JSON-RPC notifications must never emit a response.
 	if isNotification {
 		if req.Method != "notifications/initialized" && req.Method != "notifications/cancelled" {
+			s.writeMu.Lock()
 			_, _ = fmt.Fprintf(s.errOut, "mcp notification: %s\n", req.Method)
+			s.writeMu.Unlock()
 		}
 		return nil
 	}

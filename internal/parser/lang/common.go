@@ -55,6 +55,14 @@ func NodeStartCol(n *gotreesitter.Node) uint32 {
 	return n.StartPoint().Column + 1
 }
 
+// NodeEndCol returns the 1-based end column of n, or 0 if n is nil.
+func NodeEndCol(n *gotreesitter.Node) uint32 {
+	if n == nil {
+		return 0
+	}
+	return n.EndPoint().Column + 1
+}
+
 // ChildrenByField returns all direct children of parent tagged with fieldName.
 func ChildrenByField(parent *gotreesitter.Node, fieldName string, lang *gotreesitter.Language) []*gotreesitter.Node {
 	if parent == nil || lang == nil || fieldName == "" {

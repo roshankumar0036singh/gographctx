@@ -2,8 +2,10 @@ package lang
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -452,6 +454,9 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 	if decl == nil {
 		return
 	}
+	if isDefault {
+		decs = append(append([]string(nil), decs...), "js:default-export")
+	}
 
 	switch decl.Type(e.lang) {
 	case "function_declaration", "generator_function_declaration", "function_expression":
@@ -482,6 +487,18 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 			ident := strings.TrimSpace(decl.Text(e.src))
 			e.exportedNames[ident] = struct{}{}
 			e.reexportImportedBinding(ident, "default", line, isTypeOnly)
+			for i := range e.out.Functions {
+				if !e.out.Functions[i].IsMethod && e.out.Functions[i].Name == ident {
+					e.out.Functions[i].Exported = true
+					e.out.Functions[i].Decorators = append(e.out.Functions[i].Decorators, "js:default-export")
+				}
+			}
+			for i := range e.out.Classes {
+				if e.out.Classes[i].Name == ident {
+					e.out.Classes[i].Exported = true
+					e.out.Classes[i].Decorators = append(e.out.Classes[i].Decorators, "js:default-export")
+				}
+			}
 		}
 	case "export_clause":
 		for i := 0; i < decl.NamedChildCount(); i++ {
@@ -1100,11 +1117,107 @@ func (e *jstsExtractor) extractFunctionValue(fnNode *gotreesitter.Node, name, sc
 	}
 }
 
+func (e *jstsExtractor) extractJSObjectLiteralMethods(objNode *gotreesitter.Node, objName, scopeQName, callerQName string, exported bool) {
+	if objNode == nil || objName == "" {
+		return
+	}
+	objScope := JoinQName(scopeQName, objName)
+	for i := 0; i < objNode.NamedChildCount(); i++ {
+		child := objNode.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		switch child.Type(e.lang) {
+		case "method_definition":
+			nameNode := child.ChildByFieldName("name", e.lang)
+			if nameNode == nil {
+				continue
+			}
+			propName := normalizeJSObjectPropName(nameNode, e.lang, e.src)
+			if propName == "" {
+				continue
+			}
+			before := len(e.out.Functions)
+			e.extractFunctionValue(child, propName, objScope, exported, LeadingDocComment(child, e.src, e.lang), []string{"js:obj-method"})
+			if len(e.out.Functions) > before {
+				e.out.Functions[before].Receiver = objName
+				e.out.Functions[before].ReceiverType = objName
+				e.out.Functions[before].IsMethod = true
+			}
+		case "pair":
+			kNode := child.ChildByFieldName("key", e.lang)
+			vNode := child.ChildByFieldName("value", e.lang)
+			if kNode == nil || vNode == nil {
+				continue
+			}
+			propName := normalizeJSObjectPropName(kNode, e.lang, e.src)
+			if propName == "" {
+				continue
+			}
+			fnVal := vNode
+			if e.cfg.supportsTypes {
+				fnVal = e.unwrapTSExprNode(vNode)
+			}
+			if fnVal != nil && (fnVal.Type(e.lang) == "function_expression" || fnVal.Type(e.lang) == "arrow_function" || fnVal.Type(e.lang) == "generator_function") {
+				before := len(e.out.Functions)
+				e.extractFunctionValue(fnVal, propName, objScope, exported, LeadingDocComment(child, e.src, e.lang), []string{"js:obj-method"})
+				if len(e.out.Functions) > before {
+					e.out.Functions[before].Receiver = objName
+					e.out.Functions[before].ReceiverType = objName
+					e.out.Functions[before].IsMethod = true
+				}
+			} else {
+				e.walkJSTSBody(vNode, callerQName, false, false)
+			}
+		default:
+			e.walkJSTSBody(child, callerQName, false, false)
+		}
+	}
+}
+
+func normalizeJSObjectPropName(nameNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	if nameNode == nil {
+		return ""
+	}
+	txt := CollapseWhitespace(nameNode.Text(src))
+	if nameNode.Type(lang) == "string" {
+		return unquoteJSString(txt)
+	}
+	return txt
+}
+
 func (e *jstsExtractor) extractJSReturnExprs(body *gotreesitter.Node) []parser.ParsedLocalVar {
 	if body == nil {
 		return nil
 	}
 	var out []parser.ParsedLocalVar
+	var appendReturnExpr func(expr *gotreesitter.Node, line uint32)
+	appendReturnExpr = func(expr *gotreesitter.Node, line uint32) {
+		for expr != nil && expr.Type(e.lang) == "parenthesized_expression" {
+			expr = expr.NamedChild(0)
+		}
+		if expr == nil {
+			return
+		}
+		if expr.Type(e.lang) == "ternary_expression" {
+			cond := expr.ChildByFieldName("condition", e.lang)
+			cons := expr.ChildByFieldName("consequence", e.lang)
+			alt := expr.ChildByFieldName("alternative", e.lang)
+			if narrowed := e.narrowJSInstanceofBranch(cond, cons, line); narrowed != nil {
+				out = append(out, *narrowed)
+			} else {
+				appendReturnExpr(cons, line)
+			}
+			appendReturnExpr(alt, line)
+			return
+		}
+		var re parser.ParsedLocalVar
+		re.Line = line
+		e.populateJSTSRHS(&re, expr)
+		if re.ExplicitType != "" || re.InitCallee != "" || re.InitAlias != "" {
+			out = append(out, re)
+		}
+	}
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
 		if n == nil {
@@ -1115,12 +1228,7 @@ func (e *jstsExtractor) extractJSReturnExprs(body *gotreesitter.Node) []parser.P
 			return // Do not capture nested function return statements
 		case "return_statement":
 			if n.NamedChildCount() > 0 {
-				var re parser.ParsedLocalVar
-				re.Line = NodeStartLine(n)
-				e.populateJSTSRHS(&re, n.NamedChild(0))
-				if re.ExplicitType != "" || re.InitCallee != "" || re.InitAlias != "" {
-					out = append(out, re)
-				}
+				appendReturnExpr(n.NamedChild(0), NodeStartLine(n))
 			}
 			return
 		}
@@ -1130,6 +1238,38 @@ func (e *jstsExtractor) extractJSReturnExprs(body *gotreesitter.Node) []parser.P
 	}
 	walk(body)
 	return out
+}
+
+func (e *jstsExtractor) narrowJSInstanceofBranch(cond, branch *gotreesitter.Node, line uint32) *parser.ParsedLocalVar {
+	if cond == nil || branch == nil {
+		return nil
+	}
+	for cond != nil && cond.Type(e.lang) == "parenthesized_expression" {
+		cond = cond.NamedChild(0)
+	}
+	for branch != nil && branch.Type(e.lang) == "parenthesized_expression" {
+		branch = branch.NamedChild(0)
+	}
+	if cond == nil || branch == nil || cond.Type(e.lang) != "binary_expression" || branch.Type(e.lang) != "identifier" {
+		return nil
+	}
+	left := cond.ChildByFieldName("left", e.lang)
+	right := cond.ChildByFieldName("right", e.lang)
+	if left == nil || right == nil || !hasUnnamedChildToken(cond, e.src, "instanceof") {
+		return nil
+	}
+	if strings.TrimSpace(left.Text(e.src)) != strings.TrimSpace(branch.Text(e.src)) {
+		return nil
+	}
+	switch right.Type(e.lang) {
+	case "this":
+		return &parser.ParsedLocalVar{InitAlias: "this", Line: line}
+	case "identifier":
+		if clsName := strings.TrimSpace(right.Text(e.src)); clsName != "" {
+			return &parser.ParsedLocalVar{ExplicitType: clsName, Line: line}
+		}
+	}
+	return nil
 }
 
 func (e *jstsExtractor) extractVariableDecl(decl *gotreesitter.Node, scopeQName, callerQName string, exported bool, doc string) {
@@ -1192,6 +1332,31 @@ func (e *jstsExtractor) extractVariableDecl(decl *gotreesitter.Node, scopeQName,
 			continue
 		}
 
+		if valNode != nil && valNode.Type(e.lang) == "object" && isConst && nameNode != nil && nameNode.Type(e.lang) == "identifier" {
+			objName := strings.TrimSpace(nameNode.Text(e.src))
+			if objName != "" {
+				objQName := JoinQName(scopeQName, objName)
+				e.out.Variables = append(e.out.Variables, parser.ParsedVariable{
+					Name:      objName,
+					QName:     objQName,
+					Type:      objQName,
+					StartLine: line,
+					EndLine:   endLine,
+					Exported:  exported,
+					IsConst:   isConst,
+					Docstring: doc,
+				})
+				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+					ScopeQName:   callerQName,
+					Name:         objName,
+					ExplicitType: objQName,
+					Line:         line,
+				})
+				e.extractJSObjectLiteralMethods(valNode, objName, scopeQName, callerQName, exported)
+				continue
+			}
+		}
+
 		targets := collectJSBindingNames(nameNode, e.lang, e.src)
 		for _, vname := range targets {
 			if vname == "" {
@@ -1252,6 +1417,18 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 		if left != nil && right != nil {
 			leftTxt := CollapseWhitespace(left.Text(e.src))
 			if leftTxt == "module.exports" || sawModuleExports {
+				// Record each explicit whole-module assignment, separately from
+				// named exports. Non-identifier assignments are ambiguity guards.
+				var ident string
+				if right.Type(e.lang) == "identifier" {
+					ident = strings.TrimSpace(right.Text(e.src))
+				}
+				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+					ScopeQName: JoinQName(scopeQName, "<export>"),
+					Name:       "<cjs-default>",
+					InitAlias:  ident,
+					Line:       NodeStartLine(stmt),
+				})
 				if reqCall, prop := unwrapRequireCall(right, e.lang, e.src); reqCall != nil {
 					if modPath := extractRequirePath(reqCall, e.lang, e.src); modPath != "" {
 						imp := parser.ParsedImport{
@@ -1276,7 +1453,8 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 					e.extractFunctionValue(right, "default", scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
 					return
 				case "identifier":
-					e.exportedNames[strings.TrimSpace(right.Text(e.src))] = struct{}{}
+					ident := strings.TrimSpace(right.Text(e.src))
+					e.exportedNames[ident] = struct{}{}
 					return
 				case "object":
 					for i := 0; i < right.NamedChildCount(); i++ {
@@ -1415,7 +1593,186 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 			}
 		}
 	}
+	if e.tryExtractJSDynamicMethodForEach(stmt, scopeQName, callerQName) {
+		return
+	}
 	e.collectCalls(stmt, callerQName)
+}
+
+// tryExtractJSDynamicMethodForEach detects top-level `methods.forEach(function (method) { obj[method] = function (...) { ... }; })`
+// and extracts the handler function once as `[method]` with decorator `js:dynamic-method` plus receiver/verb evidence.
+// Calls outside the extracted handler body are still traversed in callerQName.
+func (e *jstsExtractor) tryExtractJSDynamicMethodForEach(stmt *gotreesitter.Node, scopeQName, callerQName string) bool {
+	if stmt == nil || stmt.NamedChildCount() != 1 {
+		return false
+	}
+	callNode := stmt.NamedChild(0)
+	if callNode == nil || callNode.Type(e.lang) != "call_expression" {
+		return false
+	}
+	fnNode := callNode.ChildByFieldName("function", e.lang)
+	if fnNode == nil || fnNode.Type(e.lang) != "member_expression" {
+		return false
+	}
+	prop := fnNode.ChildByFieldName("property", e.lang)
+	if prop == nil || strings.TrimSpace(prop.Text(e.src)) != "forEach" {
+		return false
+	}
+	iterObj := fnNode.ChildByFieldName("object", e.lang)
+	args := callNode.ChildByFieldName("arguments", e.lang)
+	if args == nil || args.NamedChildCount() < 1 {
+		return false
+	}
+	cb := args.NamedChild(0)
+	if cb == nil || (cb.Type(e.lang) != "function_expression" && cb.Type(e.lang) != "arrow_function") {
+		return false
+	}
+	cbParams, _ := e.extractJSParams(cb.ChildByFieldName("parameters", e.lang), cb)
+	if len(cbParams) == 0 || cbParams[0].Name == "" {
+		return false
+	}
+	paramName := cbParams[0].Name
+	cbBody := cb.ChildByFieldName("body", e.lang)
+	if cbBody == nil || cbBody.Type(e.lang) != "statement_block" {
+		return false
+	}
+
+	// Collect verb evidence from the iterable expression.
+	var verbDecs []string
+	if iterObj != nil {
+		switch iterObj.Type(e.lang) {
+		case "array":
+			for k := 0; k < iterObj.NamedChildCount(); k++ {
+				el := iterObj.NamedChild(k)
+				if el != nil && el.Type(e.lang) == "string" {
+					if v := strings.TrimSpace(unquoteJSString(el.Text(e.src))); v != "" {
+						verbDecs = append(verbDecs, "js:dynamic-verb:"+strings.ToLower(v))
+					}
+				}
+			}
+		case "identifier":
+			verbDecs = append(verbDecs, "js:dynamic-source-var:"+strings.TrimSpace(iterObj.Text(e.src)))
+		}
+	}
+
+	extractedStmts := make(map[*gotreesitter.Node]*gotreesitter.Node) // assign -> extracted right
+	extracted := false
+	for i := 0; i < cbBody.NamedChildCount(); i++ {
+		inner := cbBody.NamedChild(i)
+		if inner == nil || inner.Type(e.lang) != "expression_statement" || inner.NamedChildCount() != 1 {
+			continue
+		}
+		assign := inner.NamedChild(0)
+		if assign == nil || assign.Type(e.lang) != "assignment_expression" {
+			continue
+		}
+		left := assign.ChildByFieldName("left", e.lang)
+		right := assign.ChildByFieldName("right", e.lang)
+		if left == nil || right == nil || left.Type(e.lang) != "subscript_expression" {
+			continue
+		}
+		if right.Type(e.lang) != "function_expression" && right.Type(e.lang) != "arrow_function" && right.Type(e.lang) != "generator_function" {
+			continue
+		}
+		idxNode := left.ChildByFieldName("index", e.lang)
+		if idxNode == nil || strings.TrimSpace(idxNode.Text(e.src)) != paramName {
+			continue
+		}
+		decs := []string{"js:dynamic-method"}
+		if recvObj := left.ChildByFieldName("object", e.lang); recvObj != nil {
+			if recvTxt := cleanJSReceiverExpr(CollapseWhitespace(recvObj.Text(e.src))); recvTxt != "" {
+				decs = append(decs, "js:dynamic-recv:"+recvTxt)
+			}
+		}
+		decs = append(decs, verbDecs...)
+		e.extractFunctionValue(right, "[method]", scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), decs)
+		extractedStmts[assign] = right
+		extracted = true
+	}
+	if !extracted {
+		return false
+	}
+	// Record the outer forEach call and walk every non-extracted part of the statement in callerQName.
+	e.recordJSCall(callNode, callerQName)
+	e.walkJSTSBody(fnNode, callerQName, false, true)
+	for i := 1; i < args.NamedChildCount(); i++ {
+		e.walkJSTSBody(args.NamedChild(i), callerQName, false, false)
+	}
+	for i := 0; i < cbBody.NamedChildCount(); i++ {
+		inner := cbBody.NamedChild(i)
+		if inner != nil && inner.Type(e.lang) == "expression_statement" && inner.NamedChildCount() == 1 {
+			assign := inner.NamedChild(0)
+			if _, wasExtracted := extractedStmts[assign]; wasExtracted {
+				if left := assign.ChildByFieldName("left", e.lang); left != nil {
+					e.walkJSTSBody(left, callerQName, true, false)
+				}
+				continue
+			}
+		}
+		e.walkJSTSBody(inner, callerQName, false, false)
+	}
+	return true
+}
+
+// tryExtractJSProtoExtAssign detects `app.response.shout = function(...) { this.send(...); }`
+// and `app.request.foobar = function(...) { ... }` inside nested scopes, extracting a
+// file-local `js:proto-ext` function so `this` binds cleanly without polluting outer scopes.
+func (e *jstsExtractor) tryExtractJSProtoExtAssign(assign *gotreesitter.Node, callerQName string) bool {
+	if assign == nil {
+		return false
+	}
+	left := assign.ChildByFieldName("left", e.lang)
+	right := assign.ChildByFieldName("right", e.lang)
+	if left == nil || right == nil {
+		return false
+	}
+	if right.Type(e.lang) != "function_expression" && right.Type(e.lang) != "arrow_function" {
+		return false
+	}
+	leftTxt := cleanJSReceiverExpr(CollapseWhitespace(left.Text(e.src)))
+	parts := strings.Split(leftTxt, ".")
+	if len(parts) != 3 || !isSimpleJSIdent(parts[0]) || (parts[1] != "response" && parts[1] != "request") || !isSimpleJSIdent(parts[2]) {
+		return false
+	}
+	baseScope := e.out.Package
+	extScope := JoinQName(baseScope, parts[1])
+	e.extractFunctionValue(right, parts[2], extScope, false, LeadingDocComment(assign, e.src, e.lang), []string{"js:proto-ext", "js:proto-ext-app:" + parts[0], "js:proto-ext-kind:" + parts[1], "js:proto-ext-scope:" + callerQName})
+	return true
+}
+
+func (e *jstsExtractor) findLazyInitInBody(root *gotreesitter.Node, targetName string) (parser.ParsedLocalVar, bool) {
+	if root == nil || targetName == "" {
+		return parser.ParsedLocalVar{}, false
+	}
+	var found parser.ParsedLocalVar
+	var ok bool
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil || ok {
+			return
+		}
+		switch n.Type(e.lang) {
+		case "function_declaration", "function_expression", "arrow_function", "generator_function", "class", "class_declaration":
+			return
+		case "assignment_expression":
+			l := n.ChildByFieldName("left", e.lang)
+			r := n.ChildByFieldName("right", e.lang)
+			if l != nil && r != nil && strings.TrimSpace(l.Text(e.src)) == targetName {
+				lv := parser.ParsedLocalVar{Name: targetName, Line: NodeStartLine(n)}
+				e.populateJSTSRHS(&lv, r)
+				if lv.InitCallee != "" || lv.InitAlias != "" {
+					found = lv
+					ok = true
+					return
+				}
+			}
+		}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return found, ok
 }
 
 func isSimpleJSIdent(s string) bool {
@@ -1681,7 +2038,12 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 		e.extractFunctionDecl(node, callerQName, false, LeadingDocComment(node, e.src, e.lang), nil)
 		return
 
+	case "class_declaration", "class":
+		e.extractClass(node, callerQName, callerQName, false, LeadingDocComment(node, e.src, e.lang), nil)
+		return
+
 	case "lexical_declaration", "variable_declaration":
+		isConst := node.Type(e.lang) == "lexical_declaration" && hasUnnamedChildToken(node, e.src, "const")
 		e.recordJSTSLocalVarDecl(node, callerQName)
 		for i := 0; i < node.NamedChildCount(); i++ {
 			vd := node.NamedChild(i)
@@ -1691,6 +2053,29 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 			nameNode := vd.ChildByFieldName("name", e.lang)
 			e.collectJSTSTypeRefs(vd.ChildByFieldName("type", e.lang), callerQName)
 			if val := vd.ChildByFieldName("value", e.lang); val != nil {
+				fnVal := val
+				if e.cfg.supportsTypes {
+					fnVal = e.unwrapTSExprNode(val)
+				}
+				if fnVal != nil && (fnVal.Type(e.lang) == "arrow_function" || fnVal.Type(e.lang) == "function_expression" || fnVal.Type(e.lang) == "generator_function") && nameNode != nil && nameNode.Type(e.lang) == "identifier" {
+					if fnName := strings.TrimSpace(nameNode.Text(e.src)); fnName != "" {
+						e.extractFunctionValue(fnVal, fnName, callerQName, false, LeadingDocComment(node, e.src, e.lang), nil)
+						continue
+					}
+				}
+				if val.Type(e.lang) == "object" && isConst && nameNode != nil && nameNode.Type(e.lang) == "identifier" {
+					if objName := strings.TrimSpace(nameNode.Text(e.src)); objName != "" {
+						objQName := JoinQName(callerQName, objName)
+						e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+							ScopeQName:   callerQName,
+							Name:         objName,
+							ExplicitType: objQName,
+							Line:         NodeStartLine(vd),
+						})
+						e.extractJSObjectLiteralMethods(val, objName, callerQName, callerQName, false)
+						continue
+					}
+				}
 				if reqCall, prop := unwrapRequireCall(val, e.lang, e.src); reqCall != nil {
 					e.recordCommonJSRequireProp(nameNode, reqCall, prop, NodeStartLine(vd))
 				}
@@ -1701,6 +2086,9 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 
 	case "assignment_expression", "augmented_assignment_expression":
 		if node.Type(e.lang) == "assignment_expression" {
+			if e.tryExtractJSProtoExtAssign(node, callerQName) {
+				return
+			}
 			e.recordJSTSLocalAssign(node, callerQName)
 		}
 		if left := node.ChildByFieldName("left", e.lang); left != nil {
@@ -1716,7 +2104,7 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
 			// Detect mixin(target, src) / Object.assign(target, src) to alias target's prototype/methods to src.
 			fnTxt := CollapseWhitespace(fnNode.Text(e.src))
-			if fnTxt == "mixin" || fnTxt == "Object.assign" {
+			if fnTxt == "mixin" || fnTxt == "Object.assign" || fnTxt == "Object.setPrototypeOf" {
 				if args := node.ChildByFieldName("arguments", e.lang); args != nil && args.NamedChildCount() >= 2 {
 					arg0 := args.NamedChild(0)
 					arg1 := args.NamedChild(1)
@@ -1750,13 +2138,32 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 								k := pair.ChildByFieldName("key", e.lang)
 								v := pair.ChildByFieldName("value", e.lang)
 								if k != nil && v != nil && strings.TrimSpace(k.Text(e.src)) == "get" {
-									if rets := e.extractJSReturnExprs(v.ChildByFieldName("body", e.lang)); len(rets) > 0 && rets[0].InitAlias != "" {
-										e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+									body := v.ChildByFieldName("body", e.lang)
+									if rets := e.extractJSReturnExprs(body); len(rets) > 0 && rets[0].InitAlias != "" {
+										retName := rets[0].InitAlias
+										lv := parser.ParsedLocalVar{
 											ScopeQName: callerQName,
 											Name:       "this." + propName,
-											InitAlias:  rets[0].InitAlias,
+											InitAlias:  retName,
 											Line:       NodeStartLine(node),
-										})
+										}
+										// If the getter lazily initializes the returned var (`router = new Router(...)`), capture that initializer.
+										if initLV, found := e.findLazyInitInBody(body, retName); found {
+											lv.InitAlias = initLV.InitAlias
+											lv.InitCallee = initLV.InitCallee
+											lv.InitReceiver = initLV.InitReceiver
+											lv.IsConstructor = initLV.IsConstructor
+											e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+												ScopeQName:    callerQName,
+												Name:          retName,
+												InitAlias:     initLV.InitAlias,
+												InitCallee:    initLV.InitCallee,
+												InitReceiver:  initLV.InitReceiver,
+												IsConstructor: initLV.IsConstructor,
+												Line:          initLV.Line,
+											})
+										}
+										e.out.LocalVars = append(e.out.LocalVars, lv)
 									}
 								}
 							}
@@ -1770,9 +2177,7 @@ func (e *jstsExtractor) walkJSTSBody(node *gotreesitter.Node, callerQName string
 			e.collectJSTSTypeRefs(ta, callerQName)
 		}
 		if args := node.ChildByFieldName("arguments", e.lang); args != nil {
-			if e.cfg.supportsTypes {
-				e.recordTSCallbackArgParams(node, args, callerQName)
-			}
+			e.recordTSCallbackArgParams(node, args, callerQName)
 			e.walkJSTSBody(args, callerQName, false, false)
 		}
 		return
@@ -2052,6 +2457,11 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 		case "await_expression", "parenthesized_expression", "non_null_expression":
 			rhs = rhs.NamedChild(0)
 			continue
+		case "assignment_expression":
+			if right := rhs.ChildByFieldName("right", e.lang); right != nil {
+				rhs = right
+				continue
+			}
 		case "as_expression", "satisfies_expression", "type_assertion":
 			if expr := rhs.ChildByFieldName("expression", e.lang); expr != nil {
 				rhs = expr
@@ -2101,7 +2511,7 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 		if ctor := rhs.ChildByFieldName("constructor", e.lang); ctor != nil {
 			lv.IsConstructor = true
 			switch ctor.Type(e.lang) {
-			case "identifier":
+			case "identifier", "this":
 				lv.InitCallee = strings.TrimSpace(ctor.Text(e.src))
 			case "member_expression":
 				if obj := ctor.ChildByFieldName("object", e.lang); obj != nil {
@@ -2127,6 +2537,19 @@ func (e *jstsExtractor) populateJSTSRHS(lv *parser.ParsedLocalVar, rhs *gotreesi
 					}
 					if prop := fn.ChildByFieldName("property", e.lang); prop != nil {
 						lv.InitCallee = strings.TrimSpace(prop.Text(e.src))
+					}
+					// Treat `Object.create(proto)` as inheriting `proto`'s type/methods
+					// while preserving InitReceiver/InitCallee for hasExternalProtoInherit.
+					if lv.InitReceiver == "Object" && lv.InitCallee == "create" {
+						if args := rhs.ChildByFieldName("arguments", e.lang); args != nil && args.NamedChildCount() >= 1 {
+							arg0 := args.NamedChild(0)
+							if arg0 != nil && (arg0.Type(e.lang) == "identifier" || arg0.Type(e.lang) == "member_expression") {
+								alias := cleanJSReceiverExpr(CollapseWhitespace(arg0.Text(e.src)))
+								if alias != "" && alias != "null" {
+									lv.InitAlias = alias
+								}
+							}
+						}
 					}
 				}
 			}
@@ -2524,15 +2947,23 @@ func cleanJSDocTypeExpr(raw string) string {
 	if strings.HasSuffix(s, "[]") {
 		return "Array"
 	}
-	// Pick first concrete non-nullish branch from union `String|Array` or `OrderService|null`
+	// Pick first concrete non-nullish/non-generic branch from union `Object|AxiosHeaders` or `Record<string, any>|AxiosHeaders`
 	if strings.Contains(s, "|") {
+		var fallback string
 		for _, part := range strings.Split(s, "|") {
 			c := cleanJSDocTypeExpr(part)
-			if c != "" && c != "null" && c != "undefined" {
-				return c
+			if c == "" || c == "null" || c == "undefined" {
+				continue
 			}
+			if isWeakJSDocUnionBranch(c) {
+				if fallback == "" {
+					fallback = c
+				}
+				continue
+			}
+			return c
 		}
-		return ""
+		return fallback
 	}
 	if strings.HasPrefix(s, "Array<") || strings.HasPrefix(s, "ReadonlyArray<") {
 		return "Array"
@@ -2541,6 +2972,17 @@ func cleanJSDocTypeExpr(raw string) string {
 		return s
 	}
 	return cleanTSTypeAnnotation(s)
+}
+
+func isWeakJSDocUnionBranch(t string) bool {
+	if lt := strings.IndexByte(t, '<'); lt > 0 {
+		t = strings.TrimSpace(t[:lt])
+	}
+	switch t {
+	case "Object", "object", "Record", "Function", "function", "Array", "boolean", "string", "number", "symbol":
+		return true
+	}
+	return false
 }
 
 func applyJSDocFunctionTypes(doc string, params []graph.Param, retType string) ([]graph.Param, string) {
@@ -2816,10 +3258,11 @@ func (e *jstsExtractor) recordTSCallbackArgParams(callNode, argsNode *gotreesitt
 					continue
 				}
 				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
-					ScopeQName:       callerQName + "::<cb>",
+					ScopeQName:       fmt.Sprintf("%s::<cb:%d:%d-%d:%d>", callerQName, NodeStartLine(unwrapped), NodeStartCol(unwrapped), NodeEndLine(unwrapped), NodeEndCol(unwrapped)),
 					Name:             p.Name,
 					InitReceiver:     recvExpr,
 					InitCallee:       calleeName,
+					InitAlias:        strconv.Itoa(len(params)),
 					DestructuredProp: firstTypeArg,
 					ResultIndex:      uint8(argIdx*16 + pIdx),
 					Line:             NodeStartLine(arg),

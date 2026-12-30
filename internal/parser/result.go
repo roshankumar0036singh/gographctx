@@ -13,6 +13,7 @@ type ParsedFile struct {
 	Path            string            `json:"path"`
 	Language        string            `json:"language"`
 	Package         string            `json:"package,omitempty"`
+	BuildTags       string            `json:"build_tags,omitempty"`
 	ContentHash     string            `json:"content_hash,omitempty"`
 	LineCount       uint32            `json:"line_count,omitempty"`
 	HasSyntaxErrors bool              `json:"has_syntax_errors,omitempty"`

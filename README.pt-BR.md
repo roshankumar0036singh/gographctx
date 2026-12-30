@@ -11,7 +11,7 @@
   <a href="README.fr.md">Français</a>
 </p>
 
-<img src="docs/assets/hero-banner.png" alt="GoGraphCtx — Indexador de grafo de código em binário único e servidor MCP" width="100%"/>
+<img src="docs/assets/banner-light-animated.gif" alt="GoGraphCtx — Indexador de grafo de código em binário único e servidor MCP" width="100%"/>
 
 <h1>GoGraphCtx</h1>
 
@@ -41,13 +41,13 @@
 ## Demonstração Rápida
 
 <p align="center">
-  <img src="docs/assets/terminal-demo.svg" alt="Demonstração de terminal do GoGraphCtx" width="100%"/>
+  <img src="docs/assets/gographctx-demo.gif" alt="Demonstração de terminal do GoGraphCtx" width="100%"/>
 </p>
 
 <details>
 <summary><strong>Ver Infográfico Comparativo e Arquitetura</strong></summary>
 <p align="center">
-  <img src="docs/assets/demo-preview.png" alt="Comparativo GoGraphCtx vs Grep e bancos de grafo" width="100%"/>
+  <img src="docs/assets/comparison-light.png" alt="Comparativo GoGraphCtx vs Grep e bancos de grafo" width="100%"/>
 </p>
 </details>
 
@@ -91,7 +91,7 @@ Executado com [`cmd/ggctx-bench`](cmd/ggctx-bench/main.go) (`go1.25.1`, `windows
 | **Monorepo Go** (1.000 `.go`) | **1,401.70 ms** / **116.92 MB RSS** | `< 3s` / `< 150 MB` |
 | **Arestas de alta confiança (Flask)** | **100.0%** | `>= 85%` |
 | **Atualização incremental (p50)** | **22.78 ms** (corpo) / **22.77 ms** (export) | `< 50ms` / `< 100ms` |
-| **Latência MCP (p95, stdio aquecido)** | **3,80 ms** | `< 10 ms` |
+| **Latência MCP (p95, em processo)** | **3,80 ms** | `< 10 ms` |
 | **Inicialização a frio da CLI (p50)** | **22,80 ms** | `< 50 ms` |
 | **Binário estático sem símbolos de depuração** | **15,79 MB** | `< 30 MB` |
 
