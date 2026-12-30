@@ -612,6 +612,8 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	registerCommonFlags(fs, &cf, "text")
+	byTier := fs.Bool("by-tier", false, "include edge counts grouped by resolution tier")
+	byLanguage := fs.Bool("by-language", false, "include node counts grouped by language")
 	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
 		return 2
 	}
@@ -658,16 +660,27 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 
 	repoStats := g.Stats()
 	if normFmt == "json" {
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{
+		payload := map[string]any{
 			"repo_root":     absRoot,
 			"snapshot_path": snapPath,
 			"load_ms":       float64(time.Since(start).Microseconds()) / 1000.0,
 			"wal_frames":    lstats.WALFramesApplied,
 			"snapshot_hdr":  lstats.SnapshotHeader,
 			"graph_stats":   repoStats,
-		})
+		}
+		if *byTier {
+			tierMap := make(map[string]int, len(repoStats.EdgesByTier))
+			for t, cnt := range repoStats.EdgesByTier {
+				tierMap[t.String()] = cnt
+			}
+			payload["by_tier"] = tierMap
+		}
+		if *byLanguage {
+			payload["by_language"] = repoStats.NodesByLanguage
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(payload)
 		return 0
 	}
 
@@ -689,6 +702,36 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 			parts = append(parts, fmt.Sprintf("%s=%d", l, repoStats.NodesByLanguage[l]))
 		}
 		_, _ = fmt.Fprintf(out, "  Languages: %s\n", strings.Join(parts, ", "))
+	}
+	if *byTier {
+		_, _ = fmt.Fprintln(out, "  By Tier:")
+		if len(repoStats.EdgesByTier) == 0 {
+			_, _ = fmt.Fprintln(out, "    (none)")
+		} else {
+			tiers := make([]graph.ResolutionTier, 0, len(repoStats.EdgesByTier))
+			for t := range repoStats.EdgesByTier {
+				tiers = append(tiers, t)
+			}
+			slices.Sort(tiers)
+			for _, t := range tiers {
+				_, _ = fmt.Fprintf(out, "    %-20s %d\n", t.String(), repoStats.EdgesByTier[t])
+			}
+		}
+	}
+	if *byLanguage {
+		_, _ = fmt.Fprintln(out, "  By Language:")
+		if len(repoStats.NodesByLanguage) == 0 {
+			_, _ = fmt.Fprintln(out, "    (none)")
+		} else {
+			langs := make([]string, 0, len(repoStats.NodesByLanguage))
+			for l := range repoStats.NodesByLanguage {
+				langs = append(langs, l)
+			}
+			slices.Sort(langs)
+			for _, l := range langs {
+				_, _ = fmt.Fprintf(out, "    %-20s %d\n", l, repoStats.NodesByLanguage[l])
+			}
+		}
 	}
 	return 0
 }
