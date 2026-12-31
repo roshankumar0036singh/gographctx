@@ -61,7 +61,8 @@ func (r *RubyResolver) ResolveImports(ctx context.Context, file *parser.ParsedFi
 	return imports, nil
 }
 
-// InferTypes delegates conservative local type inference to the shared resolver.
+// InferTypes delegates conservative local type inference to the shared resolver
+// and promotes Ruby instance variables (@field) to their enclosing class scope.
 func (r *RubyResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc *resolver.ResolutionContext) (map[string]resolver.TypeInfo, error) {
 	if file == nil {
 		return map[string]resolver.TypeInfo{}, nil
@@ -69,6 +70,20 @@ func (r *RubyResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, 
 	types, err := resolver.InferTypes(ctx, file, rc)
 	if err != nil {
 		return nil, err
+	}
+	for _, lv := range file.LocalVars {
+		if !strings.HasPrefix(lv.Name, "@") || strings.HasPrefix(lv.Name, "@@") {
+			continue
+		}
+		info, ok := types.Lookup(lv.ScopeQName, lv.Name)
+		if !ok {
+			continue
+		}
+		if idx := strings.LastIndex(lv.ScopeQName, "::"); idx > 0 {
+			classScope := lv.ScopeQName[:idx]
+			types.Set(classScope, lv.Name, info)
+			types.SetField(classScope, lv.Name, info)
+		}
 	}
 	return types.ToFlatMap(), nil
 }
@@ -129,10 +144,16 @@ func (r *RubyResolver) ResolveCalls(
 			}
 		default:
 			if isRubyConstantPath(receiver) {
-				target = resolveRubyQualifiedMethod(rc, file, scope, receiver, call.CalleeName)
-				if !target.UID.IsZero() {
-					tier = resolver.TierQualifiedImport
+				if call.CalleeName == "new" {
+					target, tier = resolveRubyConstructorCall(rc, file, localClasses, scope, receiver, imports)
+				} else {
+					target = resolveRubyQualifiedMethod(rc, file, localClasses, scope, receiver, call.CalleeName, imports)
+					if !target.UID.IsZero() {
+						tier = resolver.TierQualifiedImport
+					}
 				}
+			} else if receiver != "" {
+				target, tier = resolveRubyInstanceCall(rc, file, localClasses, enclosingClass, scope, receiver, call, imports, types)
 			} else if receiver == "" {
 				if enclosingClass.QName != "" {
 					target, _ = resolveRubyMethod(rc, file, localClasses, enclosingClass, call.CalleeName, imports, make(map[string]bool))
@@ -152,7 +173,12 @@ func (r *RubyResolver) ResolveCalls(
 		}
 
 		if target.UID.IsZero() {
-			unresolved = append(unresolved, unresolvedRubyCall(file, callerUID, call, scope, "unresolved Ruby call"))
+			uc := unresolvedRubyCall(file, callerUID, call, scope, "unresolved Ruby call")
+			if !call.IsDynamic && isRubyExternalCall(rc, file, localClasses, scope, receiver, call, imports, types) {
+				uc.Status = graph.CallStatusExternal
+				uc.Reason = "external Ruby stdlib or gem call"
+			}
+			unresolved = append(unresolved, uc)
 			continue
 		}
 		resolved = append(resolved, resolver.ResolvedCall{
@@ -283,7 +309,7 @@ func isRubyConstantPath(value string) bool {
 	}
 	for _, part := range strings.Split(strings.Trim(value, ":"), "::") {
 		part = strings.TrimSpace(part)
-		if part == "" {
+		if part == "" || strings.ContainsAny(part, ".()[] ") {
 			return false
 		}
 		r, _ := utf8.DecodeRuneInString(part)
@@ -294,26 +320,45 @@ func isRubyConstantPath(value string) bool {
 	return true
 }
 
-func resolveRubyQualifiedMethod(rc *resolver.ResolutionContext, file *parser.ParsedFile, scope, receiver, method string) graph.Node {
-	if method == "" || rc == nil || rc.View == nil {
+func resolveRubyQualifiedMethod(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	scope, receiver, method string,
+	imports []resolver.ResolvedImport,
+) graph.Node {
+	if method == "" {
 		return graph.Node{}
 	}
 	receiver = strings.Trim(receiver, ":")
-	candidates := []string{receiver + "::" + method}
+	candidates := make([]string, 0, 4+len(imports))
 	if scope != "" && !strings.HasPrefix(receiver, scope+"::") {
-		candidates = append([]string{scope + "::" + receiver + "::" + method}, candidates...)
+		candidates = append(candidates, scope+"::"+receiver+"::"+method)
 	}
-	for _, qname := range candidates {
-		if target, ok := rubyUniqueFunction(rc.View.GetByQName(qname)); ok {
-			return target
+	candidates = append(candidates, receiver+"::"+method)
+	for _, imp := range imports {
+		if imp.TargetPackage != "" && !strings.HasPrefix(receiver, imp.TargetPackage+"::") {
+			candidates = append(candidates, imp.TargetPackage+"::"+receiver+"::"+method)
 		}
 	}
-	if file != nil {
-		for _, fn := range file.Functions {
-			for _, qname := range candidates {
+	for _, qname := range candidates {
+		if rc != nil && rc.View != nil {
+			if target, ok := rubyUniqueFunction(rc.View.GetByQName(qname)); ok {
+				return target
+			}
+		}
+		if file != nil {
+			for _, fn := range file.Functions {
 				if fn.QName == qname {
 					return rubyFunctionNode(file, fn)
 				}
+			}
+		}
+	}
+	if clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, receiver, imports); ok {
+		if cls, ok := rubyParsedClass(rc, file, localClasses, clsNode); ok {
+			if target, _ := resolveRubyMethod(rc, file, localClasses, cls, method, imports, make(map[string]bool)); !target.UID.IsZero() {
+				return target
 			}
 		}
 	}
@@ -550,10 +595,13 @@ func resolveRubyBase(
 		}
 		candidates = append(candidates, base)
 		for _, imp := range imports {
-			if imp.TargetPackage == "" || !rubyImportBindsBase(imp, baseName) {
+			if imp.TargetPackage == "" {
 				continue
 			}
-			candidates = append(candidates, imp.TargetPackage+"::"+baseName)
+			candidates = append(candidates, imp.TargetPackage+"::"+base)
+			if rubyImportBindsBase(imp, baseName) {
+				candidates = append(candidates, imp.TargetPackage+"::"+baseName)
+			}
 		}
 	}
 	seen := make(map[string]bool, len(candidates))
@@ -667,4 +715,244 @@ func unresolvedRubyCall(file *parser.ParsedFile, callerUID graph.UID, call parse
 		Tier:        resolver.TierUnresolved,
 		Reason:      reason,
 	}
+}
+
+func resolveRubyClassForReceiver(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	scope, receiver string,
+	imports []resolver.ResolvedImport,
+) (graph.Node, bool) {
+	receiver = strings.Trim(strings.TrimSpace(receiver), ":")
+	if receiver == "" {
+		return graph.Node{}, false
+	}
+	candidates := make([]string, 0, 4+len(imports))
+	if scope != "" && !strings.HasPrefix(receiver, scope+"::") {
+		candidates = append(candidates, scope+"::"+receiver)
+	}
+	candidates = append(candidates, receiver)
+	for _, imp := range imports {
+		if imp.TargetPackage != "" && !strings.HasPrefix(receiver, imp.TargetPackage+"::") {
+			candidates = append(candidates, imp.TargetPackage+"::"+receiver)
+		}
+	}
+	seen := make(map[string]bool, len(candidates))
+	for _, qname := range candidates {
+		if qname == "" || seen[qname] {
+			continue
+		}
+		seen[qname] = true
+		if target, ok := rubyClassByQName(rc, file, localClasses, qname); ok {
+			return target, true
+		}
+	}
+
+	// Cross-file namespace alignment: match classes whose QName ends with "::" + receiver
+	// (e.g. file-path module scope "lib/sinatra/base::Sinatra::Base" for "Sinatra::Base").
+	last := receiver
+	if idx := strings.LastIndex(receiver, "::"); idx >= 0 {
+		last = receiver[idx+2:]
+	}
+	suffix := "::" + receiver
+	if rc != nil && rc.View != nil {
+		var matches []graph.Node
+		for _, node := range rc.View.GetByName(last) {
+			if !isRubyClassKind(node.Kind) {
+				continue
+			}
+			if node.QName == receiver || strings.HasSuffix(node.QName, suffix) {
+				matches = append(matches, node)
+			}
+		}
+		if len(matches) == 1 {
+			return matches[0], true
+		}
+		// Disambiguate using imported files when multiple classes share the suffix.
+		if len(matches) > 1 && len(imports) > 0 {
+			importedFiles := make(map[string]bool, len(imports))
+			for _, imp := range imports {
+				if imp.TargetFile != "" {
+					importedFiles[imp.TargetFile] = true
+				}
+			}
+			var impMatches []graph.Node
+			for _, m := range matches {
+				if importedFiles[m.File] {
+					impMatches = append(impMatches, m)
+				}
+			}
+			if len(impMatches) == 1 {
+				return impMatches[0], true
+			}
+		}
+	}
+	return graph.Node{}, false
+}
+
+func resolveRubyConstructorCall(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	scope, receiver string,
+	imports []resolver.ResolvedImport,
+) (graph.Node, graph.ResolutionTier) {
+	clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, receiver, imports)
+	if !ok {
+		return graph.Node{}, resolver.TierUnresolved
+	}
+	cls, ok := rubyParsedClass(rc, file, localClasses, clsNode)
+	if ok {
+		if initNode, _ := resolveRubyMethod(rc, file, localClasses, cls, "initialize", imports, make(map[string]bool)); !initNode.UID.IsZero() {
+			return initNode, resolver.TierQualifiedImport
+		}
+	}
+	return clsNode, resolver.TierQualifiedImport
+}
+
+func resolveRubyInstanceCall(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	enclosingClass parser.ParsedClass,
+	scope, receiver string,
+	call parser.ParsedCall,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) (graph.Node, graph.ResolutionTier) {
+	// Direct chained constructor call: Foo.new.bar
+	if strings.HasSuffix(receiver, ".new") {
+		classExpr := strings.TrimSuffix(receiver, ".new")
+		if isRubyConstantPath(classExpr) {
+			if clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, classExpr, imports); ok {
+				if cls, ok := rubyParsedClass(rc, file, localClasses, clsNode); ok {
+					if target, _ := resolveRubyMethod(rc, file, localClasses, cls, call.CalleeName, imports, make(map[string]bool)); !target.UID.IsZero() {
+						return target, resolver.TierReceiverType
+					}
+				}
+			}
+		}
+		return graph.Node{}, resolver.TierUnresolved
+	}
+
+	if types == nil {
+		return graph.Node{}, resolver.TierUnresolved
+	}
+	var recvType resolver.TypeInfo
+	var foundType bool
+	lookupKeys := []string{call.CallerQName + "::" + receiver}
+	if strings.HasPrefix(receiver, "@") && enclosingClass.QName != "" {
+		lookupKeys = append(lookupKeys, enclosingClass.QName+"::"+receiver)
+	}
+	lookupKeys = append(lookupKeys, receiver)
+	for _, key := range lookupKeys {
+		if info, ok := types[key]; ok && info.Name != "" {
+			recvType = info
+			foundType = true
+			break
+		}
+	}
+	if !foundType {
+		return graph.Node{}, resolver.TierUnresolved
+	}
+
+	clsNode, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, recvType.Name, imports)
+	if !ok {
+		return graph.Node{}, resolver.TierUnresolved
+	}
+	cls, ok := rubyParsedClass(rc, file, localClasses, clsNode)
+	if !ok {
+		return graph.Node{}, resolver.TierUnresolved
+	}
+	target, _ := resolveRubyMethod(rc, file, localClasses, cls, call.CalleeName, imports, make(map[string]bool))
+	if target.UID.IsZero() {
+		return graph.Node{}, resolver.TierUnresolved
+	}
+	if recvType.Origin == resolver.OriginReturnType || (recvType.Origin == resolver.OriginAssignment && recvType.Confidence < 0.85) {
+		return target, resolver.TierTypeNarrowed
+	}
+	return target, resolver.TierReceiverType
+}
+
+var rubyExternalConstants = map[string]bool{
+	"File": true, "Dir": true, "IO": true, "Kernel": true, "ObjectSpace": true,
+	"GC": true, "Process": true, "Signal": true, "Thread": true, "Mutex": true,
+	"Fiber": true, "Marshal": true, "ENV": true, "STDIN": true, "STDOUT": true,
+	"STDERR": true, "ARGF": true, "ARGV": true, "JSON": true, "YAML": true,
+	"Psych": true, "CSV": true, "ERB": true, "URI": true, "Net": true,
+	"OpenURI": true, "Socket": true, "TCPSocket": true, "UDPSocket": true,
+	"OpenSSL": true, "Digest": true, "Base64": true, "SecureRandom": true,
+	"Pathname": true, "FileUtils": true, "Tempfile": true, "StringIO": true,
+	"Logger": true, "Time": true, "Date": true, "DateTime": true,
+	"Benchmark": true, "Timeout": true, "OpenStruct": true, "Struct": true,
+	"Set": true, "SortedSet": true, "RbConfig": true, "OptionParser": true,
+	"Shellwords": true, "Zlib": true, "Gem": true, "Bundler": true, "Rake": true,
+	"Rack": true, "Sinatra": true, "ActiveRecord": true, "ActiveSupport": true,
+	"ActionController": true, "Minitest": true, "RSpec": true,
+}
+
+var rubyExternalKernelMethods = map[string]bool{
+	"puts": true, "print": true, "p": true, "warn": true, "raise": true, "fail": true,
+	"require": true, "require_relative": true, "load": true, "autoload": true,
+	"attr_reader": true, "attr_writer": true, "attr_accessor": true,
+	"private": true, "protected": true, "public": true, "module_function": true,
+	"alias_method": true, "include": true, "prepend": true, "extend": true,
+	"loop": true, "sleep": true, "exit": true, "abort": true,
+	"system": true, "exec": true, "spawn": true, "rand": true, "srand": true,
+	"sprintf": true, "format": true, "caller": true, "binding": true,
+}
+
+func isRubyExternalCall(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	localClasses map[string]parser.ParsedClass,
+	scope, receiver string,
+	call parser.ParsedCall,
+	imports []resolver.ResolvedImport,
+	types map[string]resolver.TypeInfo,
+) bool {
+	if receiver == "" {
+		return rubyExternalKernelMethods[call.CalleeName]
+	}
+
+	constName := receiver
+	if strings.HasSuffix(constName, ".new") {
+		constName = strings.TrimSuffix(constName, ".new")
+	} else if !isRubyConstantPath(constName) && types != nil {
+		// Check inferred receiver type (e.g. logger = Logger.new; logger.info(...)).
+		for _, key := range []string{call.CallerQName + "::" + receiver, receiver} {
+			if info, ok := types[key]; ok && info.Name != "" {
+				constName = info.Name
+				break
+			}
+		}
+	}
+	if !isRubyConstantPath(constName) {
+		return false
+	}
+	// Never classify as external if the constant exists in the local repository.
+	if _, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, constName, imports); ok {
+		return false
+	}
+	top := constName
+	if idx := strings.Index(top, "::"); idx >= 0 {
+		top = top[:idx]
+	}
+	if rubyExternalConstants[top] {
+		return true
+	}
+	// Also treat constants matching an external require path (e.g. require "nokogiri" -> Nokogiri::HTML).
+	lowerTop := strings.ToLower(top)
+	for _, imp := range imports {
+		if !imp.IsExternal {
+			continue
+		}
+		impBase := strings.ToLower(path.Base(strings.TrimSuffix(imp.ImportPath, path.Ext(imp.ImportPath))))
+		impClean := strings.ReplaceAll(strings.ReplaceAll(impBase, "-", ""), "_", "")
+		if impBase == lowerTop || impClean == lowerTop {
+			return true
+		}
+	}
+	return false
 }

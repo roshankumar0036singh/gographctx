@@ -211,6 +211,38 @@ end
 	}
 }
 
+func TestRubyParserExtractsLocalVarConstructors(t *testing.T) {
+	rp := newTestRubyParser(t)
+	src := `class Controller
+  def initialize
+    @repo = UserRepo.new
+  end
+
+  def call
+    svc = OrderService.new
+    svc.process
+    @repo.find
+  end
+end
+`
+	pf, err := rp.Parse(context.Background(), "app/controller.rb", []byte(src))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	var gotRepo, gotSvc bool
+	for _, lv := range pf.LocalVars {
+		if lv.Name == "@repo" && lv.InitReceiver == "UserRepo" && lv.InitCallee == "new" && lv.IsConstructor {
+			gotRepo = true
+		}
+		if lv.Name == "svc" && lv.InitReceiver == "OrderService" && lv.InitCallee == "new" && lv.IsConstructor {
+			gotSvc = true
+		}
+	}
+	if !gotRepo || !gotSvc {
+		t.Fatalf("expected @repo and svc constructor LocalVars, got %+v", pf.LocalVars)
+	}
+}
+
 func newTestRubyParser(t *testing.T) *RubyParser {
 	t.Helper()
 	mgr, err := treesitter.NewManager()

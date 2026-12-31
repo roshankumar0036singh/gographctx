@@ -165,3 +165,123 @@ func assertRubyLink(t *testing.T, links []resolver.ResolvedLink, source, target 
 	}
 	t.Fatalf("missing Ruby INHERITS link %s -> %s: %+v", source, target, links)
 }
+
+func TestRubyResolverConstructorsInstanceReceiversAndCrossFileNamespaces(t *testing.T) {
+	files := []*parser.ParsedFile{
+		{
+			Path:     "lib/sinatra/base.rb",
+			Package:  "lib/sinatra",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				{Name: "Sinatra", QName: "lib/sinatra::Sinatra", Kind: graph.KindModule, StartLine: 1},
+				{Name: "Base", QName: "lib/sinatra::Sinatra::Base", Kind: graph.KindClass, StartLine: 2},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "initialize", QName: "lib/sinatra::Sinatra::Base::initialize", Kind: graph.KindFunction, ReceiverType: "Base", IsMethod: true, IsConstructor: true, StartLine: 3},
+				{Name: "run!", QName: "lib/sinatra::Sinatra::Base::run!", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "Base", IsMethod: true, StartLine: 5},
+				{Name: "call", QName: "lib/sinatra::Sinatra::Base::call", Kind: graph.KindFunction, ReceiverType: "Base", IsMethod: true, StartLine: 7},
+			},
+		},
+		{
+			Path:     "app/server.rb",
+			Package:  "app",
+			Language: "ruby",
+			Imports: []parser.ParsedImport{
+				{Path: "../lib/sinatra/base", IsRelative: true, Line: 1},
+			},
+			Classes: []parser.ParsedClass{
+				{Name: "Server", QName: "app::Server", Kind: graph.KindClass, StartLine: 3},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "initialize", QName: "app::Server::initialize", Kind: graph.KindFunction, ReceiverType: "Server", IsMethod: true, IsConstructor: true, StartLine: 4},
+				{Name: "start", QName: "app::Server::start", Kind: graph.KindFunction, ReceiverType: "Server", IsMethod: true, StartLine: 8},
+			},
+			LocalVars: []parser.ParsedLocalVar{
+				{ScopeQName: "app::Server::initialize", Name: "@base", InitReceiver: "Sinatra::Base", InitCallee: "new", IsConstructor: true, Line: 5},
+				{ScopeQName: "app::Server::start", Name: "local_base", InitReceiver: "Sinatra::Base", InitCallee: "new", IsConstructor: true, Line: 9},
+			},
+			Calls: []parser.ParsedCall{
+				{CallerQName: "app::Server::initialize", CalleeName: "new", ReceiverName: "Sinatra::Base", IsMethodCall: true, Line: 5},
+				{CallerQName: "app::Server::start", CalleeName: "new", ReceiverName: "Sinatra::Base", IsMethodCall: true, Line: 9},
+				{CallerQName: "app::Server::start", CalleeName: "call", ReceiverName: "local_base", IsMethodCall: true, Line: 10},
+				{CallerQName: "app::Server::start", CalleeName: "call", ReceiverName: "@base", IsMethodCall: true, Line: 11},
+				{CallerQName: "app::Server::start", CalleeName: "call", ReceiverName: "Sinatra::Base.new", IsMethodCall: true, Line: 12},
+				{CallerQName: "app::Server::start", CalleeName: "run!", ReceiverName: "Sinatra::Base", IsMethodCall: true, Line: 13},
+			},
+		},
+	}
+
+	res := resolveRubyFiles(t, files...)["app/server.rb"]
+	assertRubyResolved(t, res, "lib/sinatra::Sinatra::Base::initialize", resolver.TierQualifiedImport)
+	assertRubyResolved(t, res, "lib/sinatra::Sinatra::Base::call", resolver.TierReceiverType)
+	assertRubyResolved(t, res, "lib/sinatra::Sinatra::Base::run!", resolver.TierQualifiedImport)
+
+	// Verify both local_base.call and @base.call resolved (at least 3 TierReceiverType calls: local_base, @base, Sinatra::Base.new).
+	recvTypeCount := 0
+	for _, c := range res.Resolved {
+		if c.TargetQName == "lib/sinatra::Sinatra::Base::call" && c.Tier == resolver.TierReceiverType {
+			recvTypeCount++
+		}
+	}
+	if recvTypeCount != 3 {
+		t.Fatalf("expected 3 TierReceiverType calls (local_base, @base, Sinatra::Base.new), got %d: %+v", recvTypeCount, res.Resolved)
+	}
+}
+
+func TestRubyResolverExternalStdlibGemAndLookAlikeSafety(t *testing.T) {
+	files := []*parser.ParsedFile{
+		{
+			Path:     "app/local_file.rb",
+			Package:  "app",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				// Local look-alike class named "File" must NOT be treated as stdlib File.
+				{Name: "File", QName: "app::File", Kind: graph.KindClass, StartLine: 1},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "read", QName: "app::File::read", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "File", IsMethod: true, StartLine: 2},
+			},
+		},
+		{
+			Path:     "app/service.rb",
+			Package:  "app",
+			Language: "ruby",
+			Imports: []parser.ParsedImport{
+				{Path: "nokogiri", Line: 1},
+			},
+			Classes: []parser.ParsedClass{
+				{Name: "Service", QName: "app::Service", Kind: graph.KindClass, StartLine: 3},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "run", QName: "app::Service::run", Kind: graph.KindFunction, ReceiverType: "Service", IsMethod: true, StartLine: 4},
+			},
+			Calls: []parser.ParsedCall{
+				{CallerQName: "app::Service::run", CalleeName: "parse", ReceiverName: "JSON", IsMethodCall: true, Line: 5},
+				{CallerQName: "app::Service::run", CalleeName: "HTML", ReceiverName: "Nokogiri", IsMethodCall: true, Line: 6},
+				{CallerQName: "app::Service::run", CalleeName: "puts", IsMethodCall: false, Line: 7},
+				{CallerQName: "app::Service::run", CalleeName: "read", ReceiverName: "File", IsMethodCall: true, Line: 8},
+				{CallerQName: "app::Service::run", CalleeName: "send", ReceiverName: "self", IsMethodCall: true, IsDynamic: true, Line: 9},
+				{CallerQName: "app::Service::run", CalleeName: "mystery", ReceiverName: "unknown_obj", IsMethodCall: true, Line: 10},
+			},
+		},
+	}
+
+	res := resolveRubyFiles(t, files...)["app/service.rb"]
+	// Look-alike local File.read must resolve to app::File::read, NOT CallStatusExternal.
+	assertRubyResolved(t, res, "app::File::read", resolver.TierQualifiedImport)
+
+	statusByExpr := make(map[string]graph.CallStatus, len(res.Unresolved))
+	for _, uc := range res.Unresolved {
+		statusByExpr[uc.CalleeExpr] = uc.Status
+	}
+	for _, extExpr := range []string{"JSON.parse", "Nokogiri.HTML", "puts"} {
+		if statusByExpr[extExpr] != graph.CallStatusExternal {
+			t.Errorf("expected %s to have CallStatusExternal, got %q (unresolved=%+v)", extExpr, statusByExpr[extExpr], res.Unresolved)
+		}
+	}
+	for _, unresExpr := range []string{"self.send", "unknown_obj.mystery"} {
+		if statusByExpr[unresExpr] != graph.CallStatusUnresolved {
+			t.Errorf("expected %s to remain CallStatusUnresolved, got %q (unresolved=%+v)", unresExpr, statusByExpr[unresExpr], res.Unresolved)
+		}
+	}
+}

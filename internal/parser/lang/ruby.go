@@ -2,6 +2,7 @@ package lang
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,21 @@ func NewRubyParser(mgr *treesitter.Manager) (*RubyParser, error) {
 		return nil, ErrNilTreeSitterManager
 	}
 	return &RubyParser{mgr: mgr}, nil
+}
+
+// RegisterRuby creates a RubyParser backed by mgr and registers it into reg.
+func RegisterRuby(reg *parser.Registry, mgr *treesitter.Manager) (*RubyParser, error) {
+	if reg == nil {
+		return nil, fmt.Errorf("%w: nil registry", parser.ErrInvalidParser)
+	}
+	rp, err := NewRubyParser(mgr)
+	if err != nil {
+		return nil, err
+	}
+	if err := reg.Register(rp); err != nil {
+		return nil, err
+	}
+	return rp, nil
 }
 
 // Language returns the canonical language name ("ruby").
@@ -113,6 +129,8 @@ func (e *rubyExtractor) walk(node *gotreesitter.Node, scopeQName, callerQName st
 	case "method", "singleton_method":
 		e.extractMethod(node, scopeQName, classIndex, singletonReceiver)
 		return
+	case "assignment":
+		e.recordAssignment(node, callerQName)
 	case "call":
 		e.recordCall(node, callerQName, classIndex, classBody)
 	}
@@ -259,6 +277,58 @@ func formatRubySignature(name string, params []graph.Param) string {
 		names = append(names, param.Name)
 	}
 	return "def " + name + "(" + strings.Join(names, ", ") + ")"
+}
+
+func (e *rubyExtractor) recordAssignment(node *gotreesitter.Node, callerQName string) {
+	if node == nil || callerQName == "" {
+		return
+	}
+	left := node.ChildByFieldName("left", e.lang)
+	right := node.ChildByFieldName("right", e.lang)
+	if left == nil || right == nil {
+		return
+	}
+	varName := ""
+	switch left.Type(e.lang) {
+	case "identifier", "instance_variable", "class_variable":
+		varName = strings.TrimSpace(left.Text(e.src))
+	default:
+		return
+	}
+	if varName == "" {
+		return
+	}
+
+	lv := parser.ParsedLocalVar{
+		ScopeQName: callerQName,
+		Name:       varName,
+		Line:       NodeStartLine(node),
+	}
+	switch right.Type(e.lang) {
+	case "call":
+		methodNode := right.ChildByFieldName("method", e.lang)
+		if methodNode == nil {
+			return
+		}
+		method := strings.TrimSpace(methodNode.Text(e.src))
+		if method == "" {
+			return
+		}
+		receiver := ""
+		if receiverNode := right.ChildByFieldName("receiver", e.lang); receiverNode != nil {
+			receiver = CollapseWhitespace(receiverNode.Text(e.src))
+		}
+		lv.InitCallee = method
+		lv.InitReceiver = receiver
+		if method == "new" && receiver != "" {
+			lv.IsConstructor = true
+		}
+	case "identifier", "instance_variable", "class_variable":
+		lv.InitAlias = strings.TrimSpace(right.Text(e.src))
+	default:
+		return
+	}
+	e.out.LocalVars = append(e.out.LocalVars, lv)
 }
 
 func (e *rubyExtractor) recordCall(node *gotreesitter.Node, callerQName string, classIndex int, classBody bool) {
