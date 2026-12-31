@@ -336,8 +336,9 @@ func InferTypes(ctx context.Context, file *parser.ParsedFile, rc *ResolutionCont
 			if !ok {
 				continue
 			}
-			prev, hadPrev := tm.Lookup(lv.ScopeQName, lv.Name)
-			tm.Set(lv.ScopeQName, lv.Name, info)
+			name := lv.LookupName()
+			prev, hadPrev := tm.Lookup(lv.ScopeQName, name)
+			tm.Set(lv.ScopeQName, name, info)
 			promoteSelfOrThisAttribute(tm, lv, info)
 			if !hadPrev || prev.Name != info.Name || info.Confidence > prev.Confidence {
 				changed = true
@@ -483,6 +484,9 @@ func inferLocalVarType(
 						Line:        lv.Line,
 					}, true
 				}
+			}
+			if lv.UnwrapElement && file.Language == "go" {
+				return TypeInfo{}, false
 			}
 			aliased.Origin = OriginAssignment
 			if aliased.Confidence > 0.82 {

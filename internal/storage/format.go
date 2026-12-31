@@ -507,11 +507,14 @@ func writeNodeRecord(w *binWriter, n *graph.Node, st *stringTable) {
 	w.writeU32(n.StartLine)
 	w.writeU32(n.EndLine)
 	w.writeU16(n.Complexity)
+	var nodeFlags uint8
 	if n.Exported {
-		w.writeU8(1)
-	} else {
-		w.writeU8(0)
+		nodeFlags |= 1 << 0
 	}
+	if n.IsAlias {
+		nodeFlags |= 1 << 1
+	}
+	w.writeU8(nodeFlags)
 
 	w.writeUvarint(uint64(len(n.Params)))
 	for i := range n.Params {
@@ -579,11 +582,12 @@ func readNodeRecord(r recordReader, tbl []string) (graph.Node, error) {
 	if n.Complexity, err = r.readU16(); err != nil {
 		return n, err
 	}
-	exp, err := r.readU8()
+	nodeFlags, err := r.readU8()
 	if err != nil {
 		return n, err
 	}
-	n.Exported = exp != 0
+	n.Exported = (nodeFlags & (1 << 0)) != 0
+	n.IsAlias = (nodeFlags & (1 << 1)) != 0
 
 	paramCount, err := r.readUvarint()
 	if err != nil {

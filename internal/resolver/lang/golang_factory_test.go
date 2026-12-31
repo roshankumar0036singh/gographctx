@@ -795,3 +795,131 @@ func TestUse(t *testing.T, err error, x any) {
 		}
 	})
 }
+
+func TestGoInterfaceContainersAndCheckedAssertions(t *testing.T) {
+	const src = `package app
+type Handler interface { Run() }
+type Worker struct{}
+func (Worker) Run() {}
+type Alternate struct{}
+func (Alternate) Run() {}
+func Resolve(raw any, outer Alternate, handlers []Handler, plugins map[string]Handler) {
+  if outer, ok := raw.(Handler); ok {
+    outer.Run() // asserted interface
+  }
+  outer.Run() // outer concrete value
+  if value, ok := raw.(Worker); ok { value.Run() } // asserted concrete value
+  value.Run() // out of scope
+  if _, ok := raw.(Worker); ok { ok.Run() } // bool is not Worker
+  var checked, ok = raw.(Handler)
+  if ok { checked.Run() } // checked var declaration
+  entry, found := plugins["default"]
+  if found { entry.Run() } // map lookup
+  plugins["default"].Run() // direct map receiver
+  handlers[0].Run() // direct slice receiver
+  for _, outer := range handlers {
+    outer.Run() // slice range
+  }
+  outer.Run() // restored after range
+  for _, item := range plugins {
+    item.Run() // map range
+  }
+  item.Run() // range variable out of scope
+  found.Run() // map lookup result flag
+  handlers.Run() // the slice itself has no Run method
+  local := make(map[string]Handler)
+  local["default"].Run() // locally created map
+  for _, local := range local {
+    local.Run() // range initializer uses the outer map
+  }
+  {
+    outer, _ := raw.(Worker)
+    outer.Run() // inner concrete binding
+  }
+  outer.Run() // restored after explicit block
+}
+`
+	reg := parser.NewRegistry()
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	if _, err := parserlang.RegisterGo(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	batch, err := coord.ParseFiles(ctx, []parser.FileInput{{Path: "app/handler.go", Source: []byte(src)}})
+	if err != nil || batch.HasErrors() {
+		t.Fatalf("parse: %v %+v", err, batch.Errors)
+	}
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewGoResolver())
+	g.View(func(view *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: view, NameIndex: batch.NameIndex, RepoRoot: t.TempDir()}
+		rc.IndexFiles(batch.Files)
+		result, err := rr.ResolveFile(ctx, batch.Files[0], rc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantByLine := map[uint32]string{
+			9: "Handler", 11: "Alternate", 12: "Worker", 16: "Handler",
+			18: "Handler", 19: "Handler", 20: "Handler", 22: "Handler",
+			24: "Alternate", 26: "Handler", 32: "Handler", 34: "Handler",
+			38: "Worker", 40: "Alternate",
+		}
+		got := make(map[uint32]bool)
+		likely := make(map[uint32]map[string]bool)
+		for _, call := range result.Resolved {
+			want, present := wantByLine[call.Line]
+			if !present {
+				t.Errorf("unexpected edge at line %d: %+v", call.Line, call)
+				continue
+			}
+			if call.EdgeKind == graph.EdgeLikelyCalls && want == "Handler" {
+				if call.Tier != resolver.TierTypeNarrowed {
+					t.Errorf("interface implementer tier: %+v", call)
+				}
+				if likely[call.Line] == nil {
+					likely[call.Line] = make(map[string]bool)
+				}
+				likely[call.Line][call.TargetQName] = true
+				continue
+			}
+			wantTarget := "app::" + want + "::Run"
+			if call.TargetQName != wantTarget || call.EdgeKind != graph.EdgeCalls {
+				t.Errorf("line %d: got %s (%v), want %s (CALLS)", call.Line, call.TargetQName, call.EdgeKind, wantTarget)
+			}
+			got[call.Line] = true
+		}
+		for line, want := range wantByLine {
+			if !got[line] {
+				t.Errorf("line %d: missing CALLS to %s.Run", line, want)
+			}
+			if want == "Handler" && (len(likely[line]) != 2 || !likely[line]["app::Worker::Run"] || !likely[line]["app::Alternate::Run"]) {
+				t.Errorf("line %d: expected two LIKELY_CALLS implementers, got %v", line, likely[line])
+			}
+		}
+		unresolved := make(map[uint32]bool)
+		for _, call := range result.Unresolved {
+			if call.Status == graph.CallStatusUnresolved {
+				unresolved[call.Line] = true
+			}
+		}
+		for _, line := range []uint32{13, 14, 28, 29, 30} {
+			if !unresolved[line] {
+				t.Errorf("line %d: expected unresolved call", line)
+			}
+		}
+	})
+}

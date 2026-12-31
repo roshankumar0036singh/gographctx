@@ -33,8 +33,8 @@ const (
 // ErrInvalidConfig indicates invalid syntax or out-of-range configuration values.
 var ErrInvalidConfig = errors.New("config: invalid configuration")
 
-// DefaultLanguages lists the six core v1 languages supported by GoGraphCtx.
-var DefaultLanguages = []string{"go", "python", "typescript", "javascript", "rust", "java"}
+// DefaultLanguages lists the core languages supported by GoGraphCtx.
+var DefaultLanguages = []string{"go", "python", "typescript", "javascript", "rust", "java", "ruby"}
 
 // Config holds runtime settings for indexing, persistence, file watching, and MCP output.
 type Config struct {

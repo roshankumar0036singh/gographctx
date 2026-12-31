@@ -94,6 +94,14 @@ func (r *MemoryRepo) Load(id string) (*Order, error) {
 	}
 	return &Order{ID: id}, nil
 }
+
+// WrongReader has the same method name and return type,
+// but its parameter type does not match ReaderStore.Load.
+type WrongReader struct{}
+
+func (WrongReader) Load(id int) (*Order, error) {
+	return nil, nil
+}
 `),
 		},
 		{
@@ -117,6 +125,46 @@ import (
 type ReaderStore interface {
 	Load(id string) (*store.Order, error)
 }
+
+type LocalID = string
+type DefinedID string
+
+type AliasReader interface {
+    ReadAlias(id LocalID) string
+}
+type AliasReaderImpl struct{}
+
+func (AliasReaderImpl) ReadAlias(id string) string {
+    return id
+}
+
+type ByteReader interface {
+    ReadByte(value byte)
+}
+type ByteReaderImpl struct{}
+
+func (ByteReaderImpl) ReadByte(value uint8) {}
+
+type CallbackReader interface {
+    Handle(callback func(int) bool)
+}
+type CallbackReaderImpl struct{}
+
+func (CallbackReaderImpl) Handle(callback func(value int) bool) {}
+
+type AnyReader interface {
+    HandleAny(value []any)
+}
+type AnyReaderImpl struct{}
+
+func (AnyReaderImpl) HandleAny(value []interface{}) {}
+
+type DefinedReader interface {
+    ReadDefined(id string)
+}
+type DefinedReaderImpl struct{}
+
+func (DefinedReaderImpl) ReadDefined(id DefinedID) {}
 
 type BaseAuditor struct{}
 
@@ -290,6 +338,44 @@ func main() {
 		t.Fatalf("expected MemoryRepo -> ReaderStore interface satisfaction, got %+v", sats)
 	}
 
+	// Verify WrongReader does NOT satisfy ReaderStore because Load parameter types differ.
+	var sawWrongReader bool
+	for _, sat := range sats {
+		if sat.StructQName == "internal/store::WrongReader" &&
+			sat.InterfaceQName == "internal/service::ReaderStore" {
+			sawWrongReader = true
+		}
+	}
+	if sawWrongReader {
+		t.Fatalf("WrongReader should not satisfy ReaderStore because Load parameter types differ")
+	}
+
+	// Verify Go interface method type normalization.
+	hasSatisfaction := func(structQName, interfaceQName string) bool {
+		for _, sat := range sats {
+			if sat.StructQName == structQName &&
+				sat.InterfaceQName == interfaceQName {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, pair := range [][2]string{
+		{"internal/service::AliasReaderImpl", "internal/service::AliasReader"},
+		{"internal/service::ByteReaderImpl", "internal/service::ByteReader"},
+		{"internal/service::CallbackReaderImpl", "internal/service::CallbackReader"},
+		{"internal/service::AnyReaderImpl", "internal/service::AnyReader"},
+	} {
+		if !hasSatisfaction(pair[0], pair[1]) {
+			t.Errorf("expected %s to satisfy %s", pair[0], pair[1])
+		}
+	}
+
+	if hasSatisfaction("internal/service::DefinedReaderImpl", "internal/service::DefinedReader") {
+		t.Error("DefinedReaderImpl should not satisfy DefinedReader")
+	}
+
 	// Verify ResolveReferences resolves non-call Go references:
 	// - service.go -> store::Order (type_use from Fetch return type)
 	// - service.go -> OrderService::repo (field_read from s.repo.Load())
@@ -308,6 +394,7 @@ func main() {
 	if !hasRef(serviceRes, "internal/service::OrderService::repo", "field_read") {
 		t.Fatalf("expected field_read reference to OrderService::repo in service.go, got: %+v", serviceRes.References)
 	}
+
 	var storeRes *resolver.FileResolution
 	g.View(func(view *graph.ReadView) {
 		rc := &resolver.ResolutionContext{View: view, NameIndex: batch.NameIndex, RepoRoot: repoDir}

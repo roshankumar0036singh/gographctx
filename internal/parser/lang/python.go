@@ -551,6 +551,7 @@ func (e *pythonExtractor) extractFunction(fnNode *gotreesitter.Node, decorators 
 
 	e.collectPythonTypeRefs(fnNode.ChildByFieldName("parameters", e.lang), qname)
 	e.collectPythonTypeRefs(fnNode.ChildByFieldName("return_type", e.lang), qname)
+	e.recordFastAPIDepends(fnNode, decorators, qname)
 
 	if body != nil {
 		// Walk body statements for nested functions/classes, return exprs, and calls.

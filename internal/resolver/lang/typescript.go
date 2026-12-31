@@ -1057,16 +1057,26 @@ func (r *TypeScriptResolver) resolveOneCall(
 
 	// Tier 4: Receiver type inferred (`this.repo.save()`, `z.string().min()`, `schema.parse()`, `d.write()`).
 	if recvType, ok := lookupTSReceiverTypeAt(rc, file, call.CallerQName, enclosingClass.QName, recv, call.Line, call.Col, types, localClassesByName, localClassesByQName, bindings, modScope, fileBindingsCache); ok {
-		if strings.HasPrefix(recvType.Name, "mod:") {
+		isModule := strings.HasPrefix(recvType.Name, "mod:")
+		callTier := resolver.TierReceiverType
+		if file.Language == "javascript" {
+			weakType := recvType.Confidence > 0 && recvType.Confidence < 0.85
+			inferredChain := !isModule && (recvType.Origin == resolver.OriginReturnType || (!strings.HasPrefix(recv, "new ") && strings.Contains(recv, "(")))
+			if weakType || inferredChain {
+				callTier = resolver.TierTypeNarrowed
+			}
+		}
+
+		if isModule {
 			modTarget := strings.TrimPrefix(recvType.Name, "mod:")
 			if target, hitMod, okSym := resolveTSSymbolOrReexport(rc, modTarget, "", call.CalleeName, make(map[string]struct{}), 0); okSym {
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "module-object receiver: "+modTarget+"."+call.CalleeName, hitMod), nil
+				return makeTSResolvedCall(callerUID, call, target, callTier, "module-object receiver: "+modTarget+"."+call.CalleeName, hitMod), nil
 			}
 			if target, okDyn := resolveJSDynamicMethodHandler(rc, modTarget, call.CalleeName); okDyn {
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "dynamic HTTP method: "+modTarget+"."+call.CalleeName, modTarget), nil
+				return makeTSResolvedCall(callerUID, call, target, callTier, "dynamic HTTP method: "+modTarget+"."+call.CalleeName, modTarget), nil
 			}
 			if target, okExt := resolveJSProtoExtMethodOnMod(rc, file, modTarget, call.CalleeName, strings.TrimPrefix(recvType.QName, "app:"), call.CallerQName); okExt {
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "file-local proto-ext: "+modTarget+"."+call.CalleeName, modScope), nil
+				return makeTSResolvedCall(callerUID, call, target, callTier, "file-local proto-ext: "+modTarget+"."+call.CalleeName, modScope), nil
 			}
 			if isJSNodeProtoMethod(call.CalleeName) {
 				if modPF := lookupTSFileByPathOrPkg(rc, modTarget, ""); modPF != nil {
@@ -1117,11 +1127,6 @@ func (r *TypeScriptResolver) resolveOneCall(
 			}
 		}
 
-		callTier := resolver.TierReceiverType
-		if file.Language == "javascript" && (recvType.Origin == resolver.OriginReturnType || (!strings.HasPrefix(recv, "new ") && strings.Contains(recv, "(")) || (recvType.Confidence > 0 && recvType.Confidence < 0.85)) {
-			callTier = resolver.TierTypeNarrowed
-		}
-
 		if rc.View != nil && recvType.QName != "" {
 			if target, okObj, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(recvType.QName+"::"+call.CalleeName), false, nil); okObj {
 				desc := "receiver type inferred: " + recvType.QName + "." + call.CalleeName
@@ -1162,7 +1167,7 @@ func (r *TypeScriptResolver) resolveOneCall(
 				}
 				return resolver.StripTypeDecorations(n.Receiver) == typeName && IsArityCompatible(n, call.ArgumentCount, false)
 			}); unique {
-				return makeTSResolvedCall(callerUID, call, target, resolver.TierReceiverType, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
+				return makeTSResolvedCall(callerUID, call, target, callTier, "receiver class fallback: "+typeName+"."+call.CalleeName, targetPkg), nil
 			} else if len(cands) > 1 {
 				return nil, &resolver.UnresolvedCall{
 					CallerUID:   callerUID,
@@ -3451,7 +3456,9 @@ func lookupTSReceiverTypePos(
 	modScope string,
 	cache map[string]*tsBindings,
 ) (resolver.TypeInfo, bool) {
-	if info, ok := lookupTSScopedWithCB(rc, callerQName, enclosingClsQName, recv, line, col, types, localClassesByQName); ok && info.Name != "" {
+	// A fluent method returning `this` keeps the original receiver, which the
+	// TypeScript chain walk below can recover.
+	if info, ok := lookupTSScopedWithCB(rc, callerQName, enclosingClsQName, recv, line, col, types, localClassesByQName); ok && info.Name != "" && info.Name != "this" {
 		if info.QName == "" && !strings.HasPrefix(info.Name, "external:") && !strings.HasPrefix(info.Name, "mod:") && !strings.HasPrefix(info.Name, "self:") {
 			base := stripTSPromiseWrapper(resolver.StripTypeDecorations(info.Name))
 			if clsNode, pkg, found := resolveTSSymbolType(rc, bindings, modScope, base); found {
@@ -4081,11 +4088,13 @@ func inferHTTPMiddlewareParamType(rc *resolver.ResolutionContext, recvName, meth
 	if cbArity == 4 {
 		reqIdx, resIdx = 1, 2
 	}
+	// Parameter names and neighboring modules suggest a receiver but do not prove its type.
+	const middlewareReceiverConfidence = 0.80
 	if pIdx == reqIdx && (paramName == "req" || paramName == "request") {
-		return resolver.TypeInfo{Name: "mod:" + reqPkg, QName: appTag, Package: reqPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+		return resolver.TypeInfo{Name: "mod:" + reqPkg, QName: appTag, Package: reqPkg, Origin: resolver.OriginParameter, Confidence: middlewareReceiverConfidence, Line: line}, true
 	}
 	if pIdx == resIdx && (paramName == "res" || paramName == "response") {
-		return resolver.TypeInfo{Name: "mod:" + resPkg, QName: appTag, Package: resPkg, Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true
+		return resolver.TypeInfo{Name: "mod:" + resPkg, QName: appTag, Package: resPkg, Origin: resolver.OriginParameter, Confidence: middlewareReceiverConfidence, Line: line}, true
 	}
 	if ((cbArity == 4 && pIdx == 3) || (cbArity != 4 && pIdx == 2) || (cbArity == 0 && (pIdx == 2 || pIdx == 3))) && paramName == "next" {
 		return resolver.TypeInfo{Name: "external:http-middleware-next", Origin: resolver.OriginParameter, Confidence: 0.90, Line: line}, true

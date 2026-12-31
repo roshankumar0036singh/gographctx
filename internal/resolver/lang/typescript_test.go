@@ -1120,6 +1120,54 @@ func TestJSHttpMiddlewareNextAndGuard(t *testing.T) {
 	assertUnresolvedAtLine(t, results["test/mw.js"], "next", 14, graph.CallStatusUnresolved)
 }
 
+func TestHTTPMiddlewareReceiverConfidence(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/application.js": "exports.use = function use(fn) {};\n",
+		"lib/request.js":     "exports.get = function get(name) {};\n",
+		"lib/response.js":    "exports.status = function status(code) { return this; };\nexports.send = function send(body) {};\n",
+		"lib/express.js":     "var mixin = require('merge-descriptors');\nvar proto = require('./application');\nfunction createApp() { var app = function() {}; mixin(app, proto, false); return app; }\nmodule.exports = createApp;\n",
+		"test/untyped.js": `const express = require('../lib/express');
+function install() {
+  const app = express();
+  app.use((req, res) => {
+    req.get('host');
+    res.status(201).send('direct');
+  });
+}
+function unrelated(req, res) {
+  req.get('host');
+  res.status(201).send('unknown');
+}
+`,
+		"test/typed.ts": `class RouteReply {
+  status(code: number): this { return this; }
+  send(body: string): void {}
+}
+export function handler(res: RouteReply): void {
+  res.status(201).send('typed');
+}
+`,
+	})
+	assertCallTier := func(file string, line uint32, target string, tier graph.ResolutionTier, kind graph.EdgeKind) {
+		t.Helper()
+		result := results[file]
+		for _, call := range result.Resolved {
+			if call.Line == line && call.TargetQName == target {
+				if call.Tier != tier || call.EdgeKind != kind {
+					t.Fatalf("%s:%d %s: got %s / %v, want %s / %v", file, line, target, call.EdgeKind, call.Tier, kind, tier)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s:%d: missing %s; resolved=%+v unresolved=%+v", file, line, target, result.Resolved, result.Unresolved)
+	}
+	assertCallTier("test/untyped.js", 5, "lib/request::get", resolver.TierTypeNarrowed, graph.EdgeLikelyCalls)
+	assertCallTier("test/untyped.js", 6, "lib/response::send", resolver.TierTypeNarrowed, graph.EdgeLikelyCalls)
+	assertCallTier("test/typed.ts", 6, "test/typed::RouteReply::send", resolver.TierReceiverType, graph.EdgeCalls)
+	assertUnresolvedAtLine(t, results["test/untyped.js"], "req.get", 10, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["test/untyped.js"], "res.status(201).send", 11, graph.CallStatusUnresolved)
+}
+
 func TestJSCodeRabbitRegressions(t *testing.T) {
 	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
 		"lib/alias.js":   "function impl() {}\nexports.impl = impl;\nconst alias = impl;\nmodule.exports = alias;\n",

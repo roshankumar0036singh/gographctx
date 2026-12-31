@@ -38,6 +38,70 @@ func TestNormalizeHTTPListenAddr(t *testing.T) {
 	}
 }
 
+func TestValidateHTTPListenAddr(t *testing.T) {
+	tests := []struct {
+		name    string
+		addr    string
+		options mcp.HTTPOptions
+		wantErr bool
+	}{
+		{name: "default loopback", addr: ":8765"},
+		{name: "IPv4 loopback", addr: "127.0.0.1:8765"},
+		{name: "IPv6 loopback", addr: "[::1]:8765"},
+		{name: "remote rejected", addr: "0.0.0.0:8765", wantErr: true},
+		{name: "IPv6 wildcard rejected", addr: "[::]:8765", wantErr: true},
+		{name: "token permits remote", addr: "0.0.0.0:8765", options: mcp.HTTPOptions{AuthToken: "secret"}},
+		{name: "explicit override permits remote", addr: "0.0.0.0:8765", options: mcp.HTTPOptions{AllowInsecureRemote: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := mcp.ValidateHTTPListenAddr(tt.addr, tt.options)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateHTTPListenAddr(%q) error = %v, wantErr %t", tt.addr, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestHTTPBearerAuth(t *testing.T) {
+	handler := newHTTPTestServer().HTTPHandlerWithAuth("test-secret")
+	tests := []struct {
+		name          string
+		authorization string
+	}{
+		{name: "missing"},
+		{name: "wrong scheme", authorization: "Basic test-secret"},
+		{name: "wrong token", authorization: "Bearer other-secret"},
+		{name: "extra fields", authorization: "Bearer test-secret extra"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+			req.Header.Set("Content-Type", "application/json")
+			if tt.authorization != "" {
+				req.Header.Set("Authorization", tt.authorization)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != "Bearer" {
+				t.Fatalf("WWW-Authenticate = %q, want Bearer", got)
+			}
+		})
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer test-secret")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authorized request status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+}
+
 func TestHTTPMCPStreamableAndSSETransport(t *testing.T) {
 	srv := newHTTPTestServer()
 	ts := httptest.NewServer(srv.HTTPHandler())
@@ -136,6 +200,63 @@ func TestHTTPMCPStreamableAndSSETransport(t *testing.T) {
 		t.Fatalf("expected event: endpoint, got %q err=%v", evLine, err)
 	}
 	sseCancel()
+}
+
+func TestHTTPConcurrentSSELifecycleAndSessionDeletes(t *testing.T) {
+	ts := httptest.NewServer(newHTTPTestServer().HTTPHandler())
+	defer ts.Close()
+
+	const clients = 24
+	var wg sync.WaitGroup
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/sse", nil)
+			if err != nil {
+				t.Errorf("create SSE request: %v", err)
+				cancel()
+				return
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Errorf("open SSE stream: %v", err)
+				cancel()
+				return
+			}
+			sessionID := resp.Header.Get("Mcp-Session-Id")
+			if sessionID == "" {
+				t.Error("SSE response missing Mcp-Session-Id")
+				_ = resp.Body.Close()
+				cancel()
+				return
+			}
+			line, err := bufio.NewReader(resp.Body).ReadString('\n')
+			if err != nil || !strings.HasPrefix(line, "event: endpoint") {
+				t.Errorf("read SSE endpoint event: line=%q err=%v", line, err)
+			}
+			cancel()
+			_ = resp.Body.Close()
+
+			deleteReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/mcp", nil)
+			if err != nil {
+				t.Errorf("create session delete request: %v", err)
+				return
+			}
+			deleteReq.Header.Set("Mcp-Session-Id", sessionID)
+			deleteResp, err := http.DefaultClient.Do(deleteReq)
+			if err != nil {
+				t.Errorf("delete session: %v", err)
+				return
+			}
+			_ = deleteResp.Body.Close()
+			if deleteResp.StatusCode != http.StatusNoContent {
+				t.Errorf("DELETE /mcp status = %d, want %d", deleteResp.StatusCode, http.StatusNoContent)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestServeHTTPGracefulShutdown(t *testing.T) {

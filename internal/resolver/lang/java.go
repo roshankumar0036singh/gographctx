@@ -6,6 +6,7 @@ import (
 
 	"github.com/roshankumar0036singh/gographctx/internal/graph"
 	"github.com/roshankumar0036singh/gographctx/internal/parser"
+	parserlang "github.com/roshankumar0036singh/gographctx/internal/parser/lang"
 	"github.com/roshankumar0036singh/gographctx/internal/resolver"
 )
 
@@ -383,6 +384,25 @@ func (r *JavaResolver) resolveOneCall(
 	}
 
 	recv := strings.TrimSpace(call.ReceiverName)
+
+	// A lambda parameter: only the stream chain can type it, never a same-named variable.
+	if chain, isLambda := strings.CutPrefix(call.Qualifier, parserlang.JavaStreamQualifier); isLambda {
+		if target, targetPkg, ok := resolveJavaStreamCall(file, rc, call, chain, pkgScope, bindings, enclosingClass, localClassByName); ok {
+			return makeJavaResolvedCall(callerUID, call, target, resolver.TierReceiverType, "stream element method: "+target.QName, targetPkg), nil
+		}
+		return nil, &resolver.UnresolvedCall{
+			CallerUID:   callerUID,
+			CallerQName: call.CallerQName,
+			File:        file.Path,
+			Line:        call.Line,
+			Column:      uint16(call.Col),
+			CalleeExpr:  recv + "." + call.CalleeName,
+			LookupKey:   resolver.BuildLookupKey(recv, pkgScope, call.CalleeName),
+			Status:      graph.CallStatusUnresolved,
+			Tier:        resolver.TierUnresolved,
+			Reason:      "unknown Java stream element type",
+		}
+	}
 
 	// 3. Qualified / method call.
 	// Tier 1: `this.method()` or `super.method()`.

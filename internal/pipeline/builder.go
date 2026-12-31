@@ -273,6 +273,7 @@ func BuildSymbolFragment(pf *parser.ParsedFile) (graph.FileFragment, error) {
 			EndLine:    ta.EndLine,
 			Language:   pf.Language,
 			Type:       ta.UnderlyingType,
+			IsAlias:    ta.IsAlias,
 			Exported:   ta.Exported,
 			Docstring:  ta.Docstring,
 		}
@@ -565,7 +566,37 @@ func BuildGraph(ctx context.Context, parsed []*parser.ParsedFile, resolved map[s
 		return g, nil
 	}
 
-	// Pass 2: Build resolved edges & CallSites against populated ReadView, then merge.
+	if err := ApplyResolutions(ctx, g, sortedFiles, resolved); err != nil {
+		return nil, err
+	}
+
+	return g, nil
+}
+
+// ApplyResolutions merges resolved edges and CallSites into an already-populated
+// structural graph g without rebuilding Pass 1 symbol fragments.
+func ApplyResolutions(ctx context.Context, g *graph.Graph, parsed []*parser.ParsedFile, resolved map[string]*resolver.FileResolution) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if g == nil || len(resolved) == 0 {
+		return nil
+	}
+
+	sortedFiles := make([]*parser.ParsedFile, 0, len(parsed))
+	for _, pf := range parsed {
+		if pf != nil {
+			sortedFiles = append(sortedFiles, pf)
+		}
+	}
+	slices.SortFunc(sortedFiles, func(a, b *parser.ParsedFile) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+
+	// Build resolved edges & CallSites against populated ReadView, then merge.
 	var resFrags []graph.FileFragment
 	var buildErr error
 	g.View(func(v *graph.ReadView) {
@@ -584,23 +615,26 @@ func BuildGraph(ctx context.Context, parsed []*parser.ParsedFile, resolved map[s
 				buildErr = err
 				return
 			}
+			pf.Functions = nil
+			pf.Classes = nil
+			pf.Variables = nil
+			pf.TypeAliases = nil
 			resFrags = append(resFrags, frag)
 		}
 	})
 	if buildErr != nil {
-		return nil, buildErr
+		return buildErr
 	}
 
 	for _, frag := range resFrags {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		if _, err := g.ReplaceFile(frag.File, frag.Nodes, frag.Edges, frag.CallSites); err != nil {
-			return nil, fmt.Errorf("apply resolved fragment %q: %w", frag.File, err)
+			return fmt.Errorf("apply resolved fragment %q: %w", frag.File, err)
 		}
 	}
-
-	return g, nil
+	return nil
 }
 
 func lookupFileNodeUID(targetFile, selfPath string, selfUID graph.UID, view *graph.ReadView) (graph.UID, bool) {

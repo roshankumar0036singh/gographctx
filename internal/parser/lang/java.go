@@ -1099,6 +1099,7 @@ func (e *javaExtractor) recordJavaMethodCall(callNode *gotreesitter.Node, caller
 		Col:           NodeStartCol(callNode),
 		ArgumentCount: countJavaArguments(argsNode, e.lang),
 		IsMethodCall:  isMethod,
+		Qualifier:     e.javaStreamQualifier(callNode, recv),
 	})
 }
 

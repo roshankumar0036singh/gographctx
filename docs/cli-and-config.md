@@ -17,6 +17,30 @@
   go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
   ```
 
+### Nix flakes
+
+With Nix installed and the `nix-command` and `flakes` features enabled, build
+or run the CLI from a checkout containing `flake.nix`:
+
+```bash
+nix build .#gographctx
+./result/bin/gographctx version
+nix run . -- --help
+```
+
+To install it without a checkout, use a release tag that includes the flake:
+`nix profile add github:roshankumar0036singh/gographctx/<tag>` (replace
+`<tag>` with the actual release tag). Pinning a tag or commit together with
+the committed `flake.lock` pins the source and Nixpkgs revision. The fixed
+`vendorHash` checks the downloaded Go dependency tree; the Nix package builds
+from source rather than downloading a prebuilt release archive. For prebuilt
+archives, use the release's `checksums.txt` instead.
+
+The package uses the same pure-Go CLI path and version metadata as the release.
+When Go dependencies change, recalculate the vendor hash with a Nix build and
+commit the updated hash; when updating Nixpkgs, commit the new lock file.
+Do not edit a lock hash by hand.
+
 ---
 
 ## CLI Commands
@@ -31,11 +55,16 @@ gographctx <command> [flags] [args]
 | `gographctx serve [path] [--http addr]` | Load (or build) the index and start the MCP JSON-RPC server over stdio or Streamable HTTP/SSE (`--http 127.0.0.1:8765`) |
 | `gographctx watch [path] [--http addr]` | Watch filesystem changes incrementally while serving MCP over stdio, HTTP/SSE, or `--no-mcp` headless |
 | `gographctx query <tool> [arguments] --path <repo>` | Execute any of the 13 MCP tools from the CLI (`--format json` or `text`) |
-| `gographctx stats <path>` | Read repository graph & resolution stats directly from `.ggctx/index.ggctx` |
+| `gographctx stats <path> [--audit]` | Read graph stats directly from `.ggctx/index.ggctx`; optionally show resolution diagnostics |
 | `gographctx export [path] --out <bundle.ggctx.tar.gz>` | Export the existing index store to a portable bundle |
 | `gographctx import <bundle.ggctx.tar.gz> [path]` | Import a bundle into the target repository's index store |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
 | `gographctx completion <shell>` | Generate shell tab-completion scripts |
+
+When using `serve --http` or `watch --http`, set `--auth-token <token>` or
+`GGCTX_HTTP_TOKEN` to require an `Authorization: Bearer <token>` header. HTTP
+binds to loopback by default; non-loopback addresses are refused unless a token
+is configured or `--allow-insecure-remote` is explicitly supplied.
 
 ### Shell completion
 
@@ -51,6 +80,10 @@ Run the appropriate command in your shell profile to enable completion in new se
 
 ### Query Flags
 In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>` (mapped to `max_paths` for `trace_path` and `max_lines` for `get_symbol_source`), `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
+
+### Resolution audit
+
+`gographctx stats <path> --audit [--format json]` reports distinct certain/likely call edges, separate unresolved/ambiguous/external call-site counts, and the ten most frequent unresolved/ambiguous reasons and expressions (excluding external sites, ordered by descending count then pattern). Missing reasons are marked `(no recorded reason)`; expressions fall back to the recorded lookup key if absent. JSON output adds an `audit` object; without `--audit`, stats output is unchanged. The existing index is read without re-indexing.
 
 ### Portable index bundles
 

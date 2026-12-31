@@ -22,7 +22,7 @@ GoGraphCtx is designed from the ground up around **deterministic single-binary p
   [4. Skeleton Build]       Two-pass Graph construction with deterministic xxHash128 UIDs
         │
         ▼
-  [5. 8-Tier Resolution]    Imports + Local Type Inference + Calls + Inheritance/Decorators
+  [5. 9-Tier Resolution]    Imports + Local Type Inference + Calls + Inheritance/Decorators
         │
         ▼
   [6. Compact Snapshot]     Atomic .ggctx/index.ggctx (zstd) + CRC32C WAL (.ggctx/wal.log)

@@ -118,6 +118,7 @@ type Node struct {
 	Language      string   `json:"language,omitempty"`
 	Type          string   `json:"type,omitempty"`
 	Receiver      string   `json:"receiver,omitempty"`
+	IsAlias       bool     `json:"is_alias,omitempty"`
 	Exported      bool     `json:"exported,omitempty"`
 	Params        []Param  `json:"params,omitempty"`
 	ReturnType    string   `json:"return_type,omitempty"`

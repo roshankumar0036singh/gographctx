@@ -183,6 +183,27 @@ type RepoStats struct {
 	ResolutionCoverage float64                `json:"resolution_coverage"` // resolved calls / (resolved + unresolved/ambiguous calls) in [0, 1]
 }
 
+// AuditPattern is the frequency of a recorded unresolved reason or callee expression.
+type AuditPattern struct {
+	Pattern string `json:"pattern"`
+	Count   int    `json:"count"`
+}
+
+// ResolutionAudit summarizes call resolution confidence and outstanding call sites.
+// Edge counts refer to distinct live call edges (not individual call occurrences).
+// The top patterns include unresolved and ambiguous sites, but exclude external calls.
+type ResolutionAudit struct {
+	CertainCallEdges         int            `json:"certain_call_edges"`
+	LikelyCallEdges          int            `json:"likely_call_edges"`
+	UnresolvedCallSites      int            `json:"unresolved_call_sites"`
+	AmbiguousCallSites       int            `json:"ambiguous_call_sites"`
+	ExternalCallSites        int            `json:"external_call_sites"`
+	TopUnresolvedReasons     []AuditPattern `json:"top_unresolved_reasons"`
+	TopUnresolvedExpressions []AuditPattern `json:"top_unresolved_expressions"`
+}
+
+const auditPatternLimit = 10
+
 // ---------- Graph Query Methods ----------
 
 // Callers returns direct incoming CALLS and LIKELY_CALLS edges for uid, sorted stronger tier first.
@@ -269,6 +290,13 @@ func (g *Graph) Stats() RepoStats {
 	return g.statsLocked()
 }
 
+// ResolutionAudit computes call confidence counts and the most frequent outstanding call patterns.
+func (g *Graph) ResolutionAudit() ResolutionAudit {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.resolutionAuditLocked()
+}
+
 // ---------- ReadView Mirrors ----------
 
 func (v *ReadView) Callers(uid UID) []Edge { return v.g.getCallersLocked(uid) }
@@ -296,6 +324,8 @@ func (v *ReadView) FileNodes(path string) []Node               { return v.g.getB
 func (v *ReadView) Search(q SearchQuery) []Node                { return v.g.searchLocked(q).Nodes }
 func (v *ReadView) SearchWithStats(q SearchQuery) SearchResult { return v.g.searchLocked(q) }
 func (v *ReadView) Stats() RepoStats                           { return v.g.statsLocked() }
+
+func (v *ReadView) ResolutionAudit() ResolutionAudit { return v.g.resolutionAuditLocked() }
 
 // ---------- Internal Query Implementations (Lock Held) ----------
 
@@ -1134,6 +1164,71 @@ func (g *Graph) statsLocked() RepoStats {
 		stats.ResolutionCoverage = float64(resolvedCalls) / float64(denom)
 	}
 	return stats
+}
+
+func (g *Graph) resolutionAuditLocked() ResolutionAudit {
+	var audit ResolutionAudit
+	reasons := make(map[string]int)
+	expressions := make(map[string]int)
+	for i := range g.edges {
+		e := &g.edges[i]
+		if !e.alive() || !e.kind.IsCall() {
+			continue
+		}
+		switch e.tier.Label() {
+		case "certain":
+			audit.CertainCallEdges++
+		case "likely":
+			audit.LikelyCallEdges++
+		}
+	}
+	for i := range g.callSites {
+		cs := &g.callSites[i]
+		if cs.Caller.IsZero() {
+			continue
+		}
+		switch cs.Status {
+		case CallStatusUnresolved:
+			audit.UnresolvedCallSites++
+		case CallStatusAmbiguous:
+			audit.AmbiguousCallSites++
+		case CallStatusExternal:
+			audit.ExternalCallSites++
+			continue
+		default:
+			continue
+		}
+		reason := cs.Reason
+		if strings.TrimSpace(reason) == "" {
+			reason = "(no recorded reason)"
+		}
+		reasons[reason]++
+		expr := cs.CalleeExpr
+		if strings.TrimSpace(expr) == "" {
+			expr = cs.LookupKey
+		}
+		expressions[expr]++
+	}
+	audit.TopUnresolvedReasons = topAuditPatterns(reasons)
+	audit.TopUnresolvedExpressions = topAuditPatterns(expressions)
+	return audit
+}
+
+func topAuditPatterns(counts map[string]int) []AuditPattern {
+	patterns := make([]AuditPattern, 0, len(counts))
+	for pattern, count := range counts {
+		patterns = append(patterns, AuditPattern{Pattern: pattern, Count: count})
+	}
+	slices.SortFunc(patterns, func(a, b AuditPattern) int {
+		if n := cmp.Compare(b.Count, a.Count); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.Pattern, b.Pattern)
+	})
+	if len(patterns) > auditPatternLimit {
+		patterns = patterns[:auditPatternLimit]
+	}
+	return patterns
 }
 
 // ---------- Pattern Matching & Ordering Helpers ----------

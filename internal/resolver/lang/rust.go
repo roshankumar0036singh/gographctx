@@ -16,10 +16,70 @@ import (
 type CargoInfo struct {
 	PackageName string // raw [package].name (e.g. "acme-orders")
 	CrateIdent  string // Rust module identifier with '-' normalized to '_' ("acme_orders")
+	// Members maps each workspace member's crate identifier to its module scope
+	// ("my_core" -> "crates::my-core").
+	Members map[string]string
 }
 
-// ParseCargoTOML parses Cargo.toml inside repoRoot for the crate's [package].name.
+// ParseCargoTOML parses Cargo.toml inside repoRoot for the crate's [package].name
+// and, for a workspace, the package name of every member.
 func ParseCargoTOML(repoRoot string) (CargoInfo, error) {
+	info, err := parseCargoPackage(repoRoot)
+	if err != nil || strings.TrimSpace(repoRoot) == "" {
+		return info, err
+	}
+	info.Members = cargoWorkspaceMembers(repoRoot)
+	return info, nil
+}
+
+// cargoWorkspaceMembers reads [workspace].members, expanding globs such as "crates/*".
+// A member without a readable Cargo.toml is skipped, so its imports stay external.
+func cargoWorkspaceMembers(repoRoot string) map[string]string {
+	data, err := os.ReadFile(filepath.Join(repoRoot, "Cargo.toml"))
+	if err != nil {
+		return nil
+	}
+	var list strings.Builder
+	inWorkspace, inList := false, false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(stripTOMLComment(line))
+		if !inList {
+			if strings.HasPrefix(line, "[") {
+				inWorkspace = line == "[workspace]"
+				continue
+			}
+			key, val, ok := strings.Cut(line, "=")
+			if !inWorkspace || !ok || strings.TrimSpace(key) != "members" {
+				continue
+			}
+			line, inList = val, true
+		}
+		list.WriteString(line)
+		if strings.Contains(line, "]") {
+			break
+		}
+	}
+
+	members := map[string]string{}
+	for _, entry := range strings.Split(strings.Trim(strings.TrimSpace(list.String()), "[]"), ",") {
+		pattern := strings.Trim(strings.TrimSpace(entry), `"'`)
+		if pattern == "" {
+			continue
+		}
+		dirs, _ := filepath.Glob(filepath.Join(repoRoot, filepath.FromSlash(pattern)))
+		for _, dir := range dirs {
+			pkg, err := parseCargoPackage(dir)
+			rel, relErr := filepath.Rel(repoRoot, dir)
+			if err != nil || relErr != nil || pkg.CrateIdent == "" || rel == "." {
+				continue
+			}
+			members[pkg.CrateIdent] = strings.ReplaceAll(filepath.ToSlash(rel), "/", "::")
+		}
+	}
+	return members
+}
+
+func parseCargoPackage(repoRoot string) (CargoInfo, error) {
 	var info CargoInfo
 	if strings.TrimSpace(repoRoot) == "" {
 		return info, nil
@@ -1465,6 +1525,17 @@ func resolveRustPathCandidates(curMod, rawPath string, cargoInfo CargoInfo) []st
 			}
 		}
 	default:
+		head, rest, _ := strings.Cut(trimmed, "::")
+		if dir, ok := cargoInfo.Members[head]; ok {
+			// Another workspace crate: only its library target is importable.
+			src := dir + "::src"
+			if rest == "" {
+				add(src + "::lib")
+			} else {
+				add(src + "::" + rest)
+				add(src + "::lib::" + rest)
+			}
+		}
 		add(trimmed)
 		if curMod != "" {
 			add(curMod + "::" + trimmed)
@@ -1477,6 +1548,10 @@ func resolveRustPathCandidates(curMod, rawPath string, cargoInfo CargoInfo) []st
 func rustCrateRoot(curMod string) string {
 	if strings.HasPrefix(curMod, "src::") || curMod == "src" {
 		return "src"
+	}
+	// A workspace member: `crate::` means that member's own src directory.
+	if i := strings.Index(curMod, "::src::"); i >= 0 {
+		return curMod[:i] + "::src"
 	}
 	return "crate"
 }

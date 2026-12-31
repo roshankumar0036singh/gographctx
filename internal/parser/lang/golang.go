@@ -108,6 +108,7 @@ type goExtractor struct {
 	src           []byte
 	lang          *gotreesitter.Language
 	out           *parser.ParsedFile
+	localScopes   []map[string]string
 }
 
 func extractGoPackageName(root *gotreesitter.Node, src []byte, lang *gotreesitter.Language) string {
@@ -476,6 +477,7 @@ func (e *goExtractor) extractTypeAlias(spec *gotreesitter.Node, doc string) {
 		Name:           name,
 		QName:          qname,
 		UnderlyingType: underlying,
+		IsAlias:        true,
 		StartLine:      NodeStartLine(spec),
 		EndLine:        NodeEndLine(spec),
 		Exported:       token.IsExported(name),
@@ -876,24 +878,28 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 		return
 	}
 	switch node.Type(e.lang) {
+	case "block", "if_statement", "for_statement", "expression_switch_statement", "expression_case", "type_case", "default_case", "communication_case", "select_statement":
+		e.pushGoScope()
+		defer e.popGoScope()
+
 	case "short_var_declaration":
-		if callerQName != e.pkgInitCaller {
-			e.recordGoLocalAssign(node, callerQName)
-		}
 		if right := node.ChildByFieldName("right", e.lang); right != nil {
 			e.walkGoBody(right, callerQName, false, false)
+		}
+		if callerQName != e.pkgInitCaller {
+			e.recordGoLocalAssign(node, callerQName, true)
 		}
 		return
 
 	case "assignment_statement":
-		if callerQName != e.pkgInitCaller {
-			e.recordGoLocalAssign(node, callerQName)
-		}
 		if left := node.ChildByFieldName("left", e.lang); left != nil {
 			e.walkGoBody(left, callerQName, true, false)
 		}
 		if right := node.ChildByFieldName("right", e.lang); right != nil {
 			e.walkGoBody(right, callerQName, false, false)
+		}
+		if callerQName != e.pkgInitCaller {
+			e.recordGoLocalAssign(node, callerQName, false)
 		}
 		return
 
@@ -904,18 +910,15 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 		return
 
 	case "var_declaration":
-		if callerQName != e.pkgInitCaller {
-			e.recordGoLocalVarDecl(node, callerQName)
-		}
-		e.walkGoVarDeclRefs(node, callerQName)
+		e.walkGoVarDecl(node, callerQName)
 		return
 
 	case "range_clause":
-		if callerQName != e.pkgInitCaller {
-			e.recordGoRangeClause(node, callerQName)
-		}
 		if right := node.ChildByFieldName("right", e.lang); right != nil {
 			e.walkGoBody(right, callerQName, false, false)
+		}
+		if callerQName != e.pkgInitCaller {
+			e.recordGoRangeClause(node, callerQName)
 		}
 		return
 
@@ -925,6 +928,8 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 		}
 
 	case "func_literal":
+		e.pushGoScope()
+		defer e.popGoScope()
 		if callerQName != "" {
 			for _, p := range e.extractParameters(node.ChildByFieldName("parameters", e.lang)) {
 				if p.Name == "" || p.Name == "_" || p.Type == "" {
@@ -933,6 +938,7 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
 					ScopeQName:   callerQName,
 					Name:         p.Name,
+					BindingKey:   e.declareGoBinding(p.Name, node),
 					ExplicitType: p.Type,
 					Line:         NodeStartLine(node),
 				})
@@ -984,6 +990,10 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 			recv := CollapseWhitespace(op.Text(e.src))
 			name := strings.TrimSpace(field.Text(e.src))
 			if recv != "" && name != "" {
+				binding := e.goBindingName(recv)
+				if binding == recv {
+					binding = ""
+				}
 				kind := "field_read"
 				if inWrite {
 					kind = "field_write"
@@ -992,6 +1002,7 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 					EnclosingQName: callerQName,
 					Name:           name,
 					ReceiverName:   recv,
+					BindingKey:     binding,
 					RefKind:        kind,
 					Line:           NodeStartLine(node),
 					Col:            NodeStartCol(node),
@@ -1006,7 +1017,7 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 	case "identifier":
 		if !isCallFunc {
 			name := strings.TrimSpace(node.Text(e.src))
-			if name != "" && !isGoIgnoredValueIdent(name) {
+			if name != "" && !isGoIgnoredValueIdent(name) && e.goBindingName(name) == name {
 				kind := "value_read"
 				if inWrite {
 					kind = "value_write"
@@ -1029,7 +1040,48 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 	}
 }
 
-func (e *goExtractor) walkGoVarDeclRefs(decl *gotreesitter.Node, callerQName string) {
+func (e *goExtractor) pushGoScope() {
+	e.localScopes = append(e.localScopes, nil)
+}
+
+func (e *goExtractor) popGoScope() {
+	e.localScopes = e.localScopes[:len(e.localScopes)-1]
+}
+
+func (e *goExtractor) declareGoBinding(name string, decl *gotreesitter.Node) string {
+	if len(e.localScopes) < 2 || !token.IsIdentifier(name) || name == "_" {
+		return ""
+	}
+	index := len(e.localScopes) - 1
+	scope := e.localScopes[index]
+	if scope == nil {
+		scope = make(map[string]string)
+		e.localScopes[index] = scope
+	}
+	if key, exists := scope[name]; exists {
+		return key
+	}
+	// Keep the source spelling for graph output and use a separate key for
+	// inference, so sibling blocks and an outer binding cannot overwrite it.
+	key := name + "@" + strconv.FormatUint(uint64(decl.StartByte()), 10)
+	scope[name] = key
+	return key
+}
+
+func (e *goExtractor) goBindingName(name string) string {
+	base, suffix, hasSuffix := strings.Cut(name, ".")
+	for i := len(e.localScopes) - 1; i >= 0; i-- {
+		if key, exists := e.localScopes[i][base]; exists {
+			if hasSuffix {
+				return key + "." + suffix
+			}
+			return key
+		}
+	}
+	return name
+}
+
+func (e *goExtractor) walkGoVarDecl(decl *gotreesitter.Node, callerQName string) {
 	walkSpec := func(spec *gotreesitter.Node) {
 		if spec == nil {
 			return
@@ -1037,6 +1089,9 @@ func (e *goExtractor) walkGoVarDeclRefs(decl *gotreesitter.Node, callerQName str
 		e.collectGoTypeRefs(spec.ChildByFieldName("type", e.lang), callerQName)
 		if val := spec.ChildByFieldName("value", e.lang); val != nil {
 			e.walkGoBody(val, callerQName, false, false)
+		}
+		if callerQName != e.pkgInitCaller {
+			e.recordGoLocalVarSpec(spec, callerQName)
 		}
 	}
 	for i := 0; i < decl.NamedChildCount(); i++ {
@@ -1185,25 +1240,6 @@ func isGoIgnoredValueIdent(name string) bool {
 	return false
 }
 
-func (e *goExtractor) recordGoLocalVarDecl(decl *gotreesitter.Node, scopeQName string) {
-	for i := 0; i < decl.NamedChildCount(); i++ {
-		c := decl.NamedChild(i)
-		if c == nil {
-			continue
-		}
-		switch c.Type(e.lang) {
-		case "var_spec":
-			e.recordGoLocalVarSpec(c, scopeQName)
-		case "var_spec_list":
-			for j := 0; j < c.NamedChildCount(); j++ {
-				if sc := c.NamedChild(j); sc != nil && sc.Type(e.lang) == "var_spec" {
-					e.recordGoLocalVarSpec(sc, scopeQName)
-				}
-			}
-		}
-	}
-}
-
 func (e *goExtractor) recordGoLocalVarSpec(spec *gotreesitter.Node, scopeQName string) {
 	names := ChildrenByField(spec, "name", e.lang)
 	if len(names) == 0 {
@@ -1221,10 +1257,10 @@ func (e *goExtractor) recordGoLocalVarSpec(spec *gotreesitter.Node, scopeQName s
 	if valNode := spec.ChildByFieldName("value", e.lang); valNode != nil {
 		rhsExprs = collectExprList(valNode, e.lang)
 	}
-	e.emitGoLocalBindings(scopeQName, NodeStartLine(spec), names, explicitType, rhsExprs)
+	e.emitGoLocalBindings(scopeQName, spec, names, explicitType, rhsExprs, true)
 }
 
-func (e *goExtractor) recordGoLocalAssign(stmt *gotreesitter.Node, scopeQName string) {
+func (e *goExtractor) recordGoLocalAssign(stmt *gotreesitter.Node, scopeQName string, declaring bool) {
 	leftNode := stmt.ChildByFieldName("left", e.lang)
 	rightNode := stmt.ChildByFieldName("right", e.lang)
 	if leftNode == nil || rightNode == nil {
@@ -1232,7 +1268,7 @@ func (e *goExtractor) recordGoLocalAssign(stmt *gotreesitter.Node, scopeQName st
 	}
 	lhsNodes := collectExprList(leftNode, e.lang)
 	rhsNodes := collectExprList(rightNode, e.lang)
-	e.emitGoLocalBindings(scopeQName, NodeStartLine(stmt), lhsNodes, "", rhsNodes)
+	e.emitGoLocalBindings(scopeQName, stmt, lhsNodes, "", rhsNodes, declaring)
 }
 
 func (e *goExtractor) recordGoRangeClause(clause *gotreesitter.Node, scopeQName string) {
@@ -1245,22 +1281,31 @@ func (e *goExtractor) recordGoRangeClause(clause *gotreesitter.Node, scopeQName 
 		return
 	}
 	lhs := collectExprList(leftNode, e.lang)
+	declaring := false
+	for i := 0; i < clause.ChildCount(); i++ {
+		if clause.Child(i).Type(e.lang) == ":=" {
+			declaring = true
+			break
+		}
+	}
 	// For `for _, v := range items`, bind value variable v (index 1) to container element type.
-	if len(lhs) < 2 || lhs[1] == nil || lhs[1].Type(e.lang) != "identifier" {
-		return
-	}
-	name := strings.TrimSpace(lhs[1].Text(e.src))
-	if name == "" || name == "_" {
-		return
-	}
 	lv := parser.ParsedLocalVar{
 		ScopeQName:    scopeQName,
-		Name:          name,
 		UnwrapElement: true,
 		Line:          NodeStartLine(clause),
 	}
 	e.populateGoLocalRHS(&lv, rightNode)
-	if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+	for i, id := range lhs {
+		name := strings.TrimSpace(id.Text(e.src))
+		key := e.goBindingName(name)
+		if declaring {
+			key = e.declareGoBinding(name, clause)
+		}
+		if i == 1 && id.Type(e.lang) == "identifier" && name != "_" {
+			lv.Name, lv.BindingKey = name, key
+		}
+	}
+	if lv.Name != "" && (lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "") {
 		e.out.LocalVars = append(e.out.LocalVars, lv)
 	}
 }
@@ -1308,8 +1353,9 @@ func (e *goExtractor) recordGoTypeSwitchCases(sw *gotreesitter.Node, scopeQName 
 	}
 }
 
-func (e *goExtractor) emitGoLocalBindings(scopeQName string, line uint32, lhs []*gotreesitter.Node, explicitType string, rhs []*gotreesitter.Node) {
+func (e *goExtractor) emitGoLocalBindings(scopeQName string, decl *gotreesitter.Node, lhs []*gotreesitter.Node, explicitType string, rhs []*gotreesitter.Node, declaring bool) {
 	multiReturn := len(lhs) > 1 && len(rhs) == 1
+	start := len(e.out.LocalVars)
 	for i, lNode := range lhs {
 		if lNode == nil {
 			continue
@@ -1326,7 +1372,7 @@ func (e *goExtractor) emitGoLocalBindings(scopeQName string, line uint32, lhs []
 			ScopeQName:   scopeQName,
 			Name:         name,
 			ExplicitType: explicitType,
-			Line:         line,
+			Line:         NodeStartLine(decl),
 		}
 		if explicitType == "" && len(rhs) > 0 {
 			var rNode *gotreesitter.Node
@@ -1340,8 +1386,27 @@ func (e *goExtractor) emitGoLocalBindings(scopeQName string, line uint32, lhs []
 			}
 			e.populateGoLocalRHS(&lv, rNode)
 		}
+		if !declaring {
+			if binding := e.goBindingName(name); binding != name {
+				lv.BindingKey = binding
+			}
+		}
 		if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
 			e.out.LocalVars = append(e.out.LocalVars, lv)
+		}
+	}
+	if declaring {
+		// All RHS expressions are evaluated before any new LHS name is in scope.
+		for _, node := range lhs {
+			if node != nil && node.Type(e.lang) == "identifier" {
+				e.declareGoBinding(node.Text(e.src), decl)
+			}
+		}
+		for i := start; i < len(e.out.LocalVars); i++ {
+			lv := &e.out.LocalVars[i]
+			if binding := e.goBindingName(lv.Name); binding != lv.Name {
+				lv.BindingKey = binding
+			}
 		}
 	}
 }
@@ -1370,6 +1435,14 @@ func (e *goExtractor) populateGoLocalRHS(lv *parser.ParsedLocalVar, rhs *gotrees
 			}
 		}
 	case "call_expression":
+		fn := rhs.ChildByFieldName("function", e.lang)
+		args := rhs.ChildByFieldName("arguments", e.lang)
+		if fn != nil && fn.Text(e.src) == "make" && args != nil {
+			if t := args.NamedChild(0); t != nil && (t.Type(e.lang) == "map_type" || t.Type(e.lang) == "slice_type") {
+				lv.ExplicitType = CollapseWhitespace(t.Text(e.src))
+				return
+			}
+		}
 		if newType := e.extractGoNewCallType(rhs); newType != "" {
 			lv.ExplicitType = newType
 			lv.IsConstructor = true
@@ -1385,7 +1458,7 @@ func (e *goExtractor) populateGoLocalRHS(lv *parser.ParsedLocalVar, rhs *gotrees
 					lv.InitCallee = strings.TrimSpace(fn.Text(e.src))
 				case "selector_expression":
 					if op := fn.ChildByFieldName("operand", e.lang); op != nil {
-						lv.InitReceiver = CollapseWhitespace(op.Text(e.src))
+						lv.InitReceiver = e.goBindingName(CollapseWhitespace(op.Text(e.src)))
 					}
 					if f := fn.ChildByFieldName("field", e.lang); f != nil {
 						lv.InitCallee = strings.TrimSpace(f.Text(e.src))
@@ -1394,11 +1467,24 @@ func (e *goExtractor) populateGoLocalRHS(lv *parser.ParsedLocalVar, rhs *gotrees
 			}
 		}
 	case "type_assertion_expression":
+		if lv.ResultIndex == 1 {
+			lv.ExplicitType = "bool"
+			return
+		}
 		if t := rhs.ChildByFieldName("type", e.lang); t != nil {
 			lv.ExplicitType = CollapseWhitespace(t.Text(e.src))
 		}
+	case "index_expression":
+		if lv.ResultIndex == 1 {
+			lv.ExplicitType = "bool"
+			return
+		}
+		if op := rhs.ChildByFieldName("operand", e.lang); op != nil {
+			lv.InitAlias = e.goBindingName(CollapseWhitespace(op.Text(e.src)))
+			lv.UnwrapElement = true
+		}
 	case "identifier", "selector_expression":
-		lv.InitAlias = CollapseWhitespace(rhs.Text(e.src))
+		lv.InitAlias = e.goBindingName(CollapseWhitespace(rhs.Text(e.src)))
 	}
 }
 
@@ -1491,6 +1577,20 @@ func (e *goExtractor) recordCallExpression(callNode *gotreesitter.Node, callerQN
 		call.IsMethodCall = true
 		if op := fnNode.ChildByFieldName("operand", e.lang); op != nil {
 			call.ReceiverName = CollapseWhitespace(op.Text(e.src))
+			for op != nil && op.Type(e.lang) == "parenthesized_expression" {
+				op = op.NamedChild(0)
+			}
+			if op != nil && op.Type(e.lang) == "index_expression" {
+				if container := op.ChildByFieldName("operand", e.lang); container != nil {
+					call.ReceiverBinding = e.goBindingName(CollapseWhitespace(container.Text(e.src)))
+					call.ReceiverElement = true
+				}
+			} else if op != nil {
+				name := e.goBindingName(CollapseWhitespace(op.Text(e.src)))
+				if name != call.ReceiverName {
+					call.ReceiverBinding = name
+				}
+			}
 		}
 		if field := fnNode.ChildByFieldName("field", e.lang); field != nil {
 			call.CalleeName = strings.TrimSpace(field.Text(e.src))

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +27,12 @@ const DefaultHTTPAddr = "127.0.0.1:8765"
 
 const maxHTTPBodyBytes = 4 << 20 // 4 MiB
 
+// HTTPOptions configures the optional HTTP bearer authentication and remote-bind guard.
+type HTTPOptions struct {
+	AuthToken           string
+	AllowInsecureRemote bool
+}
+
 // NormalizeHTTPListenAddr resolves shorthand addresses (e.g. ":8765" or "default")
 // while keeping loopback 127.0.0.1 as the default host for safety.
 func NormalizeHTTPListenAddr(raw string) string {
@@ -39,12 +47,41 @@ func NormalizeHTTPListenAddr(raw string) string {
 	return trimmed
 }
 
+// ValidateHTTPListenAddr refuses non-loopback binds unless they are explicitly authorized.
+func ValidateHTTPListenAddr(addr string, options HTTPOptions) error {
+	listenAddr := NormalizeHTTPListenAddr(addr)
+	if strings.TrimSpace(options.AuthToken) != "" || options.AllowInsecureRemote {
+		return nil
+	}
+
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid HTTP listen address %q: %w", listenAddr, err)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("refusing non-loopback HTTP bind %q without --auth-token or --allow-insecure-remote", listenAddr)
+	}
+	return nil
+}
+
 // ServeHTTP starts the MCP Streamable HTTP + SSE server on addr until ctx is canceled.
 func (s *Server) ServeHTTP(ctx context.Context, addr string) error {
+	return s.ServeHTTPWithOptions(ctx, addr, HTTPOptions{})
+}
+
+// ServeHTTPWithOptions starts the HTTP server with optional bearer authentication.
+func (s *Server) ServeHTTPWithOptions(ctx context.Context, addr string, options HTTPOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	listenAddr := NormalizeHTTPListenAddr(addr)
+	if err := ValidateHTTPListenAddr(listenAddr, options); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return fmt.Errorf("mcp http listen %s: %w", listenAddr, err)
@@ -55,7 +92,7 @@ func (s *Server) ServeHTTP(ctx context.Context, addr string) error {
 
 	httpSrv := &http.Server{
 		Addr:              ln.Addr().String(),
-		Handler:           s.HTTPHandler(),
+		Handler:           s.HTTPHandlerWithAuth(options.AuthToken),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -94,6 +131,11 @@ func ServeHTTPWithSignals(ctx context.Context, handler *Handler, addr string) er
 // HTTPHandler returns an http.Handler implementing MCP Streamable HTTP (/mcp),
 // legacy HTTP+SSE (/sse + /message), and /healthz.
 func (s *Server) HTTPHandler() http.Handler {
+	return s.HTTPHandlerWithAuth("")
+}
+
+// HTTPHandlerWithAuth returns an HTTP handler protected by a bearer token when one is configured.
+func (s *Server) HTTPHandlerWithAuth(token string) http.Handler {
 	var (
 		sessMu   sync.RWMutex
 		sessions = make(map[string]struct{})
@@ -258,7 +300,29 @@ func (s *Server) HTTPHandler() http.Handler {
 		handleJSONRPCPost(w, r)
 	})
 
-	return mux
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return mux
+	}
+	expected := sha256.Sum256([]byte(token))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fields := strings.Fields(r.Header.Get("Authorization"))
+		if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+			unauthorizedHTTP(w)
+			return
+		}
+		provided := sha256.Sum256([]byte(fields[1]))
+		if subtle.ConstantTimeCompare(expected[:], provided[:]) != 1 {
+			unauthorizedHTTP(w)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func unauthorizedHTTP(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
 }
 
 func (s *Server) logErr(format string, args ...any) {

@@ -184,7 +184,9 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 	cfg, err := loadRepoConfig(absRoot, cf)
 	if err != nil {
 		if cf.force && strings.TrimSpace(cf.configPath) == "" {
-			_, _ = fmt.Fprintf(errOut, "warning: load config failed (%v); falling back to default store dir (--force)\n", err)
+			if !cf.quiet {
+				_, _ = fmt.Fprintf(errOut, "warning: load config failed (%v); falling back to default store dir (--force)\n", err)
+			}
 			cfg = config.DefaultConfig()
 		} else {
 			_, _ = fmt.Fprintf(errOut, "load config: %v\n", err)
@@ -200,7 +202,7 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 
 	info, statErr := os.Stat(storeDir)
 	if errors.Is(statErr, os.ErrNotExist) {
-		return writeCleanReport(out, normFmt, report)
+		return writeCleanReport(out, normFmt, cf.quiet, report)
 	}
 	if statErr != nil {
 		_, _ = fmt.Fprintf(errOut, "stat store dir %s: %v\n", storeDir, statErr)
@@ -248,14 +250,17 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 	}
 	report.RemovedDir = true
 
-	return writeCleanReport(out, normFmt, report)
+	return writeCleanReport(out, normFmt, cf.quiet, report)
 }
 
-func writeCleanReport(out io.Writer, format string, report cleanReport) int {
+func writeCleanReport(out io.Writer, format string, quiet bool, report cleanReport) int {
 	if format == "json" {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
+		return 0
+	}
+	if quiet {
 		return 0
 	}
 	if !report.Existed {
@@ -400,7 +405,7 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
-	} else {
+	} else if !cf.quiet {
 		writeDoctorText(out, report)
 	}
 

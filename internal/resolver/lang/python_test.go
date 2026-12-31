@@ -669,3 +669,104 @@ func TestPythonRepoWideClassFallbackEmitsLikelyCallsTier(t *testing.T) {
 		}
 	})
 }
+
+func TestPythonPropertyReceiverTypes(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("treesitter.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{
+			Path: "models.py",
+			Source: []byte(`class Client:
+    def send(self):
+        pass
+
+class Service:
+    @property
+    def client(self) -> Client:
+        return Client()
+
+    @property
+    def inferred_client(self):
+        return Client()
+
+    def method_client(self) -> Client:
+        return Client()
+
+    @descriptor
+    def descriptor_client(self) -> Client:
+        return Client()
+`),
+		},
+		{
+			Path: "caller.py",
+			Source: []byte(`from models import Service
+
+def run(service: Service):
+    service.client.send()
+    service.inferred_client.send()
+    service.method_client.send()
+    service.descriptor_client.send()
+`),
+		},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph(%q): %v", pf.Path, err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewPythonResolver())
+
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			if pf.Path != "caller.py" {
+				continue
+			}
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatalf("ResolveFile: %v", err)
+			}
+			want := map[uint32]graph.ResolutionTier{
+				4: resolver.TierReceiverType,
+				5: resolver.TierTypeNarrowed,
+			}
+			for _, call := range fr.Resolved {
+				if call.TargetQName != "models::Client::send" {
+					continue
+				}
+				if tier, ok := want[call.Line]; !ok {
+					t.Errorf("look-alike descriptor/method unexpectedly resolved at line %d: %+v", call.Line, call)
+				} else if call.Tier != tier || (tier == resolver.TierTypeNarrowed && call.EdgeKind != graph.EdgeLikelyCalls) {
+					t.Errorf("line %d resolved with tier/kind %s/%s, want tier %s: %+v", call.Line, call.Tier, call.EdgeKind, tier, call)
+				} else {
+					delete(want, call.Line)
+				}
+				if call.Tier == resolver.TierTypeNarrowed && call.EdgeKind == graph.EdgeCalls {
+					t.Errorf("speculative property inference must not emit CALLS: %+v", call)
+				}
+			}
+			if len(want) > 0 {
+				t.Errorf("missing property receiver calls at lines %v; resolved=%+v unresolved=%+v", want, fr.Resolved, fr.Unresolved)
+			}
+		}
+	})
+}
