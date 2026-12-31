@@ -10,6 +10,8 @@ import (
 
 	"github.com/roshankumar0036singh/gographctx/internal/config"
 	"github.com/roshankumar0036singh/gographctx/internal/parser"
+	parserlang "github.com/roshankumar0036singh/gographctx/internal/parser/lang"
+	"github.com/roshankumar0036singh/gographctx/internal/parser/treesitter"
 	"github.com/roshankumar0036singh/gographctx/internal/pipeline"
 )
 
@@ -138,6 +140,59 @@ func TestDiscoverFilesSymlinkHandling(t *testing.T) {
 func TestCSharpDiscoveryRequiresExtractorForIndexing(t *testing.T) {
 	if _, ok := pipeline.DetectLanguage("Program.cs", &parser.Registry{}); ok {
 		t.Fatal("discovery returned C# to an indexer without a C# extractor")
+	}
+}
+
+func TestDiscoverFilesRubyAndCustomRegistry(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"main.go":              "package main\nfunc main() {}\n",
+		"app.rb":               "class App; end\n",
+		"Program.cs":           "class Program {}\n",
+		"script.py":            "def run(): pass\n",
+		".bundle/config.rb":    "BUNDLE = 1\n",
+		"vendor/bundle/gem.rb": "module Gem; end\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", full, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("WriteFile(%q): %v", full, err)
+		}
+	}
+
+	// Default discovery (nil registry) detects all four languages and ignores .bundle/ and vendor/.
+	cfg := config.DefaultConfig()
+	allRes, err := pipeline.DiscoverFiles(context.Background(), root, cfg, nil)
+	if err != nil {
+		t.Fatalf("DiscoverFiles(nil) failed: %v", err)
+	}
+	if allRes.Stats.CountByLang["ruby"] != 1 {
+		t.Fatalf("CountByLang[ruby] = %d, want 1", allRes.Stats.CountByLang["ruby"])
+	}
+	if allRes.Stats.MatchedFiles != 4 {
+		t.Fatalf("MatchedFiles = %d, want 4 (files=%+v)", allRes.Stats.MatchedFiles, allRes.Files)
+	}
+
+	// Partial custom registry with only Go must cleanly skip .rb, .cs, and .py.
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	goOnlyReg := parser.NewRegistry()
+	if _, err := parserlang.RegisterGo(goOnlyReg, mgr); err != nil {
+		t.Fatalf("RegisterGo: %v", err)
+	}
+	partialRes, err := pipeline.DiscoverFiles(context.Background(), root, cfg, goOnlyReg)
+	if err != nil {
+		t.Fatalf("DiscoverFiles(partial) failed: %v", err)
+	}
+	if partialRes.Stats.MatchedFiles != 1 || partialRes.Files[0].RelPath != "main.go" {
+		t.Fatalf("expected only main.go for Go-only registry, got %+v", partialRes.Files)
 	}
 }
 

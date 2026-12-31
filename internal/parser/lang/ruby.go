@@ -2,6 +2,7 @@ package lang
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,21 @@ func NewRubyParser(mgr *treesitter.Manager) (*RubyParser, error) {
 		return nil, ErrNilTreeSitterManager
 	}
 	return &RubyParser{mgr: mgr}, nil
+}
+
+// RegisterRuby creates a RubyParser backed by mgr and registers it into reg.
+func RegisterRuby(reg *parser.Registry, mgr *treesitter.Manager) (*RubyParser, error) {
+	if reg == nil {
+		return nil, fmt.Errorf("%w: nil registry", parser.ErrInvalidParser)
+	}
+	rp, err := NewRubyParser(mgr)
+	if err != nil {
+		return nil, err
+	}
+	if err := reg.Register(rp); err != nil {
+		return nil, err
+	}
+	return rp, nil
 }
 
 // Language returns the canonical language name ("ruby").

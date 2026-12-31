@@ -18,6 +18,7 @@ var DefaultIgnorePatterns = []string{
 	".ggctx/",
 	"node_modules/",
 	"vendor/",
+	".bundle/",
 	"__pycache__/",
 	".pytest_cache/",
 	".mypy_cache/",

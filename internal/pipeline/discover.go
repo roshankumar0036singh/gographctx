@@ -60,22 +60,20 @@ var defaultExtToLang = map[string]string{
 	".rs":   "rust",
 	".java": "java",
 	".cs":   "csharp",
+	".rb":   "ruby",
 }
 
 // DetectLanguage resolves the canonical parser language for filePath using reg
-// when provided and falling back to GoGraphCtx's standard extension table.
+// when provided (skipping extensions not registered in custom registries) and
+// falling back to GoGraphCtx's standard extension table when reg is nil.
 func DetectLanguage(filePath string, reg *parser.Registry) (string, bool) {
 	if reg != nil {
 		if p, ok := reg.ForFile(filePath); ok {
 			return parser.NormalizeLanguage(p.Language()), true
 		}
-	}
-	ext := parser.NormalizeExtension(filepath.Ext(strings.TrimSpace(filePath)))
-	// Custom registries may omit C# support. An indexing run needs a
-	// registered extractor before it can process C# files.
-	if ext == ".cs" && reg != nil {
 		return "", false
 	}
+	ext := parser.NormalizeExtension(filepath.Ext(strings.TrimSpace(filePath)))
 	if ext == "" {
 		return "", false
 	}
