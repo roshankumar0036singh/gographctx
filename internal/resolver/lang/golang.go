@@ -347,6 +347,7 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 			}
 		}
 		for _, lv := range file.LocalVars {
+			name := lv.LookupName()
 			if lv.ExplicitType != "" {
 				continue
 			}
@@ -364,7 +365,7 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 						if elemPkg != "" && !strings.ContainsAny(base, ".:") {
 							qname = elemPkg + "::" + base
 						}
-						tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+						tm.Set(lv.ScopeQName, name, resolver.TypeInfo{
 							Name:        base,
 							QName:       qname,
 							ElementType: resolver.ExtractContainerElementType(elem),
@@ -373,7 +374,7 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 							Confidence:  0.88,
 							Line:        lv.Line,
 						})
-						updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+						updatedVars[lv.ScopeQName+"::"+name] = true
 						continue
 					}
 				}
@@ -384,7 +385,7 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 			if paramsByFn[lv.ScopeQName][lv.InitReceiver] {
 				continue
 			}
-			if shadow, shadowed := tm.Lookup(lv.ScopeQName, lv.InitReceiver); shadowed && !(lv.Name == lv.InitReceiver && shadow.Line == lv.Line) {
+			if shadow, shadowed := tm.Lookup(lv.ScopeQName, lv.InitReceiver); shadowed && !(name == lv.InitReceiver && shadow.Line == lv.Line) {
 				continue
 			}
 			imp, ok := impByAlias[lv.InitReceiver]
@@ -396,31 +397,31 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 						retInfo.Origin = resolver.OriginReturnType
 						retInfo.Confidence = 0.90
 						retInfo.Line = lv.Line
-						tm.Set(lv.ScopeQName, lv.Name, retInfo)
-						updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+						tm.Set(lv.ScopeQName, name, retInfo)
+						updatedVars[lv.ScopeQName+"::"+name] = true
 					}
 				}
 				continue
 			}
 			if imp.IsExternal {
 				if lv.ResultIndex == 0 {
-					tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+					tm.Set(lv.ScopeQName, name, resolver.TypeInfo{
 						Name:       "external:" + imp.ImportPath,
 						Package:    imp.ImportPath,
 						Origin:     resolver.OriginReturnType,
 						Confidence: 0.90,
 						Line:       lv.Line,
 					})
-					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+					updatedVars[lv.ScopeQName+"::"+name] = true
 				} else if lv.Name == "err" {
-					tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+					tm.Set(lv.ScopeQName, name, resolver.TypeInfo{
 						Name:       "external:builtin::error",
 						Package:    "builtin",
 						Origin:     resolver.OriginReturnType,
 						Confidence: 0.90,
 						Line:       lv.Line,
 					})
-					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+					updatedVars[lv.ScopeQName+"::"+name] = true
 				}
 				continue
 			}
@@ -428,26 +429,26 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 				continue
 			}
 			if info, found := r.qualifiedGoFactoryType(ctx, rc, imp, lv); found {
-				if prev, exists := tm.Lookup(lv.ScopeQName, lv.Name); !exists || prev.Line == lv.Line {
-					tm.Set(lv.ScopeQName, lv.Name, info)
-					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+				if prev, exists := tm.Lookup(lv.ScopeQName, name); !exists || prev.Line == lv.Line {
+					tm.Set(lv.ScopeQName, name, info)
+					updatedVars[lv.ScopeQName+"::"+name] = true
 					continue
 				}
 			}
-			if prev, already := tm.Lookup(lv.ScopeQName, lv.Name); already {
+			if prev, already := tm.Lookup(lv.ScopeQName, name); already {
 				if prev.Package == "" || prev.Package == file.Package || prev.Package == imp.Alias {
 					prev.Package = imp.TargetPackage
 					if prev.Name != "" && prev.QName == "" {
 						prev.QName = imp.TargetPackage + "::" + resolver.StripTypeDecorations(prev.Name)
 					}
-					tm.Set(lv.ScopeQName, lv.Name, prev)
-					updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+					tm.Set(lv.ScopeQName, name, prev)
+					updatedVars[lv.ScopeQName+"::"+name] = true
 				}
 				continue
 			}
 			if lv.ResultIndex == 0 && isGoNewConstructor(lv.InitCallee) {
 				typeName := lv.InitCallee[3:]
-				tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+				tm.Set(lv.ScopeQName, name, resolver.TypeInfo{
 					Name:       typeName,
 					Package:    imp.TargetPackage,
 					QName:      imp.TargetPackage + "::" + typeName,
@@ -455,7 +456,7 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 					Confidence: 0.88,
 					Line:       lv.Line,
 				})
-				updatedVars[lv.ScopeQName+"::"+lv.Name] = true
+				updatedVars[lv.ScopeQName+"::"+name] = true
 			}
 		}
 		// Propagate corrected factory/package types through dependent alias assignments (`b := a`).
@@ -463,18 +464,19 @@ func (r *GoResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, rc
 			for pass := 0; pass < 3; pass++ {
 				changed := false
 				for _, lv := range file.LocalVars {
-					if lv.ExplicitType != "" || lv.InitAlias == "" || lv.InitCallee != "" || lv.InitReceiver != "" {
+					if lv.ExplicitType != "" || lv.InitAlias == "" || lv.InitCallee != "" || lv.InitReceiver != "" || lv.UnwrapElement {
 						continue
 					}
+					name := lv.LookupName()
 					srcKey := lv.ScopeQName + "::" + lv.InitAlias
 					if !updatedVars[srcKey] {
 						continue
 					}
 					if srcInfo, ok := tm.Lookup(lv.ScopeQName, lv.InitAlias); ok {
-						dstKey := lv.ScopeQName + "::" + lv.Name
-						if prev, exists := tm.Lookup(lv.ScopeQName, lv.Name); !exists || prev.QName != srcInfo.QName || prev.Package != srcInfo.Package {
+						dstKey := lv.ScopeQName + "::" + name
+						if prev, exists := tm.Lookup(lv.ScopeQName, name); !exists || prev.QName != srcInfo.QName || prev.Package != srcInfo.Package {
 							srcInfo.Line = lv.Line
-							tm.Set(lv.ScopeQName, lv.Name, srcInfo)
+							tm.Set(lv.ScopeQName, name, srcInfo)
 							updatedVars[dstKey] = true
 							changed = true
 						}
@@ -744,7 +746,7 @@ func (r *GoResolver) resolveOneCall(
 
 	// 2. Method or package-qualified call: expr.Method(...)
 	// Tier 1: Call on enclosing method's own receiver (s.validateCommand() or s.EmbeddedMethod())
-	if inFunc && callerFn.ReceiverType != "" && isCallerReceiverExpr(call.ReceiverName, callerFn, types) {
+	if inFunc && call.ReceiverBinding == "" && callerFn.ReceiverType != "" && isCallerReceiverExpr(call.ReceiverName, callerFn, types) {
 		if target, viaEmbed, ok := r.resolveGoReceiverMethod(ctx, rc, file, fileScope, fileScope, callerFn.ReceiverType, call.CalleeName, localClassByName, impByAlias); ok {
 			methodDesc := "self receiver: " + callerFn.ReceiverType + "." + call.CalleeName
 			if viaEmbed != "" {
@@ -768,9 +770,8 @@ func (r *GoResolver) resolveOneCall(
 	// Tier 3: Qualified import package call (e.g. store.NewClient(), fmt.Println())
 	// Respect lexical shadowing: if Call.ReceiverName resolves as a local variable/param/field,
 	// route through Tier 4 receiver inference rather than treating it as an imported package.
-	_, recvShadowedLocally := r.lookupGoReceiverTypeWithResolver(ctx, rc, call.CallerQName, call.ReceiverName, types, localClassByName, nil, fileScope)
-	if !recvShadowedLocally {
-		if imp, ok := impByAlias[call.ReceiverName]; ok {
+	if imp, ok := impByAlias[call.ReceiverName]; ok && call.ReceiverBinding == "" {
+		if _, shadowed := r.lookupGoReceiverTypeWithResolver(ctx, rc, call.CallerQName, call.ReceiverName, types, localClassByName, nil, fileScope); !shadowed {
 			if imp.IsExternal {
 				return nil, &resolver.UnresolvedCall{
 					CallerUID:   callerUID,
@@ -803,7 +804,21 @@ func (r *GoResolver) resolveOneCall(
 	}
 
 	// Tier 4: Receiver type inferred (client.Save(), s.repo.Save(), ord.Clone())
-	if recvType, ok := r.lookupGoReceiverTypeWithResolver(ctx, rc, call.CallerQName, call.ReceiverName, types, localClassByName, impByAlias, fileScope); ok {
+	receiver := call.ReceiverName
+	if call.ReceiverBinding != "" {
+		receiver = call.ReceiverBinding
+	}
+	recvType, ok := r.lookupGoReceiverTypeWithResolver(ctx, rc, call.CallerQName, receiver, types, localClassByName, impByAlias, fileScope)
+	if ok && call.ReceiverElement {
+		element := recvType.ElementType
+		recvType = resolver.TypeInfo{
+			Name:        resolver.StripTypeDecorations(element),
+			Package:     recvType.Package,
+			ElementType: resolver.ExtractContainerElementType(element),
+		}
+		ok = recvType.Name != ""
+	}
+	if ok && recvType.ElementType == "" {
 		if strings.HasPrefix(recvType.Name, "external:") {
 			return nil, &resolver.UnresolvedCall{
 				CallerUID:   callerUID,

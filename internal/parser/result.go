@@ -34,6 +34,7 @@ type ParsedReference struct {
 	EnclosingQName string `json:"enclosing_qname"`
 	Name           string `json:"name"`
 	ReceiverName   string `json:"receiver_name,omitempty"`
+	BindingKey     string `json:"binding_key,omitempty"`
 	RefKind        string `json:"ref_kind"`
 	Line           uint32 `json:"line"`
 	Col            uint32 `json:"col,omitempty"`
@@ -44,6 +45,7 @@ type ParsedReference struct {
 type ParsedLocalVar struct {
 	ScopeQName       string `json:"scope_qname"`
 	Name             string `json:"name"`
+	BindingKey       string `json:"binding_key,omitempty"` // Optional lexical binding key for inference.
 	ExplicitType     string `json:"explicit_type,omitempty"`
 	InitCallee       string `json:"init_callee,omitempty"`
 	InitReceiver     string `json:"init_receiver,omitempty"`
@@ -53,6 +55,14 @@ type ParsedLocalVar struct {
 	UnwrapElement    bool   `json:"unwrap_element,omitempty"`
 	ResultIndex      uint8  `json:"result_index,omitempty"`
 	Line             uint32 `json:"line,omitempty"`
+}
+
+// LookupName identifies the variable in a function's type map.
+func (v ParsedLocalVar) LookupName() string {
+	if v.BindingKey != "" {
+		return v.BindingKey
+	}
+	return v.Name
 }
 
 // ParsedCounts summarizes extracted entity totals for a ParsedFile.
@@ -147,16 +157,18 @@ type ParsedImport struct {
 
 // ParsedCall represents a syntactic function, method, or constructor call site.
 type ParsedCall struct {
-	CallerQName   string `json:"caller_qname"`
-	CalleeName    string `json:"callee_name"`
-	ReceiverName  string `json:"receiver_name,omitempty"`
-	Qualifier     string `json:"qualifier,omitempty"`
-	Line          uint32 `json:"line"`
-	Col           uint32 `json:"col,omitempty"`
-	ArgumentCount uint16 `json:"argument_count,omitempty"`
-	IsMethodCall  bool   `json:"is_method_call,omitempty"`
-	IsDynamic     bool   `json:"is_dynamic,omitempty"`
-	IsConstructor bool   `json:"is_constructor,omitempty"`
+	CallerQName     string `json:"caller_qname"`
+	CalleeName      string `json:"callee_name"`
+	ReceiverName    string `json:"receiver_name,omitempty"`
+	ReceiverBinding string `json:"receiver_binding,omitempty"`
+	ReceiverElement bool   `json:"receiver_element,omitempty"`
+	Qualifier       string `json:"qualifier,omitempty"`
+	Line            uint32 `json:"line"`
+	Col             uint32 `json:"col,omitempty"`
+	ArgumentCount   uint16 `json:"argument_count,omitempty"`
+	IsMethodCall    bool   `json:"is_method_call,omitempty"`
+	IsDynamic       bool   `json:"is_dynamic,omitempty"`
+	IsConstructor   bool   `json:"is_constructor,omitempty"`
 }
 
 // ParsedVariable represents a module-level variable or constant declaration.

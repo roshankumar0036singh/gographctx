@@ -2009,8 +2009,12 @@ func ResolveFileReferences(
 			}
 
 		case "field_read", "field_write":
+			receiver := ref.ReceiverName
+			if ref.BindingKey != "" {
+				receiver = ref.BindingKey
+			}
 			enclosingCls := FindEnclosingClass(ref.EnclosingQName, localClassByQName, rc)
-			if recvType, ok := LookupScopedReceiverType(rc, ref.EnclosingQName, enclosingCls.QName, ref.ReceiverName, types, localClassByQName); ok {
+			if recvType, ok := LookupScopedReceiverType(rc, ref.EnclosingQName, enclosingCls.QName, receiver, types, localClassByQName); ok {
 				pkgHint := recvType.Package
 				if pkgHint == "" || pkgHint == file.Package {
 					pkgHint = fileScope
@@ -2026,7 +2030,7 @@ func ResolveFileReferences(
 				}
 			}
 			// Check imported package member (`pkg.Var` or `pkg.FuncVal`) or static enum/type member (`Type.Member`).
-			if !matched && ref.ReceiverName != "" {
+			if !matched && ref.ReceiverName != "" && ref.BindingKey == "" {
 				if imp, hasImp := impByAlias[ref.ReceiverName]; hasImp {
 					if !imp.IsExternal {
 						if n, found := lookupNodeInViewByPkgOrFile(imp, ref.Name, isMemberKind); found {
