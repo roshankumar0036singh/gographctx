@@ -28,8 +28,8 @@ class Greeter < Base
   end
 end
 `,
-		".bundle/config.rb":       "BUNDLE_PATH = 'vendor/bundle'\n",
-		"vendor/bundle/gem.rb":    "module BundledGem; end\n",
+		".bundle/config.rb":    "BUNDLE_PATH = 'vendor/bundle'\n",
+		"vendor/bundle/gem.rb": "module BundledGem; end\n",
 	}
 	for rel, src := range files {
 		full := filepath.Join(root, filepath.FromSlash(rel))
