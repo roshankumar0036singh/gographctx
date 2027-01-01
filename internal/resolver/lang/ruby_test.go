@@ -285,3 +285,62 @@ func TestRubyResolverExternalStdlibGemAndLookAlikeSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestRubyResolverExternalEdgeCases(t *testing.T) {
+	files := []*parser.ParsedFile{
+		{
+			Path:     "app/worker.rb",
+			Package:  "app",
+			Language: "ruby",
+			Functions: []parser.ParsedFunction{
+				{Name: "run", QName: "app::Worker::run", Kind: graph.KindFunction, ReceiverType: "Worker", IsMethod: true, StartLine: 1},
+			},
+			Calls: []parser.ParsedCall{
+				{CallerQName: "app::Worker::run", CalleeName: "read", ReceiverName: "::File", IsMethodCall: true, Line: 2},
+				{CallerQName: "app::Worker::run", CalleeName: "parse", ReceiverName: "CGI", IsMethodCall: true, Line: 3},
+				{CallerQName: "app::Worker::run", CalleeName: "sqrt", ReceiverName: "Math", IsMethodCall: true, Line: 4},
+				{CallerQName: "app::Worker::run", CalleeName: "new", ReceiverName: "Random", IsMethodCall: true, Line: 5},
+			},
+		},
+	}
+	res := resolveRubyFiles(t, files...)["app/worker.rb"]
+	statusByExpr := make(map[string]graph.CallStatus, len(res.Unresolved))
+	for _, uc := range res.Unresolved {
+		statusByExpr[uc.CalleeExpr] = uc.Status
+	}
+	for _, expr := range []string{"File.read", "CGI.parse", "Math.sqrt", "Random.new"} {
+		if statusByExpr[expr] != graph.CallStatusExternal {
+			t.Errorf("expected %s to have CallStatusExternal, got %q (unresolved=%+v)", expr, statusByExpr[expr], res.Unresolved)
+		}
+	}
+
+	// A File defined on a lexical parent scope (Outer::File, caller already
+	// inside Outer::Inner) is still a local class, not the stdlib File.
+	nested := []*parser.ParsedFile{
+		{
+			Path:     "app/outer_file.rb",
+			Package:  "app",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				{Name: "File", QName: "app::Outer::File", Kind: graph.KindClass, StartLine: 1},
+			},
+		},
+		{
+			Path:     "app/inner.rb",
+			Package:  "app::Outer::Inner",
+			Language: "ruby",
+			Functions: []parser.ParsedFunction{
+				{Name: "run", QName: "app::Outer::Inner::run", Kind: graph.KindFunction, ReceiverType: "Inner", IsMethod: true, StartLine: 1},
+			},
+			Calls: []parser.ParsedCall{
+				{CallerQName: "app::Outer::Inner::run", CalleeName: "read", ReceiverName: "File", IsMethodCall: true, Line: 2},
+			},
+		},
+	}
+	innerRes := resolveRubyFiles(t, nested...)["app/inner.rb"]
+	for _, uc := range innerRes.Unresolved {
+		if uc.CalleeExpr == "File.read" && uc.Status != graph.CallStatusUnresolved {
+			t.Errorf("parent-scope File.read status = %s, want %s", uc.Status, graph.CallStatusUnresolved)
+		}
+	}
+}

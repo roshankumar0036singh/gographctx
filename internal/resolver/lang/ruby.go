@@ -880,9 +880,9 @@ var rubyExternalConstants = map[string]bool{
 	"GC": true, "Process": true, "Signal": true, "Thread": true, "Mutex": true,
 	"Fiber": true, "Marshal": true, "ENV": true, "STDIN": true, "STDOUT": true,
 	"STDERR": true, "ARGF": true, "ARGV": true, "JSON": true, "YAML": true,
-	"Psych": true, "CSV": true, "ERB": true, "URI": true, "Net": true,
+	"Psych": true, "CSV": true, "CGI": true, "ERB": true, "URI": true, "Net": true,
 	"OpenURI": true, "Socket": true, "TCPSocket": true, "UDPSocket": true,
-	"OpenSSL": true, "Digest": true, "Base64": true, "SecureRandom": true,
+	"OpenSSL": true, "Digest": true, "Base64": true, "Math": true, "Random": true, "SecureRandom": true,
 	"Pathname": true, "FileUtils": true, "Tempfile": true, "StringIO": true,
 	"Logger": true, "Time": true, "Date": true, "DateTime": true,
 	"Benchmark": true, "Timeout": true, "OpenStruct": true, "Struct": true,
@@ -928,12 +928,24 @@ func isRubyExternalCall(
 			}
 		}
 	}
+	constName = strings.TrimLeft(constName, ":")
 	if !isRubyConstantPath(constName) {
 		return false
 	}
 	// Never classify as external if the constant exists in the local repository.
 	if _, ok := resolveRubyClassForReceiver(rc, file, localClasses, scope, constName, imports); ok {
 		return false
+	}
+	// Lexical parent scopes: a constant defined on an enclosing scope of the
+	// caller (Outer::File for a caller already inside Outer::Inner) is local too.
+	if scope != "" {
+		parts := strings.Split(scope, "::")
+		for i := len(parts) - 1; i >= 1; i-- {
+			candidate := strings.Join(parts[:i], "::") + "::" + constName
+			if _, ok := rubyClassByQName(rc, file, localClasses, candidate); ok {
+				return false
+			}
+		}
 	}
 	top := constName
 	if idx := strings.Index(top, "::"); idx >= 0 {
