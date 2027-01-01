@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/roshankumar0036singh/gographctx/internal/mcp"
 	"github.com/roshankumar0036singh/gographctx/internal/storage"
 )
 
@@ -926,5 +927,57 @@ func TestWorkerFlagPrecedence(t *testing.T) {
 		if cfg.Workers != tc.want {
 			t.Errorf("workers flag %d: got %d, want %d", tc.flag, cfg.Workers, tc.want)
 		}
+	}
+}
+
+// The display name alone is ambiguous. The interface call should disappear
+// from a strict query without removing the concrete caller of the same name.
+func TestQueryMixedCallersWithSameName(t *testing.T) {
+	repo := createCLIFixtureRepo(t)
+	for path, source := range map[string]string{
+		"pkg/job.go": `package pkg
+type Runner interface{ Run() }
+type Worker struct{}
+func (Worker) Run() {}
+func Start(r Runner) { r.Run() }
+`,
+		"cmd/app/job.go": `package main
+import "example.com/clitest/pkg"
+func Start(w pkg.Worker) { w.Run() }
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(path)), []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	query := func(args string) map[string]mcp.CallEdgeSummary {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		if code := run(context.Background(), []string{"query", "get_callers", "--path", repo, "--args", args, "--format", "json"}, nil, &out, &stderr); code != 0 {
+			t.Fatalf("get_callers (%d): %s", code, stderr.String())
+		}
+		var result struct {
+			Data struct{ Callers []mcp.CallEdgeSummary }
+		}
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		byName := make(map[string]mcp.CallEdgeSummary)
+		for _, caller := range result.Data.Callers {
+			if caller.Symbol.UID == "" || len(caller.Sites) == 0 {
+				t.Fatalf("missing caller identity or call site: %+v", caller)
+			}
+			byName[caller.Symbol.QName] = caller
+		}
+		return byName
+	}
+	all := query(`{"symbol":"pkg::Worker::Run"}`)
+	direct, inferred := all["cmd/app::Start"], all["pkg::Start"]
+	if len(all) != 2 || direct.Symbol.UID == inferred.Symbol.UID || direct.EdgeKind != "CALLS" || inferred.EdgeKind != "LIKELY_CALLS" {
+		t.Fatalf("expected distinct concrete and interface callers: %+v", all)
+	}
+	strict := query(`{"symbol":"pkg::Worker::Run","include_likely":false}`)
+	if len(strict) != 1 || strict["cmd/app::Start"].Symbol.UID != direct.Symbol.UID {
+		t.Fatalf("strict query should retain only the concrete caller: %+v", strict)
 	}
 }
