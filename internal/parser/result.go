@@ -171,6 +171,7 @@ type ParsedCall struct {
 	Col             uint32   `json:"col,omitempty"`
 	ArgumentCount   uint16   `json:"argument_count,omitempty"`
 	ArgTypes        []string `json:"arg_types,omitempty"`
+	ArgLabels       []string `json:"arg_labels,omitempty"` // Swift argument labels; "_" when unlabeled.
 	HasTypeArgs     bool     `json:"has_type_args,omitempty"`
 	TypeArgCount    uint8    `json:"type_arg_count,omitempty"`
 	TypeArgNames    []string `json:"type_arg_names,omitempty"`
@@ -236,6 +237,9 @@ func (p *ParsedFile) Clone() *ParsedFile {
 	cp := *p
 	cp.ParseErrors = slices.Clone(p.ParseErrors)
 	cp.Calls = slices.Clone(p.Calls)
+	for i := range cp.Calls {
+		cp.Calls[i].ArgLabels = slices.Clone(cp.Calls[i].ArgLabels)
+	}
 	cp.Variables = slices.Clone(p.Variables)
 	cp.LocalVars = slices.Clone(p.LocalVars)
 	cp.References = slices.Clone(p.References)
