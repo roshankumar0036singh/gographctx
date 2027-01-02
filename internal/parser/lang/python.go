@@ -470,6 +470,7 @@ func (e *pythonExtractor) extractClass(clsNode *gotreesitter.Node, decorators []
 	if body != nil {
 		e.walkStatements(body, qname, &cls, callerQName, false)
 	}
+	e.synthesizeDataclassInit(cls, body)
 	e.out.Classes = append(e.out.Classes, cls)
 }
 
@@ -667,7 +668,7 @@ func (e *pythonExtractor) recordPythonWithBindings(withStmt *gotreesitter.Node, 
 							Line:       NodeStartLine(n),
 						}
 						e.populatePythonRHS(&lv, exprNode)
-						if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+						if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" || lv.PartialTarget != "" {
 							e.out.LocalVars = append(e.out.LocalVars, lv)
 						}
 					}
@@ -707,7 +708,7 @@ func (e *pythonExtractor) recordPythonForBinding(forStmt *gotreesitter.Node, sco
 		Line:          NodeStartLine(forStmt),
 	}
 	e.populatePythonRHS(&lv, rightNode)
-	if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+	if lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" || lv.PartialTarget != "" {
 		e.out.LocalVars = append(e.out.LocalVars, lv)
 	}
 }
@@ -718,6 +719,10 @@ func (e *pythonExtractor) populatePythonRHS(lv *parser.ParsedLocalVar, rightNode
 	}
 	switch rightNode.Type(e.lang) {
 	case "call":
+		if target, _, ok := e.partialTarget(rightNode); ok {
+			lv.PartialTarget = CollapseWhitespace(target.Text(e.src))
+			return
+		}
 		if fn := rightNode.ChildByFieldName("function", e.lang); fn != nil {
 			switch fn.Type(e.lang) {
 			case "identifier":
@@ -783,7 +788,7 @@ func (e *pythonExtractor) recordPythonLocalAssignment(stmt *gotreesitter.Node, s
 		if rightNode != nil {
 			e.populatePythonRHS(&lv, rightNode)
 		}
-		if scopeQName != "" || lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+		if scopeQName != "" || lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" || lv.PartialTarget != "" {
 			e.out.LocalVars = append(e.out.LocalVars, lv)
 		}
 	case "pattern_list", "tuple_pattern", "list_pattern":
@@ -806,7 +811,7 @@ func (e *pythonExtractor) recordPythonLocalAssignment(stmt *gotreesitter.Node, s
 				Line:        line,
 			}
 			e.populatePythonRHS(&lv, rightNode)
-			if scopeQName != "" || lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" {
+			if scopeQName != "" || lv.ExplicitType != "" || lv.InitCallee != "" || lv.InitAlias != "" || lv.PartialTarget != "" {
 				e.out.LocalVars = append(e.out.LocalVars, lv)
 			}
 		}
@@ -1289,6 +1294,11 @@ func (e *pythonExtractor) recordPythonCall(callNode *gotreesitter.Node, callerQN
 	}
 	argsNode := callNode.ChildByFieldName("arguments", e.lang)
 	argCount := countPythonArguments(argsNode, e.lang)
+	// `partial(fn, a)(b)` calls fn with the bound and the new arguments.
+	if target, bound, ok := e.partialTarget(fnNode); ok {
+		fnNode = target
+		argCount += bound
+	}
 
 	call := parser.ParsedCall{
 		CallerQName:   callerQName,

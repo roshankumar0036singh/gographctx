@@ -204,6 +204,11 @@ func (r *PythonResolver) InferTypes(ctx context.Context, file *parser.ParsedFile
 			var hasInferred bool
 
 			switch {
+			case lv.PartialTarget != "":
+				if target, ok := resolvePythonPartialTarget(rc, file, bindings, tm, modScope, lv); ok {
+					inferred, hasInferred = pythonCallableInfo(target, modScope, lv.Line), true
+				}
+
 			case lv.InitCallee != "":
 				var clsNode graph.Node
 				var pkg string
@@ -331,16 +336,16 @@ func (r *PythonResolver) InferTypes(ctx context.Context, file *parser.ParsedFile
 						hasInferred = true
 					}
 				} else if fnTarget, okFn := resolvePythonBindingCall(rc, bindings, modScope, lv.InitAlias); okFn && fnTarget.Kind == graph.KindFunction {
-					inferred = resolver.TypeInfo{
-						Name:          fnTarget.Name,
-						QName:         fnTarget.QName,
-						CallableQName: fnTarget.QName,
-						Package:       pkgOrDefault(PackageScopePrefix(fnTarget.QName), modScope),
-						Origin:        resolver.OriginCallable,
-						Confidence:    0.90,
-						Line:          lv.Line,
-					}
+					inferred = pythonCallableInfo(fnTarget, modScope, lv.Line)
 					hasInferred = true
+				} else if dot := strings.LastIndexByte(lv.InitAlias, '.'); dot > 0 {
+					// `x = obj.prop` takes the type returned by the @property getter.
+					if recvInfo, ok := tm.LookupReceiver(lv.ScopeQName, lv.InitAlias[:dot]); ok {
+						if propInfo, ok := lookupPythonPropertyType(rc, file, recvInfo.QName, lv.InitAlias[dot+1:]); ok {
+							propInfo.Line = lv.Line
+							inferred, hasInferred = propInfo, true
+						}
+					}
 				}
 			}
 
@@ -352,6 +357,68 @@ func (r *PythonResolver) InferTypes(ctx context.Context, file *parser.ParsedFile
 	}
 
 	return tm.ToFlatMap(), nil
+}
+
+func pythonCallableInfo(target graph.Node, modScope string, line uint32) resolver.TypeInfo {
+	return resolver.TypeInfo{
+		Name:          target.Name,
+		QName:         target.QName,
+		CallableQName: target.QName,
+		Package:       pkgOrDefault(PackageScopePrefix(target.QName), modScope),
+		Origin:        resolver.OriginCallable,
+		Confidence:    0.90,
+		Line:          line,
+	}
+}
+
+// resolvePythonPartialTarget finds the function or method wrapped by
+// functools.partial. Parameters and untyped locals shadow outer functions.
+func resolvePythonPartialTarget(
+	rc *resolver.ResolutionContext,
+	file *parser.ParsedFile,
+	bindings *pyBindings,
+	tm *resolver.TypeMap,
+	modScope string,
+	lv parser.ParsedLocalVar,
+) (graph.Node, bool) {
+	dot := strings.LastIndexByte(lv.PartialTarget, '.')
+	if dot < 0 {
+		name := lv.PartialTarget
+		if isShadowedByPythonParam(file, lv.ScopeQName, name) || rc.View == nil {
+			return graph.Node{}, false
+		}
+		if target, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(lv.ScopeQName+"::"+name), false, nil); ok {
+			return target, true
+		}
+		for _, other := range file.LocalVars {
+			if lv.ScopeQName != "" && other.ScopeQName == lv.ScopeQName && other.Name == name {
+				return graph.Node{}, false
+			}
+		}
+		target, ok := resolvePythonBindingCall(rc, bindings, modScope, name)
+		return target, ok && target.Kind == graph.KindFunction
+	}
+
+	recv, name := lv.PartialTarget[:dot], lv.PartialTarget[dot+1:]
+	var pkg, typeName string
+	if recv == "self" || recv == "cls" {
+		sep := strings.LastIndex(lv.ScopeQName, "::")
+		if sep < 0 {
+			return graph.Node{}, false
+		}
+		cls := lv.ScopeQName[:sep]
+		pkg = pkgOrDefault(PackageScopePrefix(cls), modScope)
+		typeName = cls[strings.LastIndex(cls, ":")+1:]
+	} else if target, _, isMod := resolvePythonModuleMember(rc, bindings, recv, name); isMod && !target.UID.IsZero() {
+		return target, target.Kind == graph.KindFunction
+	} else if info, ok := tm.LookupReceiver(lv.ScopeQName, recv); ok {
+		pkg = pkgOrDefault(info.Package, modScope)
+		typeName = resolver.StripTypeDecorations(info.Name)
+	} else {
+		return graph.Node{}, false
+	}
+	target, _, ok := resolvePythonMethodOnHierarchy(rc, pkg, typeName, name, nil, bindings, modScope)
+	return target, ok
 }
 
 func promotePythonClassAttr(tm *resolver.TypeMap, lv parser.ParsedLocalVar, info resolver.TypeInfo) {
@@ -568,6 +635,13 @@ func (r *PythonResolver) resolveOneCall(
 				desc = recv + " inherited from " + viaBase + ": " + call.CalleeName
 			}
 			return makePythonResolvedCall(callerUID, call, target, resolver.TierSelf, desc, clsPkg), nil
+		}
+	}
+
+	// Callable stored on the instance: `self.cb = partial(fn); self.cb()`.
+	if recv == "self" || recv == "cls" {
+		if target, ok := ResolveCallableAlias(rc, call.CallerQName, recv+"."+call.CalleeName, types); ok {
+			return makePythonResolvedCall(callerUID, call, target, resolver.TierLocal, "instance callable alias: "+target.QName, modScope), nil
 		}
 	}
 
