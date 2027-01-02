@@ -837,7 +837,142 @@ func (e *rubyExtractor) recordCall(node *gotreesitter.Node, scopeQName, callerQN
 			if len(names) >= 1 {
 				e.addSyntheticMethod(scopeQName, classIndex, singletonReceiver, names[0], NodeStartLine(node), NodeEndLine(node))
 			}
+		case "delegate":
+			e.recordRubyDelegate(node, args, scopeQName, classIndex, singletonReceiver)
+		case "before_action", "after_action", "around_action",
+			"append_before_action", "append_after_action", "append_around_action",
+			"prepend_before_action", "prepend_after_action", "prepend_around_action",
+			"before_filter", "after_filter", "around_filter":
+			e.recordRubyFilterCallbacks(args, callerQName)
 		}
+	}
+}
+
+// rubyArgName returns the name of a positional symbol or plain string argument.
+func rubyArgName(node *gotreesitter.Node, src []byte, lang *gotreesitter.Language) (string, bool) {
+	if node == nil {
+		return "", false
+	}
+	switch node.Type(lang) {
+	case "simple_symbol":
+		name := strings.TrimPrefix(strings.TrimSpace(node.Text(src)), ":")
+		return name, name != ""
+	case "string":
+		return rubyStringLiteral(node, src, lang)
+	}
+	return "", false
+}
+
+// recordRubyDelegate synthesizes the methods declared by a Rails
+// "delegate :a, :b, to: :target[, prefix: ...]" macro and records, for each
+// synthesized method, the call it forwards to the delegation target.
+func (e *rubyExtractor) recordRubyDelegate(node, args *gotreesitter.Node, scopeQName string, classIndex int, singletonReceiver string) {
+	if args == nil || classIndex < 0 {
+		return
+	}
+	var names []string
+	target := ""
+	prefix := ""
+	for i := 0; i < args.NamedChildCount(); i++ {
+		child := args.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		if child.Type(e.lang) != "pair" {
+			if name, ok := rubyArgName(child, e.src, e.lang); ok {
+				names = append(names, name)
+			}
+			continue
+		}
+		keyNode := child.ChildByFieldName("key", e.lang)
+		valNode := child.ChildByFieldName("value", e.lang)
+		if keyNode == nil || valNode == nil {
+			continue
+		}
+		key := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(keyNode.Text(e.src)), ":"), ":")
+		switch key {
+		case "to":
+			if t, ok := rubyArgName(valNode, e.src, e.lang); ok {
+				target = t
+			} else if valNode.Type(e.lang) == "instance_variable" {
+				target = strings.TrimSpace(valNode.Text(e.src))
+			}
+		case "prefix":
+			switch valNode.Type(e.lang) {
+			case "true":
+				prefix = "true"
+			case "false", "nil":
+				prefix = ""
+			default:
+				if pfx, ok := rubyArgName(valNode, e.src, e.lang); ok {
+					prefix = pfx
+				}
+			}
+		}
+	}
+	if target == "" || len(names) == 0 {
+		return
+	}
+	if prefix == "true" {
+		prefix = strings.TrimPrefix(target, "@")
+	}
+	startLine, endLine := NodeStartLine(node), NodeEndLine(node)
+	for _, name := range names {
+		synth := name
+		if prefix != "" {
+			synth = prefix + "_" + name
+		}
+		e.addSyntheticMethod(scopeQName, classIndex, singletonReceiver, synth, startLine, endLine)
+		synthQName := JoinQName(scopeQName, synth)
+		if singletonReceiver != "" && singletonReceiver != "self" {
+			synthQName = rubyTypeQName(scopeQName, singletonReceiver) + "::" + synth
+		}
+		e.out.Calls = append(e.out.Calls, parser.ParsedCall{
+			CallerQName:   synthQName,
+			CalleeName:    name,
+			ReceiverName:  target,
+			Line:          startLine,
+			Col:           NodeStartCol(node),
+			ArgumentCount: 0,
+			IsMethodCall:  true,
+		})
+		// Also record the synthesized method's read of the delegation target
+		// itself (profile / @svc), which links it to the target accessor.
+		if target != "self" && target != "class" {
+			e.out.Calls = append(e.out.Calls, parser.ParsedCall{
+				CallerQName: synthQName,
+				CalleeName:  target,
+				Qualifier:   rubyBareIdentQualifier,
+				Line:        startLine,
+				Col:         NodeStartCol(node),
+			})
+		}
+	}
+}
+
+// recordRubyFilterCallbacks links positional symbol/string callback names of
+// Rails controller filters (before_action, after_action, around_action and
+// their append_/prepend_ variants) from the controller class to the callback
+// methods. Keyword options (only:, except:, if:, unless:) are ignored.
+func (e *rubyExtractor) recordRubyFilterCallbacks(args *gotreesitter.Node, callerQName string) {
+	if args == nil || callerQName == "" {
+		return
+	}
+	for i := 0; i < args.NamedChildCount(); i++ {
+		child := args.NamedChild(i)
+		if child == nil || child.Type(e.lang) == "pair" {
+			continue
+		}
+		name, ok := rubyArgName(child, e.src, e.lang)
+		if !ok {
+			continue
+		}
+		e.out.Calls = append(e.out.Calls, parser.ParsedCall{
+			CallerQName: callerQName,
+			CalleeName:  name,
+			Line:        NodeStartLine(child),
+			Col:         NodeStartCol(child),
+		})
 	}
 }
 
