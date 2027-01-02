@@ -2222,6 +2222,7 @@ func ResolveFileReferences(
 			Line:        ref.Line,
 			Column:      col,
 			Method:      method,
+			IsHandler:   ref.IsHandler && target.Kind == graph.KindFunction,
 		})
 	}
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"go/build/constraint"
 	"go/token"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -109,6 +110,7 @@ type goExtractor struct {
 	lang          *gotreesitter.Language
 	out           *parser.ParsedFile
 	localScopes   []map[string]string
+	handlerValues map[[2]uint32]bool // byte ranges of registered callback values
 }
 
 func extractGoPackageName(root *gotreesitter.Node, src []byte, lang *gotreesitter.Language) string {
@@ -959,6 +961,7 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 
 	case "call_expression":
 		e.recordCallExpression(node, callerQName)
+		e.markGoRegisteredHandlers(node)
 		if fnNode := node.ChildByFieldName("function", e.lang); fnNode != nil {
 			e.walkGoBody(fnNode, callerQName, false, true)
 		}
@@ -1006,6 +1009,7 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 					RefKind:        kind,
 					Line:           NodeStartLine(node),
 					Col:            NodeStartCol(node),
+					IsHandler:      e.isGoHandlerValue(node),
 				})
 			}
 		}
@@ -1028,6 +1032,7 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 					RefKind:        kind,
 					Line:           NodeStartLine(node),
 					Col:            NodeStartCol(node),
+					IsHandler:      e.isGoHandlerValue(node),
 				})
 			}
 		}
@@ -1038,6 +1043,71 @@ func (e *goExtractor) walkGoBody(node *gotreesitter.Node, callerQName string, in
 	for i := 0; i < count; i++ {
 		e.walkGoBody(node.NamedChild(i), callerQName, false, false)
 	}
+}
+
+// markGoRegisteredHandlers flags arguments of net/http and gin registration
+// calls. Only files importing one of those packages are considered, so method
+// names like Use or GET elsewhere are left alone.
+func (e *goExtractor) markGoRegisteredHandlers(call *gotreesitter.Node) {
+	fn := call.ChildByFieldName("function", e.lang)
+	args := call.ChildByFieldName("arguments", e.lang)
+	if fn == nil || args == nil || fn.Type(e.lang) != "selector_expression" {
+		return
+	}
+	field := fn.ChildByFieldName("field", e.lang)
+	if field == nil {
+		return
+	}
+	var pkg string
+	switch field.Text(e.src) {
+	case "HandleFunc", "HandlerFunc":
+		pkg = "net/http"
+	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "Any", "Match", "Handle", "Use", "NoRoute", "NoMethod":
+		pkg = "github.com/gin-gonic/gin"
+	default:
+		return
+	}
+	if !slices.ContainsFunc(e.out.Imports, func(imp parser.ParsedImport) bool { return imp.Path == pkg }) {
+		return
+	}
+	for i := 0; i < args.NamedChildCount(); i++ {
+		e.markGoHandlerValue(args.NamedChild(i))
+	}
+}
+
+// isGoCallbackField reports whether a composite literal field holds a callback
+// that the framework invokes.
+func isGoCallbackField(typeName, field string) bool {
+	switch strings.TrimPrefix(typeName, "*") {
+	case "cobra.Command":
+		switch field {
+		case "Run", "RunE", "PreRun", "PreRunE", "PostRun", "PostRunE",
+			"PersistentPreRun", "PersistentPreRunE", "PersistentPostRun", "PersistentPostRunE",
+			"Args", "ValidArgsFunction":
+			return true
+		}
+	case "http.Server":
+		return field == "Handler"
+	}
+	return false
+}
+
+func (e *goExtractor) markGoHandlerValue(node *gotreesitter.Node) {
+	// Composite literal values arrive wrapped in a literal_element node.
+	for node != nil && node.Type(e.lang) == "literal_element" && node.NamedChildCount() == 1 {
+		node = node.NamedChild(0)
+	}
+	if node == nil {
+		return
+	}
+	if e.handlerValues == nil {
+		e.handlerValues = make(map[[2]uint32]bool)
+	}
+	e.handlerValues[[2]uint32{node.StartByte(), node.EndByte()}] = true
+}
+
+func (e *goExtractor) isGoHandlerValue(node *gotreesitter.Node) bool {
+	return e.handlerValues[[2]uint32{node.StartByte(), node.EndByte()}]
 }
 
 func (e *goExtractor) pushGoScope() {
@@ -1167,6 +1237,9 @@ func (e *goExtractor) recordGoCompositeLiteralRefs(lit *gotreesitter.Node, calle
 			e.walkGoBody(keyNode, callerQName, false, false)
 		}
 		if valNode != nil {
+			if keyNode != nil && isGoCallbackField(typeName, CollapseWhitespace(keyNode.Text(e.src))) {
+				e.markGoHandlerValue(valNode)
+			}
 			e.walkGoBody(valNode, callerQName, false, false)
 		}
 	}

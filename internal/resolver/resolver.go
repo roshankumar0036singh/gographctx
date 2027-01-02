@@ -124,6 +124,7 @@ type ResolvedReference struct {
 	Line        uint32               `json:"line"`
 	Column      uint16               `json:"column,omitempty"`
 	Method      string               `json:"method,omitempty"`
+	IsHandler   bool                 `json:"is_handler,omitempty"`
 }
 
 // Validate enforces structural invariants for a ResolvedReference before Edge emission.
