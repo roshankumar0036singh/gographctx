@@ -579,7 +579,7 @@ func csResolveExprRawType(f *parser.ParsedFile, callerQName, expr string, types 
 		return castType
 	}
 	if inner, ok := csAwaitOperand(expr); ok {
-		return csUnwrapAwaitedType(csResolveExprRawType(f, callerQName, inner, types, idx))
+		return idx.csUnwrapAwaitedType(f, callerQName, csResolveExprRawType(f, callerQName, inner, types, idx))
 	}
 	enclosing := idx.enclosingClass(callerQName)
 	if expr == "this" {
@@ -617,7 +617,7 @@ func csResolveExprRawType(f *parser.ParsedFile, callerQName, expr string, types 
 	var curClass string
 	head := csUnwrapOuterParens(parts[0])
 	if inner, ok := csAwaitOperand(head); ok {
-		curRaw = csUnwrapAwaitedType(csResolveExprRawType(f, callerQName, inner, types, idx))
+		curRaw = idx.csUnwrapAwaitedType(f, callerQName, csResolveExprRawType(f, callerQName, inner, types, idx))
 		if curRaw == "" {
 			return ""
 		}
@@ -765,12 +765,43 @@ func csAwaitOperand(expr string) (string, bool) {
 	return rest, true
 }
 
+// csIsUserDeclaredTaskLookAlike reports whether a task-like type name resolves
+// to a type declared in the indexed repository.
+func (idx *csIndex) csIsUserDeclaredTaskLookAlike(f *parser.ParsedFile, callerQName, outer string) bool {
+	if f == nil || outer == "" {
+		return false
+	}
+	if q := idx.csTypeInScope(f, callerQName, outer); q != "" {
+		return true
+	}
+	short := outer
+	if dot := strings.LastIndexByte(short, '.'); dot >= 0 {
+		short = short[dot+1:]
+	}
+	enclosing := idx.enclosingClass(callerQName)
+	ns := ""
+	if i := strings.LastIndex(enclosing, "::"); i >= 0 {
+		ns = strings.ReplaceAll(enclosing[:i], "::", ".")
+	}
+	for ns != "" {
+		if idx.types[ns+"."+short] != "" {
+			return true
+		}
+		i := strings.LastIndexByte(ns, '.')
+		if i < 0 {
+			break
+		}
+		ns = ns[:i]
+	}
+	return idx.types[short] != ""
+}
+
 // csUnwrapAwaitedType maps the static type of an awaited expression to the type
 // the await expression produces: Task<T>, ValueTask<T> and
 // ConfiguredTaskAwaitable<T> (including Task<T>.ConfiguredTaskAwaitable) yield T.
 // Non-generic Task and ValueTask produce no value, and other generic types are
 // not unwrapped, so an unknown awaitable never produces a guessed receiver.
-func csUnwrapAwaitedType(t string) string {
+func (idx *csIndex) csUnwrapAwaitedType(f *parser.ParsedFile, callerQName, t string) string {
 	t = strings.TrimSuffix(strings.TrimSpace(t), "?")
 	if t == "" {
 		return ""
@@ -782,6 +813,11 @@ func csUnwrapAwaitedType(t string) string {
 	}
 	switch name {
 	case "Task", "ValueTask", "ConfiguredTaskAwaitable", "ConfiguredValueTaskAwaitable":
+		// A user-declared type with the same short name (for example a
+		// repository's own Task<T>) is not the BCL task and is not unwrapped.
+		if idx.csIsUserDeclaredTaskLookAlike(f, callerQName, strings.TrimSpace(outer)) {
+			return t
+		}
 		if !generic || !strings.HasSuffix(inner, ">") {
 			return ""
 		}
@@ -803,9 +839,9 @@ func csAwaitedLocalType(f *parser.ParsedFile, lv parser.ParsedLocalVar, rt strin
 		if recvRaw == "" {
 			return ""
 		}
-		return csUnwrapAwaitedType(recvRaw)
+		return idx.csUnwrapAwaitedType(f, lv.ScopeQName, recvRaw)
 	}
-	return csUnwrapAwaitedType(rt)
+	return idx.csUnwrapAwaitedType(f, lv.ScopeQName, rt)
 }
 
 // csStep advances dotted-expression type resolution by one member or call step.
