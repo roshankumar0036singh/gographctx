@@ -68,6 +68,7 @@ func parseJSTS(ctx context.Context, mgr *treesitter.Manager, cfg jstsConfig, pat
 		lang:          lang,
 		out:           out,
 		exportedNames: make(map[string]struct{}),
+		reactAliases:  make(map[string]string),
 	}
 	ext.walkProgram(root)
 	ext.markDeferredExports()
@@ -99,6 +100,8 @@ type jstsExtractor struct {
 	lang          *gotreesitter.Language
 	out           *parser.ParsedFile
 	exportedNames map[string]struct{}
+	// reactAliases maps `const A = memo(B)` to B for `export default A`.
+	reactAliases map[string]string
 }
 
 func (e *jstsExtractor) walkProgram(root *gotreesitter.Node) {
@@ -484,21 +487,7 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 		e.extractVariableDecl(decl, scopeQName, callerQName, true, doc)
 	case "identifier":
 		if isDefault {
-			ident := strings.TrimSpace(decl.Text(e.src))
-			e.exportedNames[ident] = struct{}{}
-			e.reexportImportedBinding(ident, "default", line, isTypeOnly)
-			for i := range e.out.Functions {
-				if !e.out.Functions[i].IsMethod && e.out.Functions[i].Name == ident {
-					e.out.Functions[i].Exported = true
-					e.out.Functions[i].Decorators = append(e.out.Functions[i].Decorators, "js:default-export")
-				}
-			}
-			for i := range e.out.Classes {
-				if e.out.Classes[i].Name == ident {
-					e.out.Classes[i].Exported = true
-					e.out.Classes[i].Decorators = append(e.out.Classes[i].Decorators, "js:default-export")
-				}
-			}
+			e.markDefaultExport(strings.TrimSpace(decl.Text(e.src)), line, isTypeOnly)
 		}
 	case "export_clause":
 		for i := 0; i < decl.NamedChildCount(); i++ {
@@ -532,7 +521,42 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 			}
 		}
 	default:
+		if inner := e.reactWrapped(decl); isDefault && inner != nil {
+			if inner.Type(e.lang) == "identifier" {
+				e.markDefaultExport(strings.TrimSpace(inner.Text(e.src)), line, isTypeOnly)
+			} else {
+				name := "default"
+				if n := inner.ChildByFieldName("name", e.lang); n != nil {
+					name = n.Text(e.src)
+				}
+				e.extractFunctionValue(inner, name, scopeQName, true, doc, decs)
+				e.collectReactWrapperArgs(decl, JoinQName(scopeQName, name), callerQName)
+				return
+			}
+		}
 		e.collectCalls(decl, callerQName)
+	}
+}
+
+// markDefaultExport applies `export default ident` to what ident names.
+func (e *jstsExtractor) markDefaultExport(ident string, line uint32, isTypeOnly bool) {
+	e.exportedNames[ident] = struct{}{}
+	if target, ok := e.reactAliases[ident]; ok {
+		ident = target
+		e.exportedNames[ident] = struct{}{}
+	}
+	e.reexportImportedBinding(ident, "default", line, isTypeOnly)
+	for i := range e.out.Functions {
+		if !e.out.Functions[i].IsMethod && e.out.Functions[i].Name == ident {
+			e.out.Functions[i].Exported = true
+			e.out.Functions[i].Decorators = append(e.out.Functions[i].Decorators, "js:default-export")
+		}
+	}
+	for i := range e.out.Classes {
+		if e.out.Classes[i].Name == ident {
+			e.out.Classes[i].Exported = true
+			e.out.Classes[i].Decorators = append(e.out.Classes[i].Decorators, "js:default-export")
+		}
 	}
 }
 
@@ -1167,8 +1191,14 @@ func (e *jstsExtractor) extractJSObjectLiteralMethods(objNode *gotreesitter.Node
 					e.out.Functions[before].IsMethod = true
 				}
 			} else {
+				if fnVal != nil && fnVal.Type(e.lang) == "identifier" {
+					e.recordObjectAlias(callerQName, objName, propName, fnVal)
+				}
 				e.walkJSTSBody(vNode, callerQName, false, false)
 			}
+		case "shorthand_property_identifier":
+			e.recordObjectAlias(callerQName, objName, strings.TrimSpace(child.Text(e.src)), child)
+			e.walkJSTSBody(child, callerQName, false, false)
 		default:
 			e.walkJSTSBody(child, callerQName, false, false)
 		}
@@ -1327,6 +1357,15 @@ func (e *jstsExtractor) extractVariableDecl(decl *gotreesitter.Node, scopeQName,
 			}
 		}
 
+		var aliased bool
+		if valNode != nil && nameNode != nil && nameNode.Type(e.lang) == "identifier" {
+			var defined bool
+			defined, aliased = e.extractReactComponent(valNode, strings.TrimSpace(nameNode.Text(e.src)), scopeQName, callerQName, exported, doc, nil)
+			if defined {
+				continue
+			}
+		}
+
 		if valNode != nil && (valNode.Type(e.lang) == "class" || valNode.Type(e.lang) == "class_declaration") && nameNode != nil && nameNode.Type(e.lang) == "identifier" {
 			e.extractClass(valNode, scopeQName, callerQName, exported, doc, nil)
 			continue
@@ -1375,7 +1414,7 @@ func (e *jstsExtractor) extractVariableDecl(decl *gotreesitter.Node, scopeQName,
 		}
 
 		if valNode != nil {
-			if callerQName == e.moduleCaller && !isRequireCall(valNode, e.lang, e.src) {
+			if !aliased && callerQName == e.moduleCaller && !isRequireCall(valNode, e.lang, e.src) {
 				e.recordJSTSBindingDeclarator(callerQName, typeStr, line, nameNode, valNode)
 			}
 			e.collectCalls(valNode, callerQName)
