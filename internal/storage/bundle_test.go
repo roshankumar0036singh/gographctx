@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/roshankumar0036singh/gographctx/internal/graph"
@@ -178,5 +179,54 @@ func TestImportBundleAllowsRootDirAndSkipsUnknownEntries(t *testing.T) {
 	}
 	if meta.NodeCount != 1 {
 		t.Fatalf("expected 1 node, got %+v", meta)
+	}
+}
+
+func TestImportBundleRejectsDuplicateAndOversizedEntries(t *testing.T) {
+	entryCap, totalCap := maxBundleEntryBytes, maxBundleTotalBytes
+	maxBundleEntryBytes, maxBundleTotalBytes = 8, 12
+	t.Cleanup(func() { maxBundleEntryBytes, maxBundleTotalBytes = entryCap, totalCap })
+
+	cases := []struct {
+		name    string
+		entries []string
+		body    string
+		want    string
+	}{
+		{"entry over cap", []string{SnapshotFileName}, "123456789", "invalid entry size"},
+		{"total over cap", []string{"a.txt", "b.txt"}, "1234567", "uncompressed"},
+		{"duplicate snapshot", []string{SnapshotFileName, "./" + SnapshotFileName}, "1234", "duplicate"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			tw := tar.NewWriter(gz)
+			for _, name := range tc.entries {
+				hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(tc.body)), Typeflag: tar.TypeReg}
+				if err := tw.WriteHeader(hdr); err != nil {
+					t.Fatalf("WriteHeader: %v", err)
+				}
+				if _, err := tw.Write([]byte(tc.body)); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+			}
+			_ = tw.Close()
+			_ = gz.Close()
+			bundlePath := filepath.Join(t.TempDir(), "bad.ggctx.tar.gz")
+			if err := os.WriteFile(bundlePath, buf.Bytes(), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			dstStore := filepath.Join(t.TempDir(), ".ggctx")
+			_, err := ImportBundle(bundlePath, dstStore, true)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q error, got %v", tc.want, err)
+			}
+			if _, err := os.Stat(dstStore); !os.IsNotExist(err) {
+				t.Fatalf("rejected bundle must not create the store, stat: %v", err)
+			}
+		})
 	}
 }

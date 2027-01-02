@@ -16,6 +16,12 @@ import (
 
 const bundleMetaFileName = "bundle-meta.json"
 
+// Decompression limits for ImportBundle. Variables so tests can lower them.
+var (
+	maxBundleEntryBytes int64 = 512 << 20
+	maxBundleTotalBytes int64 = 1 << 30
+)
+
 // BundleMetadata describes a portable exported GoGraphCtx index bundle.
 type BundleMetadata struct {
 	FormatVersion int    `json:"format_version"`
@@ -190,6 +196,8 @@ func ImportBundle(bundlePath, targetStoreDir string, overwrite bool) (BundleMeta
 
 	tr := tar.NewReader(gz)
 	var snapBytes, manifestBytes, metaBytes []byte
+	var totalBytes int64
+	seen := make(map[string]bool)
 
 	for {
 		hdr, err := tr.Next()
@@ -216,12 +224,21 @@ func ImportBundle(bundlePath, targetStoreDir string, overwrite bool) (BundleMeta
 		if err != nil {
 			return BundleMetadata{}, err
 		}
-		if hdr.Size < 0 || hdr.Size > 512*1024*1024 {
+		if hdr.Size < 0 || hdr.Size > maxBundleEntryBytes {
 			return BundleMetadata{}, fmt.Errorf("storage: invalid entry size for %q", hdr.Name)
 		}
+		// Skipped entries are still decompressed, so they count too.
+		if hdr.Size > maxBundleTotalBytes-totalBytes {
+			return BundleMetadata{}, fmt.Errorf("storage: bundle exceeds %d bytes uncompressed", maxBundleTotalBytes)
+		}
+		totalBytes += hdr.Size
 		if base != SnapshotFileName && base != "manifest.json" && base != bundleMetaFileName {
 			continue
 		}
+		if seen[base] {
+			return BundleMetadata{}, fmt.Errorf("storage: duplicate bundle entry %q", hdr.Name)
+		}
+		seen[base] = true
 		data, err := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
 		if err != nil {
 			return BundleMetadata{}, err
