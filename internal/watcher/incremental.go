@@ -229,7 +229,20 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 		ModifiedSymbols: diff.modifiedNames,
 	}
 
-	bodyOnly := !isNewFile &&
+	// A snapshot has no parsed cache. A module assignment may have
+	// changed its export list even if its symbol is unchanged.
+	oldPF := e.parsedCache[relPath]
+	allChanged := false
+	if oldPF != nil {
+		before, after := oldPF.PythonAll, newPF.PythonAll
+		allChanged = (before == nil) != (after == nil) ||
+			(before != nil && after != nil && !slices.Equal(*before, *after))
+	} else if newPF.Language == "python" {
+		isAll := func(n graph.Node) bool { return n.Name == "__all__" }
+		allChanged = slices.ContainsFunc(oldNodes, isAll) || slices.ContainsFunc(newSymFrag.Nodes, isAll)
+	}
+
+	bodyOnly := !isNewFile && !allChanged &&
 		len(diff.addedNames) == 0 &&
 		len(diff.removedNames) == 0 &&
 		len(diff.modifiedNames) == 0
@@ -238,8 +251,23 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 	// Compute blast radius before structural replacement removes stale outgoing/incoming hints.
 	depSet := make(map[string]struct{})
 	if !bodyOnly {
-		for _, dep := range e.depTracker.Dependents(relPath) {
+		direct := e.depTracker.Dependents(relPath)
+		for _, dep := range direct {
 			depSet[dep] = struct{}{}
+		}
+		if allChanged {
+			// Star imports can pass names through several modules. The tracker
+			// doesn't record which imports are star imports, so follow all
+			// importers of importers.
+			depSet[relPath] = struct{}{}
+			for queue := direct; len(queue) > 0; queue = queue[1:] {
+				for _, dep := range e.depTracker.Dependents(queue[0]) {
+					if _, seen := depSet[dep]; !seen {
+						depSet[dep] = struct{}{}
+						queue = append(queue, dep)
+					}
+				}
+			}
 		}
 		if len(diff.addedSimpleNames) > 0 {
 			e.g.View(func(v *graph.ReadView) {

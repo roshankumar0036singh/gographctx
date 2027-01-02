@@ -3,6 +3,7 @@ package lang
 import (
 	"context"
 	"path"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -901,6 +902,9 @@ func resolvePythonSymbolCallTargets(rc *resolver.ResolutionContext, b *pyBinding
 
 	if len(targets) == 0 && !anyExternal {
 		for _, wmod := range b.Wildcards {
+			if !pythonStarExposes(rc, wmod, callee) {
+				continue
+			}
 			visited := make(map[string]struct{})
 			if n, mod, ok := resolvePythonSymbolOrReexport(rc, wmod, callee, visited, 0); ok {
 				addTarget(n, mod)
@@ -909,6 +913,21 @@ func resolvePythonSymbolCallTargets(rc *resolver.ResolutionContext, b *pyBinding
 	}
 
 	return targets, len(targets) == 0 && anyExternal, hitMod
+}
+
+// A wildcard can exclude a name only if all module files agree.
+func pythonStarExposes(rc *resolver.ResolutionContext, mod, name string) bool {
+	if canon, _, ok := resolveCanonicalPythonModuleFile(rc, mod); ok {
+		mod = canon
+	}
+	files := pythonModuleFiles(rc, mod)
+	for _, path := range files {
+		pf := rc.LookupFile(path)
+		if pf == nil || pf.PythonAll == nil || slices.Contains(*pf.PythonAll, name) {
+			return true
+		}
+	}
+	return len(files) == 0
 }
 
 func resolvePythonSymbolOrReexport(rc *resolver.ResolutionContext, modScope, symName string, visited map[string]struct{}, depth int) (graph.Node, string, bool) {
@@ -966,6 +985,9 @@ func resolvePythonSymbolOrReexport(rc *resolver.ResolutionContext, modScope, sym
 		for _, imp := range pf.Imports {
 			if imp.IsWildcard {
 				if nextMod, ok := resolvePythonImportModule(curPkg, imp.Path, imp.IsRelative || strings.HasPrefix(imp.Path, ".")); ok {
+					if !pythonStarExposes(rc, nextMod, symName) {
+						continue
+					}
 					if n, resMod, found := resolvePythonSymbolOrReexport(rc, nextMod, symName, visited, depth+1); found {
 						return n, resMod, true
 					}
