@@ -45,6 +45,12 @@ jobs:
           fi
           go test -short -race ${EXTRA_FLAGS} -coverprofile=coverage.out -covermode=atomic ./...
 
+      - name: Repeat race detector on concurrent packages
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -short -count=5 ./internal/graph/... ./internal/watcher/... ./internal/mcp/...
+
       - name: Summarize per-package coverage
         if: always() && matrix.os == 'ubuntu-latest' && matrix.go-version == '1.26'
         shell: bash
