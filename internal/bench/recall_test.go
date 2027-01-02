@@ -4,8 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/roshankumar0036singh/gographctx/internal/config"
@@ -974,9 +972,6 @@ end
 // C# binding rules. The tool does not know which symbols are defined, so the truth is
 // the union of the NET and !NET builds. Caller names are distinct and competing
 // declarations sit in different files, so picking the wrong one shows up.
-//
-// Six cases the extractor gets wrong today are not in this gate. They are kept in
-// TestCSharpKnownGaps below.
 func TestCSharpCuratedAccuracy(t *testing.T) {
 	dir := t.TempDir()
 	writeRecallFixtureFiles(t, dir, map[string]string{
@@ -1004,14 +999,14 @@ func TestCSharpCuratedAccuracy(t *testing.T) {
     }
 }
 `,
-		// Calls to constrained generic methods. Member calls made through a constraint
-		// are in TestCSharpKnownGaps.
+		// Calls to and through constrained generic methods and classes.
 		"src/Shop/Register.cs": `namespace Shop {
     public class Register {
         public int Quote<T>(T item) where T : IPriced {
-            return 0;
+            return item.Price();
         }
         public void Refresh<T>(T item) where T : Entity {
+            item.Touch();
         }
         public int QuoteBook(Book book) {
             return book.Price();
@@ -1023,16 +1018,29 @@ func TestCSharpCuratedAccuracy(t *testing.T) {
             Refresh(new Game());
         }
     }
+
+    public class Shelf<T> where T : class, IPriced {
+        public int Total(T first) {
+            return first.Price();
+        }
+    }
 }
 `,
-		// Partial class: overloads and calls cross the two parts.
-		"src/Shop/Ledger.cs": `namespace Shop {
+		// Partial class: overloads, delegate parameter shadowing, and calls cross the two parts.
+		"src/Shop/Ledger.cs": `using System;
+namespace Shop {
     public partial class Ledger {
         public void Record(int amount) {}
         public void Post(int amount) {
             Record(amount);
         }
+        public void Tag(string memo) {
+            Record(memo);
+        }
         public void Close() {
+            Flush();
+        }
+        public void Replay(Action Flush) {
             Flush();
         }
     }
@@ -1061,6 +1069,7 @@ func TestCSharpCuratedAccuracy(t *testing.T) {
         }
         public void SaleComputed(Ledger ledger) {
             var cents = Cents();
+            ledger.Record(cents);
         }
         private int Cents() { return 250; }
     }
@@ -1214,13 +1223,17 @@ namespace Shop {
 		return CallEdgeTruth{CallerFile: "src/Shop/" + callerFile, CallerName: caller, CalleeFile: "src/Shop/" + calleeFile, CalleeName: callee, Category: category}
 	}
 	truth := []CallEdgeTruth{
+		edge("Register.cs", "Quote", "IPriced.cs", "Price", "generic"),
+		edge("Register.cs", "Refresh", "Entity.cs", "Touch", "generic"),
 		edge("Register.cs", "QuoteBook", "Book.cs", "Price", "var_or_module"),
 		edge("Register.cs", "ExplicitTypeArgument", "Register.cs", "Quote", "generic"),
 		edge("Register.cs", "ExplicitTypeArgument", "Book.cs", "Book", "constructor"),
 		edge("Register.cs", "InferredTypeArgument", "Register.cs", "Refresh", "generic"),
 		edge("Register.cs", "InferredTypeArgument", "Game.cs", "Game", "constructor"),
+		edge("Register.cs", "Total", "IPriced.cs", "Price", "generic"),
 
 		edge("Ledger.cs", "Post", "Ledger.cs", "Record", "partial"),
+		edge("Ledger.cs", "Tag", "Ledger.Text.cs", "Record", "partial"),
 		edge("Ledger.cs", "Close", "Ledger.Text.cs", "Flush", "partial"),
 		edge("Ledger.Text.cs", "Reopen", "Ledger.cs", "Close", "partial"),
 
@@ -1228,6 +1241,7 @@ namespace Shop {
 		edge("Desk.cs", "SaleMemo", "Ledger.Text.cs", "Record", "overload"),
 		edge("Desk.cs", "SaleVariable", "Ledger.Text.cs", "Record", "overload"),
 		edge("Desk.cs", "SaleComputed", "Desk.cs", "Cents", "plain"),
+		edge("Desk.cs", "SaleComputed", "Ledger.cs", "Record", "var_or_module"),
 
 		edge("Press.cs", "PrintBook", "Book.cs", "Book", "constructor"),
 		edge("Press.cs", "PrintBook", "Printer.Books.cs", "Print", "overload"),
@@ -1251,123 +1265,4 @@ namespace Shop {
 		edge("Basket.cs", "Fill", "Basket.cs", "Add", "plain"),
 	}
 	assertRecallAccuracy(t, "csharp-curated", dir, truth, 0.90, 0.95)
-}
-
-// TestCSharpKnownGaps records the C# calls the extractor gets wrong today. They are
-// left out of TestCSharpCuratedAccuracy. Each case asserts the current wrong result,
-// so a fix makes it fail; then move the case into the curated fixture.
-func TestCSharpKnownGaps(t *testing.T) {
-	dir := t.TempDir()
-	writeRecallFixtureFiles(t, dir, map[string]string{
-		"src/Shop/IPriced.cs": `namespace Shop {
-    public interface IPriced {
-        int Price();
-    }
-}
-`,
-		"src/Shop/Entity.cs": `namespace Shop {
-    public abstract class Entity {
-        public void Touch() {}
-    }
-}
-`,
-		"src/Shop/Register.cs": `namespace Shop {
-    public class Register {
-        public int Quote<T>(T item) where T : IPriced {
-            return item.Price();
-        }
-        public void Refresh<T>(T item) where T : Entity {
-            item.Touch();
-        }
-    }
-
-    public class Shelf<T> where T : class, IPriced {
-        public int Total(T first) {
-            return first.Price();
-        }
-    }
-}
-`,
-		"src/Shop/Ledger.cs": `using System;
-namespace Shop {
-    public partial class Ledger {
-        public void Record(int amount) {}
-        public void Tag(string memo) {
-            Record(memo);
-        }
-        public void Replay(Action Flush) {
-            Flush();
-        }
-    }
-}
-`,
-		"src/Shop/Ledger.Text.cs": `namespace Shop {
-    public partial class Ledger {
-        public void Record(string memo) {}
-        public void Flush() {}
-    }
-}
-`,
-		"src/Shop/Desk.cs": `namespace Shop {
-    public class Desk {
-        public void SaleComputed(Ledger ledger) {
-            var cents = Cents();
-            ledger.Record(cents);
-        }
-        private int Cents() { return 250; }
-    }
-}
-`,
-	})
-
-	res, err := pipeline.IndexRepository(context.Background(), dir, config.DefaultConfig(), pipeline.IndexOptions{Force: true})
-	if err != nil {
-		t.Fatalf("IndexRepository failed: %v", err)
-	}
-	gaps := []struct {
-		name    string
-		caller  string   // qualified name under Shop::
-		current []string // what the extractor returns today
-		correct []string // what C# binds
-	}{
-		{"method constraint to an interface is not used to type the receiver", "Register::Quote", nil, []string{"IPriced.cs:Price"}},
-		{"method constraint to a base class is not used to type the receiver", "Register::Refresh", nil, []string{"Entity.cs:Touch"}},
-		{"class constraint is not used to type the receiver", "Shelf::Total", nil, []string{"IPriced.cs:Price"}},
-		{"var set from a method call is not typed when passed to an overload", "Desk::SaleComputed",
-			[]string{"Desk.cs:Cents"}, []string{"Desk.cs:Cents", "Ledger.cs:Record"}},
-		{"overload in the caller's own partial file wins over the argument type", "Ledger::Tag",
-			[]string{"Ledger.cs:Record"}, []string{"Ledger.Text.cs:Record"}},
-		{"call to a delegate parameter binds to a method with the same name", "Ledger::Replay",
-			[]string{"Ledger.Text.cs:Flush"}, nil},
-	}
-	for _, gap := range gaps {
-		t.Run(gap.name, func(t *testing.T) {
-			// Call targets as "file:name", for certain and likely edges.
-			var got []string
-			res.Graph.View(func(v *graph.ReadView) {
-				// A missing caller would let an expected-empty result pass for nothing.
-				caller, err := v.GetUniqueByQName("Shop::" + gap.caller)
-				if err != nil {
-					t.Fatalf("caller %s: %v", gap.caller, err)
-				}
-				for _, e := range v.AllEdges() {
-					if e.Source != caller.UID || (e.Kind != graph.EdgeCalls && e.Kind != graph.EdgeLikelyCalls) {
-						continue
-					}
-					target, ok := v.GetNode(e.Target)
-					if ok {
-						got = append(got, strings.TrimPrefix(target.File, "src/Shop/")+":"+target.Name)
-					}
-				}
-			})
-			slices.Sort(got)
-			switch {
-			case slices.Equal(got, gap.current):
-			case slices.Equal(got, gap.correct):
-				t.Fatalf("%s: this now resolves, move it to the curated fixture (got %v)", gap.caller, got)
-			default:
-				t.Fatalf("%s: result changed: got %v, recorded %v, correct %v", gap.caller, got, gap.current, gap.correct)
-			}
-		})
-	}
 }

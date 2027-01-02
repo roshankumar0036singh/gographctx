@@ -706,7 +706,14 @@ func (e *csExtractor) inferArgExprType(n *gotreesitter.Node, owner int, scope st
 			return typ
 		}
 	case "identifier", "member_access_expression":
-		return e.lookupLocalOrField(owner, scope, e.pt.NodeText(n))
+		expr := e.pt.NodeText(n)
+		if t := e.lookupLocalOrField(owner, scope, expr); t != "" {
+			return t
+		}
+		if expr != "" {
+			return "@var:" + expr
+		}
+		return ""
 	case "this_expression":
 		if owner >= 0 {
 			return e.out.Classes[owner].Name
@@ -1119,25 +1126,7 @@ func (e *csExtractor) walk(n *gotreesitter.Node, ns string, owner int, caller st
 					clsKind = graph.KindStruct
 				}
 				cls := parser.ParsedClass{Name: name, QName: csQualified(ns, name), Kind: clsKind, StartLine: start, EndLine: end, CondTag: e.condTag(start)}
-				var primaryParams []graph.Param
-				for i := 0; i < n.NamedChildCount(); i++ {
-					child := n.NamedChild(i)
-					switch child.Type(lang) {
-					case "base_list":
-						for j := 0; j < child.NamedChildCount(); j++ {
-							base := child.NamedChild(j)
-							if base.Type(lang) != "comment" {
-								cls.Bases = append(cls.Bases, e.pt.NodeText(base))
-							}
-						}
-					case "parameter_list":
-						primaryParams = e.params(child)
-						for _, param := range primaryParams {
-							cls.Fields = append(cls.Fields, parser.ParsedField{Name: param.Name, QName: csQualified(cls.QName, param.Name), Type: param.Type, StartLine: start})
-							e.fieldTypes[csQualified(cls.QName, param.Name)] = param.Type
-						}
-					}
-				}
+				primaryParams := e.extractClassExtras(n, &cls, start)
 				owner = len(e.out.Classes)
 				e.out.Classes = append(e.out.Classes, cls)
 				if len(primaryParams) > 0 {
@@ -1182,25 +1171,7 @@ func (e *csExtractor) walk(n *gotreesitter.Node, ns string, owner int, caller st
 			if kind == "struct_declaration" {
 				cls.Kind = graph.KindStruct
 			}
-			var primaryParams []graph.Param
-			for i := 0; i < n.NamedChildCount(); i++ {
-				child := n.NamedChild(i)
-				switch child.Type(lang) {
-				case "base_list":
-					for j := 0; j < child.NamedChildCount(); j++ {
-						base := child.NamedChild(j)
-						if base.Type(lang) != "comment" {
-							cls.Bases = append(cls.Bases, e.pt.NodeText(base))
-						}
-					}
-				case "parameter_list":
-					primaryParams = e.params(child)
-					for _, param := range primaryParams {
-						cls.Fields = append(cls.Fields, parser.ParsedField{Name: param.Name, QName: csQualified(cls.QName, param.Name), Type: param.Type, StartLine: start})
-						e.fieldTypes[csQualified(cls.QName, param.Name)] = param.Type
-					}
-				}
-			}
+			primaryParams := e.extractClassExtras(n, &cls, start)
 			owner = len(e.out.Classes)
 			e.out.Classes = append(e.out.Classes, cls)
 			if len(primaryParams) > 0 {
@@ -1787,6 +1758,32 @@ func (e *csExtractor) extractLambdaParams(n *gotreesitter.Node, owner int, calle
 	}
 }
 
+func (e *csExtractor) extractClassExtras(n *gotreesitter.Node, cls *parser.ParsedClass, start uint32) []graph.Param {
+	lang := e.pt.Grammar
+	var primaryParams []graph.Param
+	for i := 0; i < n.NamedChildCount(); i++ {
+		child := n.NamedChild(i)
+		switch child.Type(lang) {
+		case "base_list":
+			for j := 0; j < child.NamedChildCount(); j++ {
+				base := child.NamedChild(j)
+				if base.Type(lang) != "comment" {
+					cls.Bases = append(cls.Bases, e.pt.NodeText(base))
+				}
+			}
+		case "parameter_list":
+			primaryParams = e.params(child)
+			for _, param := range primaryParams {
+				cls.Fields = append(cls.Fields, parser.ParsedField{Name: param.Name, QName: csQualified(cls.QName, param.Name), Type: param.Type, StartLine: start})
+				e.fieldTypes[csQualified(cls.QName, param.Name)] = param.Type
+			}
+		case "type_parameter_constraints_clause", "type_parameter_constraint_clause":
+			e.extractConstraints(child, cls.QName, start)
+		}
+	}
+	return primaryParams
+}
+
 func (e *csExtractor) extractConstraints(n *gotreesitter.Node, caller string, start uint32) []string {
 	if n == nil || caller == "" {
 		return nil
@@ -1812,12 +1809,20 @@ func (e *csExtractor) extractConstraints(n *gotreesitter.Node, caller string, st
 				out = append(out, ct)
 				e.setLocalType(caller, tp, ct)
 				e.setLocalType(caller, "default("+tp+")", ct)
-				e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
-					Name:         "default(" + tp + ")",
-					ScopeQName:   caller,
-					ExplicitType: ct,
-					Line:         start,
-				})
+				e.out.LocalVars = append(e.out.LocalVars,
+					parser.ParsedLocalVar{
+						Name:         "__tparam__:" + tp,
+						ScopeQName:   caller,
+						ExplicitType: ct,
+						Line:         start,
+					},
+					parser.ParsedLocalVar{
+						Name:         "default(" + tp + ")",
+						ScopeQName:   caller,
+						ExplicitType: ct,
+						Line:         start,
+					},
+				)
 				if m, ok := e.localTypes[caller]; ok {
 					for pName, pType := range m {
 						if pType == tp {

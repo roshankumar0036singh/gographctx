@@ -271,16 +271,49 @@ func (*CSharpResolver) InferTypes(ctx context.Context, f *parser.ParsedFile, rc 
 	if err != nil {
 		return nil, err
 	}
+	tparamMap := map[string]map[string]string{}
+	fnByQName := map[string]parser.ParsedFunction{}
+	for _, lv := range f.LocalVars {
+		if tp, ok := strings.CutPrefix(lv.Name, "__tparam__:"); ok && tp != "" && lv.ExplicitType != "" {
+			m := tparamMap[lv.ScopeQName]
+			if m == nil {
+				m = map[string]string{}
+				tparamMap[lv.ScopeQName] = m
+			}
+			if m[tp] == "" {
+				m[tp] = lv.ExplicitType
+			}
+		}
+	}
 	for _, c := range f.Classes {
 		for _, field := range c.Fields {
-			info := resolver.TypeInfo{Name: field.Type, Origin: resolver.OriginField, Confidence: 1}
+			ft := field.Type
+			if m := tparamMap[c.QName]; m != nil && m[ft] != "" {
+				ft = m[ft]
+			}
+			info := resolver.TypeInfo{Name: ft, Origin: resolver.OriginField, Confidence: 1}
 			tm.Set(c.QName, field.Name, info)
 			tm.Set(c.QName, "this."+field.Name, info)
 		}
 	}
 	for _, fn := range f.Functions {
+		fnByQName[fn.QName] = fn
+		enclosing := idx.enclosingClass(fn.QName)
 		for _, p := range fn.Params {
-			tm.Set(fn.QName, p.Name, resolver.TypeInfo{Name: strings.TrimPrefix(p.Type, "this "), Origin: resolver.OriginParameter, Confidence: 1})
+			pt := strings.TrimPrefix(p.Type, "this ")
+			if ct := resolveCSTypeParam(tparamMap, fn.QName, enclosing, fn.TypeParams, pt); ct != "" {
+				pt = ct
+			}
+			tm.Set(fn.QName, p.Name, resolver.TypeInfo{Name: pt, Origin: resolver.OriginParameter, Confidence: 1})
+		}
+	}
+	for _, lv := range f.LocalVars {
+		if lv.Name == "" || strings.HasPrefix(lv.Name, "__tparam__:") || lv.ExplicitType == "" {
+			continue
+		}
+		fn := fnByQName[lv.ScopeQName]
+		if ct := resolveCSTypeParam(tparamMap, lv.ScopeQName, idx.enclosingClass(lv.ScopeQName), fn.TypeParams, lv.ExplicitType); ct != "" {
+			tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{Name: ct, Origin: resolver.OriginAssignment, Confidence: 0.98})
 		}
 	}
 	// Resolve `var x = obj.Method(...)` or `var x = Method(...)` via cross-file C# method/field return types.
@@ -926,7 +959,23 @@ func (idx *csIndex) filterTypeParamConstraints(call parser.ParsedCall, candidate
 	return out
 }
 
+func resolveCSTypeParam(tparamMap map[string]map[string]string, fnQName, enclosing string, fnTypeParams []string, rawType string) string {
+	if m := tparamMap[fnQName]; m != nil && m[rawType] != "" {
+		return m[rawType]
+	}
+	if slices.Contains(fnTypeParams, rawType) {
+		return ""
+	}
+	if m := tparamMap[enclosing]; m != nil && m[rawType] != "" {
+		return m[rawType]
+	}
+	return ""
+}
+
 func csResolveArgType(f *parser.ParsedFile, call parser.ParsedCall, rawArg string, types map[string]resolver.TypeInfo, idx *csIndex) string {
+	if expr, ok := strings.CutPrefix(rawArg, "@var:"); ok {
+		return csResolveExprRawType(f, call.CallerQName, expr, types, idx)
+	}
 	if !strings.HasPrefix(rawArg, "@ret:") {
 		return rawArg
 	}
@@ -966,22 +1015,6 @@ func csSameParamSig(a, b []graph.Param) bool {
 func (idx *csIndex) narrowCandidates(f *parser.ParsedFile, call parser.ParsedCall, candidates []graph.Node, argOffset int, types map[string]resolver.TypeInfo) []graph.Node {
 	if len(candidates) <= 1 {
 		return candidates
-	}
-	// If duplicate declarations across conditional files share QName (e.g. CsvStringPool.cs vs .Portable.cs),
-	// prefer declarations in the caller's own file.
-	if f != nil && f.Path != "" {
-		var sameFile []graph.Node
-		for _, n := range candidates {
-			if n.File == f.Path {
-				sameFile = append(sameFile, n)
-			}
-		}
-		if len(sameFile) > 0 && len(sameFile) < len(candidates) {
-			candidates = sameFile
-			if len(candidates) == 1 {
-				return candidates
-			}
-		}
 	}
 
 	// 1. Prefer generic methods matching explicit type arguments (or non-generic when none passed).
@@ -1092,6 +1125,20 @@ func (idx *csIndex) narrowCandidates(f *parser.ParsedFile, call parser.ParsedCal
 			}
 		}
 		candidates = out
+	}
+
+	// If duplicate declarations across conditional files tie after signature scoring
+	// (e.g. CsvStringPool.cs vs .Portable.cs), prefer declarations in the caller's own file.
+	if len(candidates) > 1 && f != nil && f.Path != "" {
+		var sameFile []graph.Node
+		for _, n := range candidates {
+			if n.File == f.Path {
+				sameFile = append(sameFile, n)
+			}
+		}
+		if len(sameFile) > 0 && len(sameFile) < len(candidates) {
+			candidates = sameFile
+		}
 	}
 
 	// 3. Deduplicate `#if`/`#else` clones in the same file that share identical parameter signatures.
@@ -1217,7 +1264,13 @@ func (*CSharpResolver) ResolveCalls(ctx context.Context, f *parser.ParsedFile, r
 					methodLabel = "C# local function " + call.CalleeName
 				}
 			}
-			if len(candidates) == 0 {
+			shadowedByLocal := false
+			if len(candidates) == 0 && call.ReceiverName == "" {
+				if t, ok := resolver.LookupFlat(types, call.CallerQName, call.CalleeName); ok && t.Origin != resolver.OriginField {
+					shadowedByLocal = true
+				}
+			}
+			if len(candidates) == 0 && !shadowedByLocal {
 				if call.ReceiverName == "" || call.ReceiverName == "this" {
 					tier = resolver.TierSelf
 					methodLabel = "C# self " + receiver
@@ -1227,12 +1280,12 @@ func (*CSharpResolver) ResolveCalls(ctx context.Context, f *parser.ParsedFile, r
 				}
 				candidates = csMethods(rc, receiver+"::"+call.CalleeName, int(call.ArgumentCount))
 			}
-			if len(candidates) == 0 {
+			if len(candidates) == 0 && !shadowedByLocal {
 				candidates = idx.inherited(rc, receiver, call.CalleeName, int(call.ArgumentCount))
 			}
 			candidates = idx.filterTypeParamConstraints(call, candidates)
 			candidates = idx.filterCondCompatible(call.CondTag, candidates)
-			if len(candidates) == 0 {
+			if len(candidates) == 0 && !shadowedByLocal {
 				tier = resolver.TierReceiverType
 				methodLabel = "C# extension " + receiver
 				argOffset = 1
