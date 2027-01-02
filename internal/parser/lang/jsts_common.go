@@ -521,7 +521,7 @@ func (e *jstsExtractor) extractExportStatement(stmt *gotreesitter.Node, scopeQNa
 					exportedAs = aliasName
 				}
 				matchedImp := e.reexportImportedBinding(origName, exportedAs, line, isTypeOnly)
-				if !matchedImp && e.cfg.supportsTypes && aliasName != "" && aliasName != origName {
+				if !matchedImp && aliasName != "" && aliasName != origName {
 					e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
 						ScopeQName: JoinQName(e.scope, "<export>"),
 						Name:       aliasName,
@@ -1457,99 +1457,13 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 					e.exportedNames[ident] = struct{}{}
 					return
 				case "object":
-					for i := 0; i < right.NamedChildCount(); i++ {
-						prop := right.NamedChild(i)
-						if prop == nil {
-							continue
-						}
-						switch prop.Type(e.lang) {
-						case "shorthand_property_identifier":
-							e.exportedNames[strings.TrimSpace(prop.Text(e.src))] = struct{}{}
-						case "pair":
-							keyNode := prop.ChildByFieldName("key", e.lang)
-							valNode := prop.ChildByFieldName("value", e.lang)
-							if valNode == nil {
-								continue
-							}
-							switch valNode.Type(e.lang) {
-							case "identifier":
-								e.exportedNames[strings.TrimSpace(valNode.Text(e.src))] = struct{}{}
-							case "function_expression", "arrow_function", "generator_function":
-								if keyNode != nil {
-									if fnName := strings.TrimSpace(keyNode.Text(e.src)); fnName != "" {
-										e.extractFunctionValue(valNode, fnName, scopeQName, true, LeadingDocComment(prop, e.src, e.lang), nil)
-									}
-								}
-							default:
-								e.collectCalls(valNode, callerQName)
-							}
-						}
-					}
+					e.extractCJSExportMap(right, scopeQName, callerQName)
 					return
 				}
 			} else if strings.HasPrefix(leftTxt, "module.exports.") || strings.HasPrefix(leftTxt, "exports.") {
 				exportName := leftTxt[strings.LastIndexByte(leftTxt, '.')+1:]
-				if reqCall, prop := unwrapRequireCall(right, e.lang, e.src); reqCall != nil {
-					if modPath := extractRequirePath(reqCall, e.lang, e.src); modPath != "" {
-						imp := parser.ParsedImport{
-							Path:       modPath,
-							Alias:      exportName,
-							Line:       NodeStartLine(stmt),
-							IsRelative: isJSRelativePath(modPath),
-							Exported:   true,
-						}
-						if prop != "" {
-							imp.Names = []string{prop}
-						}
-						e.out.Imports = append(e.out.Imports, imp)
-						return
-					}
-				}
-				switch right.Type(e.lang) {
-				case "function_expression", "arrow_function", "generator_function":
-					e.extractFunctionValue(right, exportName, scopeQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
+				if e.extractCJSNamedExport(exportName, right, stmt, scopeQName, callerQName) {
 					return
-				case "class", "class_declaration":
-					e.extractClass(right, scopeQName, callerQName, true, LeadingDocComment(stmt, e.src, e.lang), nil)
-					return
-				case "identifier":
-					ident := strings.TrimSpace(right.Text(e.src))
-					e.exportedNames[ident] = struct{}{}
-					for _, prevImp := range e.out.Imports {
-						if prevImp.Alias == ident && len(prevImp.Names) == 0 {
-							e.out.Imports = append(e.out.Imports, parser.ParsedImport{
-								Path:       prevImp.Path,
-								Alias:      exportName,
-								Line:       NodeStartLine(stmt),
-								IsRelative: prevImp.IsRelative,
-								Exported:   true,
-							})
-							break
-						}
-					}
-					return
-				case "member_expression":
-					if obj := right.ChildByFieldName("object", e.lang); obj != nil {
-						objIdent := strings.TrimSpace(obj.Text(e.src))
-						propNode := right.ChildByFieldName("property", e.lang)
-						var propName string
-						if propNode != nil {
-							propName = strings.TrimSpace(propNode.Text(e.src))
-						}
-						for _, prevImp := range e.out.Imports {
-							if prevImp.Alias == objIdent && len(prevImp.Names) == 0 && propName != "" {
-								e.out.Imports = append(e.out.Imports, parser.ParsedImport{
-									Path:       prevImp.Path,
-									Names:      []string{propName},
-									Alias:      exportName,
-									Line:       NodeStartLine(stmt),
-									IsRelative: prevImp.IsRelative,
-									Exported:   true,
-								})
-								break
-							}
-						}
-					}
 				}
 			} else if strings.Contains(leftTxt, ".prototype.") {
 				// Handle Foo.prototype.bar = function(...) {}
@@ -1597,6 +1511,167 @@ func (e *jstsExtractor) extractExpressionStatement(stmt *gotreesitter.Node, scop
 		return
 	}
 	e.collectCalls(stmt, callerQName)
+}
+
+// extractCJSExportMap extracts the entries of `module.exports = { ... }`.
+func (e *jstsExtractor) extractCJSExportMap(obj *gotreesitter.Node, scopeQName, callerQName string) {
+	for i := 0; i < obj.NamedChildCount(); i++ {
+		prop := obj.NamedChild(i)
+		if prop == nil {
+			continue
+		}
+		switch prop.Type(e.lang) {
+		case "shorthand_property_identifier":
+			e.recordCJSExportBinding(strings.TrimSpace(prop.Text(e.src)), prop, NodeStartLine(prop))
+		case "method_definition":
+			nameNode := prop.ChildByFieldName("name", e.lang)
+			if nameNode == nil || nameNode.Type(e.lang) == "computed_property_name" {
+				e.collectCalls(prop, callerQName)
+				continue
+			}
+			if name := normalizeJSObjectPropName(nameNode, e.lang, e.src); name != "" {
+				e.extractFunctionValue(prop, name, scopeQName, true, LeadingDocComment(prop, e.src, e.lang), nil)
+			}
+		case "pair":
+			keyNode := prop.ChildByFieldName("key", e.lang)
+			valNode := prop.ChildByFieldName("value", e.lang)
+			if keyNode == nil || valNode == nil {
+				continue
+			}
+			name := normalizeJSObjectPropName(keyNode, e.lang, e.src)
+			if name == "" || keyNode.Type(e.lang) == "computed_property_name" ||
+				!e.extractCJSNamedExport(name, valNode, prop, scopeQName, callerQName) {
+				e.collectCalls(valNode, callerQName)
+			}
+		case "spread_element":
+			if prop.NamedChildCount() == 0 || !e.recordCJSExportSpread(prop.NamedChild(0), NodeStartLine(prop)) {
+				e.collectCalls(prop, callerQName)
+			}
+		}
+	}
+}
+
+// extractCJSNamedExport handles one CommonJS export, from `exports.name = val` or
+// `module.exports = { name: val }`. It returns false when the caller still has to
+// walk val for calls and references.
+func (e *jstsExtractor) extractCJSNamedExport(name string, val, docNode *gotreesitter.Node, scopeQName, callerQName string) bool {
+	line := NodeStartLine(docNode)
+	if reqCall, prop := unwrapRequireCall(val, e.lang, e.src); reqCall != nil {
+		if modPath := extractRequirePath(reqCall, e.lang, e.src); modPath != "" {
+			imp := parser.ParsedImport{
+				Path:       modPath,
+				Alias:      name,
+				Line:       line,
+				IsRelative: isJSRelativePath(modPath),
+				Exported:   true,
+			}
+			if prop != "" {
+				imp.Names = []string{prop}
+			}
+			if imp.IsRelative && val.Type(e.lang) == "call_expression" && !isRequireCall(val, e.lang, e.src) {
+				// `require("./factory")(cfg)` exports what the factory returns, not the factory.
+				imp.Alias = ""
+				imp.Exported = false
+			}
+			e.out.Imports = append(e.out.Imports, imp)
+			return true
+		}
+	}
+	switch val.Type(e.lang) {
+	case "function_expression", "arrow_function", "generator_function":
+		e.extractFunctionValue(val, name, scopeQName, true, LeadingDocComment(docNode, e.src, e.lang), nil)
+		return true
+	case "class", "class_declaration":
+		e.extractClass(val, scopeQName, callerQName, true, LeadingDocComment(docNode, e.src, e.lang), nil)
+		return true
+	case "identifier":
+		e.recordCJSExportBinding(name, val, line)
+		return true
+	case "member_expression":
+		obj := val.ChildByFieldName("object", e.lang)
+		prop := val.ChildByFieldName("property", e.lang)
+		if obj == nil || prop == nil || obj.Type(e.lang) != "identifier" {
+			return false
+		}
+		objIdent := strings.TrimSpace(obj.Text(e.src))
+		propName := strings.TrimSpace(prop.Text(e.src))
+		if imp, ok := e.findCJSModuleImport(objIdent); ok && propName != "" {
+			e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+				Path:       imp.Path,
+				Names:      []string{propName},
+				Alias:      name,
+				Line:       line,
+				IsRelative: imp.IsRelative,
+				Exported:   true,
+			})
+		}
+	}
+	return false
+}
+
+// recordCJSExportBinding exports the local or required binding named by ident as name.
+func (e *jstsExtractor) recordCJSExportBinding(name string, ident *gotreesitter.Node, line uint32) {
+	local := strings.TrimSpace(ident.Text(e.src))
+	if name == "" || local == "" {
+		return
+	}
+	e.exportedNames[local] = struct{}{}
+	if imp, ok := e.findCJSModuleImport(local); ok {
+		e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+			Path:       imp.Path,
+			Alias:      name,
+			Line:       line,
+			IsRelative: imp.IsRelative,
+			Exported:   true,
+		})
+		return
+	}
+	if e.reexportImportedBinding(local, name, line, false) || local == name {
+		return
+	}
+	e.out.LocalVars = append(e.out.LocalVars, parser.ParsedLocalVar{
+		ScopeQName: JoinQName(e.scope, "<export>"),
+		Name:       name,
+		InitAlias:  local,
+		Line:       line,
+	})
+}
+
+// recordCJSExportSpread records `...require("./mod")` or `...mod` in an export map
+// as a re-export of every name in that module.
+func (e *jstsExtractor) recordCJSExportSpread(val *gotreesitter.Node, line uint32) bool {
+	if val == nil {
+		return false
+	}
+	var modPath string
+	if isRequireCall(val, e.lang, e.src) {
+		modPath = extractRequirePath(val, e.lang, e.src)
+	} else if val.Type(e.lang) == "identifier" {
+		if imp, ok := e.findCJSModuleImport(strings.TrimSpace(val.Text(e.src))); ok {
+			modPath = imp.Path
+		}
+	}
+	if modPath == "" {
+		return false
+	}
+	e.out.Imports = append(e.out.Imports, parser.ParsedImport{
+		Path:       modPath,
+		Line:       line,
+		IsWildcard: true,
+		IsRelative: isJSRelativePath(modPath),
+		Exported:   true,
+	})
+	return true
+}
+
+// findCJSModuleImport finds the whole-module binding made by `const ident = require(...)`.
+func (e *jstsExtractor) findCJSModuleImport(ident string) (parser.ParsedImport, bool) {
+	for _, imp := range e.out.Imports {
+		if !imp.Exported && !imp.IsWildcard && imp.Alias == ident && len(imp.Names) == 0 {
+			return imp, true
+		}
+	}
+	return parser.ParsedImport{}, false
 }
 
 // tryExtractJSDynamicMethodForEach detects top-level `methods.forEach(function (method) { obj[method] = function (...) { ... }; })`

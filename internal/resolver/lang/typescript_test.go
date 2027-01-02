@@ -1309,3 +1309,137 @@ func TestJSUnionJSDocPrefersSpecificClassOverObjectOrRecord(t *testing.T) {
 	}
 	assertUnresolvedAtLine(t, res, "plain.normalize", 7, graph.CallStatusUnresolved)
 }
+
+func TestJSCommonJSExportMaps(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/utils.js": `function request() {}
+function getImpl() {}
+function hidden() {}
+function get() { hidden(); }
+module.exports = { request, get: getImpl, 'quoted': hidden, inline() {}, arrow: () => 5 };
+`,
+		"lib/named.js": `function impl() {}
+function run() {}
+exports.run = impl;
+module.exports.other = impl;
+`,
+		"app.js": `const { request, get, quoted, inline, arrow } = require('./lib/utils');
+const utils = require('./lib/utils');
+const { run: start, other } = require('./lib/named');
+const named = require('./lib/named');
+function main() {
+  request();
+  get();
+  quoted();
+  inline();
+  arrow();
+  utils.get();
+  utils.inline();
+  start();
+  other();
+  named.run();
+}
+`,
+	})
+	app := results["app.js"]
+	assertResolvedAtLine(t, app, "request", 6, "lib/utils::request")
+	assertResolvedAtLine(t, app, "get", 7, "lib/utils::getImpl")
+	assertResolvedAtLine(t, app, "quoted", 8, "lib/utils::hidden")
+	assertResolvedAtLine(t, app, "inline", 9, "lib/utils::inline")
+	assertResolvedAtLine(t, app, "arrow", 10, "lib/utils::arrow")
+	assertResolvedAtLine(t, app, "utils.get", 11, "lib/utils::getImpl")
+	assertResolvedAtLine(t, app, "utils.inline", 12, "lib/utils::inline")
+	assertResolvedAtLine(t, app, "start", 13, "lib/named::impl")
+	assertResolvedAtLine(t, app, "other", 14, "lib/named::impl")
+	assertResolvedAtLine(t, app, "named.run", 15, "lib/named::impl")
+}
+
+func TestJSCommonJSBarrels(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"lib/utils.js":  "function getImpl() {}\nmodule.exports = { get: getImpl };\n",
+		"lib/named.js":  "function impl() {}\nexports.run = impl;\n",
+		"lib/create.js": "function create() {}\nmodule.exports = create;\n",
+		"lib/more.js":   "exports.extra = function () {};\n",
+		"lib/index.js": `const create = require('./create');
+const more = require('./more');
+const { run: runImpl } = require('./named');
+module.exports = {
+  ...require('./utils'),
+  ...more,
+  create,
+  named: require('./named'),
+  run: require('./named').run,
+  again: runImpl,
+  viaMember: more.extra,
+};
+`,
+		"index.js": "module.exports = require('./lib');\n",
+		"app.js": `const { get, extra, create, run, again, viaMember } = require('./index');
+const lib = require('./index');
+function main() {
+  get();
+  extra();
+  create();
+  run();
+  again();
+  viaMember();
+  lib.get();
+  lib.create();
+  lib.named.run();
+}
+`,
+	})
+	app := results["app.js"]
+	assertResolvedAtLine(t, app, "get", 4, "lib/utils::getImpl")
+	assertResolvedAtLine(t, app, "extra", 5, "lib/more::extra")
+	assertResolvedAtLine(t, app, "create", 6, "lib/create::create")
+	assertResolvedAtLine(t, app, "run", 7, "lib/named::impl")
+	assertResolvedAtLine(t, app, "again", 8, "lib/named::impl")
+	assertResolvedAtLine(t, app, "viaMember", 9, "lib/more::extra")
+	assertResolvedAtLine(t, app, "lib.get", 10, "lib/utils::getImpl")
+	assertResolvedAtLine(t, app, "lib.create", 11, "lib/create::create")
+	assertResolvedAtLine(t, app, "lib.named.run", 12, "lib/named::impl")
+}
+
+func TestJSCommonJSExportsStayUnresolvedWhenUnclear(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"twice.js":   "function a() {}\nfunction b() {}\nexports.pick = a;\nexports.pick = b;\n",
+		"factory.js": "module.exports = function (cfg) { return function () {}; };\n",
+		"made.js":    "exports.made = require('./factory')({});\n",
+		"loop_a.js":  "module.exports = { ...require('./loop_b') };\n",
+		"loop_b.js":  "module.exports = { ...require('./loop_a') };\n",
+		"app.js": `const { pick } = require('./twice');
+const { made } = require('./made');
+const { lost } = require('./loop_a');
+function main() {
+  pick();
+  made();
+  lost();
+}
+`,
+	})
+	assertUnresolvedAtLine(t, results["app.js"], "pick", 5, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["app.js"], "made", 6, graph.CallStatusUnresolved)
+	assertUnresolvedAtLine(t, results["app.js"], "lost", 7, graph.CallStatusUnresolved)
+}
+
+func TestTSMultiHopBarrels(t *testing.T) {
+	_, results := runTSFilesTestHelper(t, t.TempDir(), map[string]string{
+		"src/a/impl.ts":  "export function save() {}\nexport function load() {}\nexport default function main() {}\n",
+		"src/a/index.ts": "export * from './impl';\nexport { save as store } from './impl';\n",
+		"src/b.ts":       "export function load() {}\n",
+		"src/index.ts":   "export * from './a';\nexport { store as persist } from './a';\nexport { load } from './b';\nexport * from './cycle';\n",
+		"src/cycle.ts":   "export * from './index';\n",
+		"src/local.js":   "function inner() {}\nfunction shown() {}\nexport { inner as shown };\n",
+		"src/app.ts":     "import { save, persist, load, missing } from './index';\nimport { shown } from './local';\nimport dflt from './index';\nexport function run() {\n  save();\n  persist();\n  load();\n  missing();\n  shown();\n  dflt();\n}\n",
+	})
+	app := results["src/app.ts"]
+	assertResolvedAtLine(t, app, "save", 5, "src/a/impl::save")
+	assertResolvedAtLine(t, app, "persist", 6, "src/a/impl::save")
+	// An explicit re-export wins over `export *`, wherever it is in the file.
+	assertResolvedAtLine(t, app, "load", 7, "src/b::load")
+	assertUnresolvedAtLine(t, app, "missing", 8, graph.CallStatusUnresolved)
+	assertResolvedAtLine(t, app, "shown", 9, "src/local::inner")
+	// `export *` never passes on a default export.
+	assertUnresolvedAtLine(t, app, "dflt", 10, graph.CallStatusUnresolved)
+}
