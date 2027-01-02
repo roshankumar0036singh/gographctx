@@ -55,7 +55,7 @@ gographctx <command> [flags] [args]
 | `gographctx serve [path] [--http addr]` | Load (or build) the index and start the MCP JSON-RPC server over stdio or Streamable HTTP/SSE (`--http 127.0.0.1:8765`) |
 | `gographctx watch [path] [--http addr]` | Watch filesystem changes incrementally while serving MCP over stdio, HTTP/SSE, or `--no-mcp` headless |
 | `gographctx query <tool> [arguments] --path <repo>` | Execute any of the 13 MCP tools from the CLI (`--format json` or `text`) |
-| `gographctx stats <path> [--audit]` | Read graph stats directly from `.ggctx/index.ggctx`; optionally show resolution diagnostics |
+| `gographctx stats <path> [--lang] [--audit]` | Read graph stats directly from `.ggctx/index.ggctx`; optionally show resolution diagnostics |
 | `gographctx export [path] --out <bundle.ggctx.tar.gz>` | Export the existing index store to a portable bundle |
 | `gographctx import <bundle.ggctx.tar.gz> [path]` | Import a bundle into the target repository's index store |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
@@ -89,6 +89,8 @@ Run the appropriate command in your shell profile to enable completion in new se
 In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>` (mapped to `max_paths` for `trace_path` and `max_lines` for `get_symbol_source`), `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
 
 ### Resolution audit
+
+`gographctx stats <path> --lang [--format json]` shows a table with files, nodes, functions, edges, and resolved, external, ambiguous, and unresolved calls for each language. Edges and calls count toward the language of the calling symbol. JSON output adds a `languages` object.
 
 `gographctx stats <path> --audit [--format json]` reports distinct certain/likely call edges, separate unresolved/ambiguous/external call-site counts, and the ten most frequent unresolved/ambiguous reasons and expressions (excluding external sites, ordered by descending count then pattern). Missing reasons are marked `(no recorded reason)`; expressions fall back to the recorded lookup key if absent. JSON output adds an `audit` object; without `--audit`, stats output is unchanged. The existing index is read without re-indexing.
 

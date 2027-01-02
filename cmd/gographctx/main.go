@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/roshankumar0036singh/gographctx/internal/config"
@@ -649,6 +650,7 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 	registerCommonFlags(fs, &cf, "text")
 	byTier := fs.Bool("by-tier", false, "include edge counts grouped by resolution tier")
 	byLanguage := fs.Bool("by-language", false, "include node counts grouped by language")
+	lang := fs.Bool("lang", false, "show files, functions, edges, and call status for each language")
 	audit := fs.Bool("audit", false, "show unresolved call patterns and call confidence counts")
 	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
 		return 2
@@ -714,6 +716,9 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 		if *byLanguage {
 			payload["by_language"] = repoStats.NodesByLanguage
 		}
+		if *lang {
+			payload["languages"] = g.LanguageBreakdown()
+		}
 		if *audit {
 			payload["audit"] = g.ResolutionAudit()
 		}
@@ -743,6 +748,9 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 			}
 			_, _ = fmt.Fprintf(out, "  Languages: %s\n", strings.Join(parts, ", "))
 		}
+	}
+	if *lang {
+		writeLanguageBreakdown(out, g.LanguageBreakdown())
 	}
 	if *audit {
 		writeResolutionAudit(out, g.ResolutionAudit())
@@ -778,6 +786,27 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func writeLanguageBreakdown(out io.Writer, breakdown map[string]graph.LanguageStats) {
+	_, _ = fmt.Fprintln(out, "\nLanguages")
+	if len(breakdown) == 0 {
+		_, _ = fmt.Fprintln(out, "  (none)")
+		return
+	}
+	languages := make([]string, 0, len(breakdown))
+	for language := range breakdown {
+		languages = append(languages, language)
+	}
+	slices.Sort(languages)
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "  LANGUAGE\tFILES\tNODES\tFUNCTIONS\tEDGES\tRESOLVED\tEXTERNAL\tAMBIGUOUS\tUNRESOLVED")
+	for _, language := range languages {
+		s := breakdown[language]
+		_, _ = fmt.Fprintf(tw, "  %s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", language, s.Files, s.Nodes, s.Functions, s.Edges,
+			s.ResolvedCalls, s.ExternalCalls, s.AmbiguousCalls, s.UnresolvedCalls)
+	}
+	_ = tw.Flush()
 }
 
 func writeResolutionAudit(out io.Writer, audit graph.ResolutionAudit) {
@@ -980,7 +1009,7 @@ Commands:
   serve [path] [--http addr]   Start MCP JSON-RPC server over stdio or HTTP/SSE
   watch [path] [--http addr]   Watch repository changes and serve/update live graph
   query <tool> [args]          Run an MCP tool query against the indexed graph
-  stats <path> [--audit]       Display index statistics without tree-sitter overhead
+  stats <path> [--lang] [--audit]  Display index statistics without tree-sitter overhead
   export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
   import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
   clean [path]                 Remove index artifacts from the store directory
