@@ -71,7 +71,7 @@ func csSymbols(rc *resolver.ResolutionContext) *csIndex {
 			for _, fn := range f.Functions {
 				idx.methods[fn.QName] = append(idx.methods[fn.QName], csMethodInfo{file: f.Path, fn: fn})
 				if len(fn.Params) > 0 && strings.HasPrefix(fn.Params[0].Type, "this ") {
-					key := csName(f.Package, fn.Name)
+					key := csName(idx.namespaceOf(fn.QName), fn.Name)
 					idx.extensions[key] = append(idx.extensions[key], fn)
 				}
 			}
@@ -98,6 +98,18 @@ func csName(ns, name string) string {
 		return name
 	}
 	return ns + "." + name
+}
+
+// namespaceOf returns the namespace declaring the outermost class in qname. A
+// file can hold several namespaces, so the file's package is not enough.
+func (idx *csIndex) namespaceOf(qname string) string {
+	parts := strings.Split(qname, "::")
+	for i := range parts {
+		if idx.classes[strings.Join(parts[:i+1], "::")] {
+			return strings.Join(parts[:i], "::")
+		}
+	}
+	return ""
 }
 
 // stripCSTypeArgs removes balanced <...> generic argument clauses from each
@@ -1151,9 +1163,41 @@ func csMethods(rc *resolver.ResolutionContext, q string, arity int) []graph.Node
 	return out
 }
 
-func (idx *csIndex) extensionsIn(rc *resolver.ResolutionContext, ns, receiver string, call parser.ParsedCall) []graph.Node {
+// visibleExtensions searches the caller's namespace and its parents, nearest
+// first, then what the file's using directives import.
+func (idx *csIndex) visibleExtensions(rc *resolver.ResolutionContext, imports []resolver.ResolvedImport, receiver string, call parser.ParsedCall) []graph.Node {
+	for ns := idx.namespaceOf(call.CallerQName); ; {
+		if out := idx.extensionsIn(rc, ns, "", receiver, call); len(out) > 0 {
+			return out
+		}
+		if ns == "" {
+			break
+		}
+		ns = ns[:max(strings.LastIndexByte(ns, '.'), 0)]
+	}
+	var out []graph.Node
+	for _, u := range imports {
+		if u.Alias != "" {
+			continue
+		}
+		// `using static N.Type` imports that class's extensions, not all of N's.
+		if class := idx.types[u.ImportPath]; class != "" {
+			out = append(out, idx.extensionsIn(rc, idx.namespaceOf(class), class, receiver, call)...)
+		} else {
+			out = append(out, idx.extensionsIn(rc, u.ImportPath, "", receiver, call)...)
+		}
+	}
+	return out
+}
+
+// extensionsIn returns matching extension methods declared in ns, limited to
+// class when it is non-empty.
+func (idx *csIndex) extensionsIn(rc *resolver.ResolutionContext, ns, class, receiver string, call parser.ParsedCall) []graph.Node {
 	var out []graph.Node
 	for _, fn := range idx.extensions[csName(ns, call.CalleeName)] {
+		if class != "" && !strings.HasPrefix(fn.QName, class+"::") {
+			continue
+		}
 		if !csAccepts(fn.Params, int(call.ArgumentCount)+1) {
 			continue
 		}
@@ -1236,14 +1280,7 @@ func (*CSharpResolver) ResolveCalls(ctx context.Context, f *parser.ParsedFile, r
 				tier = resolver.TierReceiverType
 				methodLabel = "C# extension " + receiver
 				argOffset = 1
-				candidates = idx.extensionsIn(rc, f.Package, receiver, call)
-				if len(candidates) == 0 {
-					for _, u := range imports {
-						if !u.IsExternal && u.Alias == "" {
-							candidates = append(candidates, idx.extensionsIn(rc, u.TargetPackage, receiver, call)...)
-						}
-					}
-				}
+				candidates = idx.visibleExtensions(rc, imports, receiver, call)
 			}
 		}
 		slices.SortFunc(candidates, func(a, b graph.Node) int { return strings.Compare(a.UID.String(), b.UID.String()) })
