@@ -1419,6 +1419,20 @@ func resolveTSSymbolOrReexport(rc *resolver.ResolutionContext, targetPkg, target
 		}
 	}
 
+	// What the file exports as sym wins over a private declaration that happens to be
+	// called sym, and over `export *`, whatever their order in the file.
+	pf := lookupTSFileByPathOrPkg(rc, targetPkg, targetFile)
+	if local, aliased, unclear := tsExportAlias(pf, targetPkg, sym); unclear {
+		return graph.Node{}, "", false
+	} else if aliased {
+		if n, hitPkg, ok := resolveTSSymbolOrReexport(rc, targetPkg, targetFile, local, visited, depth+1); ok {
+			return n, hitPkg, true
+		}
+	}
+	if n, hitPkg, ok := resolveTSNamedReexport(rc, pf, sym, visited, depth); ok {
+		return n, hitPkg, true
+	}
+
 	if rc.View != nil && targetPkg != "" {
 		qname := targetPkg + "::" + sym
 		if fn, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); ok {
@@ -1469,7 +1483,6 @@ func resolveTSSymbolOrReexport(rc *resolver.ResolutionContext, targetPkg, target
 	}
 
 	// Follow barrel re-exports in targetFile (`export { a as b } from ...`, `export * from ...`).
-	pf := lookupTSFileByPathOrPkg(rc, targetPkg, targetFile)
 	if pf == nil {
 		return graph.Node{}, "", false
 	}
@@ -1497,40 +1510,94 @@ func resolveTSSymbolOrReexport(rc *resolver.ResolutionContext, targetPkg, target
 		pfDir = ""
 	}
 
+	if sym == "default" && !hasCJSDefault(pf, targetPkg) {
+		// `export *` leaves out the default export. `module.exports = require("./mod")` keeps it.
+		return graph.Node{}, "", false
+	}
 	for _, imp := range pf.Imports {
-		if !imp.Exported {
+		if !imp.Exported || !imp.IsWildcard || imp.Alias != "" {
 			continue
 		}
-		if imp.IsWildcard {
-			if imp.Alias != "" {
-				// `export * as ns from ...` exports a namespace object named imp.Alias, not its members at top level.
-				continue
-			}
-			nextFile, nextPkg, isExt, found := resolveTSImportTargetWithMeta(rc, meta, tsCfg, pfDir, imp.Path)
-			if found && !isExt {
-				if n, hitPkg, ok := resolveTSSymbolOrReexport(rc, nextPkg, nextFile, sym, visited, depth+1); ok {
-					return n, hitPkg, true
-				}
-			}
-			continue
-		}
-		for _, orig := range imp.Names {
-			exportedAs := orig
-			if imp.Alias != "" && len(imp.Names) == 1 {
-				exportedAs = imp.Alias
-			}
-			if exportedAs == sym {
-				nextFile, nextPkg, isExt, found := resolveTSImportTargetWithMeta(rc, meta, tsCfg, pfDir, imp.Path)
-				if found && !isExt {
-					if n, hitPkg, ok := resolveTSSymbolOrReexport(rc, nextPkg, nextFile, orig, visited, depth+1); ok {
-						return n, hitPkg, true
-					}
-				}
+		nextFile, nextPkg, isExt, found := resolveTSImportTargetWithMeta(rc, meta, tsCfg, pfDir, imp.Path)
+		if found && !isExt {
+			if n, hitPkg, ok := resolveTSSymbolOrReexport(rc, nextPkg, nextFile, sym, visited, depth+1); ok {
+				return n, hitPkg, true
 			}
 		}
 	}
 
 	return graph.Node{}, "", false
+}
+
+// resolveTSNamedReexport follows `export { a as sym } from "./mod"` and its CommonJS
+// equivalents. `export *` is left to the caller.
+func resolveTSNamedReexport(rc *resolver.ResolutionContext, pf *parser.ParsedFile, sym string, visited map[string]struct{}, depth int) (graph.Node, string, bool) {
+	if pf == nil {
+		return graph.Node{}, "", false
+	}
+	for _, imp := range pf.Imports {
+		if !imp.Exported || imp.IsWildcard {
+			continue
+		}
+		orig := ""
+		if len(imp.Names) == 0 && imp.Alias == sym {
+			// `exports.sym = require("./mod")` exports whatever ./mod assigns to module.exports.
+			orig = "default"
+		}
+		for _, name := range imp.Names {
+			exportedAs := name
+			if imp.Alias != "" && len(imp.Names) == 1 {
+				exportedAs = imp.Alias
+			}
+			if exportedAs == sym {
+				orig = name
+				break
+			}
+		}
+		if orig == "" {
+			continue
+		}
+		meta := getTSRepoMeta(rc.RepoRoot)
+		pfDir := path.Dir(normalizeTSPath(pf.Path))
+		if pfDir == "." {
+			pfDir = ""
+		}
+		nextFile, nextPkg, isExt, found := resolveTSImportTargetWithMeta(rc, meta, meta.cfg, pfDir, imp.Path)
+		if found && !isExt {
+			if n, hitPkg, ok := resolveTSSymbolOrReexport(rc, nextPkg, nextFile, orig, visited, depth+1); ok {
+				return n, hitPkg, true
+			}
+		}
+	}
+	return graph.Node{}, "", false
+}
+
+// tsExportAlias returns the local name that pf exports as sym under a different name.
+// unclear is set when pf exports several different bindings as sym.
+func tsExportAlias(pf *parser.ParsedFile, targetPkg, sym string) (local string, ok, unclear bool) {
+	if pf == nil {
+		return "", false, false
+	}
+	for _, lv := range pf.LocalVars {
+		if lv.ScopeQName != targetPkg+"::<export>" || lv.Name != sym || lv.InitAlias == "" || lv.InitAlias == sym {
+			continue
+		}
+		if ok && lv.InitAlias != local {
+			return "", false, true
+		}
+		local, ok = lv.InitAlias, true
+	}
+	return local, ok, false
+}
+
+// hasCJSDefault reports whether pf assigns module.exports as a whole.
+func hasCJSDefault(pf *parser.ParsedFile, targetPkg string) bool {
+	for _, lv := range pf.LocalVars {
+		if lv.ScopeQName == targetPkg+"::<export>" && lv.Name == "<cjs-default>" {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveTSDefaultExport(rc *resolver.ResolutionContext, targetPkg, targetFile string) (graph.Node, bool) {
@@ -3060,6 +3127,13 @@ func resolveTSNamespaceExport(rc *resolver.ResolutionContext, targetPkg, targetF
 				if p, f, e, ep, ok2 := resolveTSNamespaceExport(rc, np, nf, sym, visited, depth+1); ok2 {
 					return p, f, e, ep, true
 				}
+			}
+			continue
+		}
+		if len(imp.Names) == 0 && imp.Alias == sym {
+			// `exports.sym = require("./mod")`: sym.member() is a member of ./mod.
+			if nf, np, isNodeMod, found := resolveTSImportTargetWithMeta(rc, meta, tsCfg, pfDir, imp.Path); found && !isNodeMod {
+				return np, nf, false, imp.Path, true
 			}
 			continue
 		}
