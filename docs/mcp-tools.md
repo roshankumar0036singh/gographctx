@@ -50,6 +50,8 @@ Find functions, methods, classes, structs, interfaces, enums, variables, propert
 | `name` | `string` | No | Name or glob pattern (`*`, `?`; plain text matches case-insensitive substring) |
 | `kind` | `string` | No | `Function`, `Class`, `Struct`, `Interface`, `Enum`, `Variable`, `TypeAlias`, `Property` |
 | `file` | `string` | No | Repo-relative file path or glob |
+| `regex` | `string` | No | Go (RE2) regular expression matched against the symbol name; case-sensitive unless prefixed with `(?i)`. An invalid pattern is an error |
+| `directory` | `string` | No | Repo-relative directory; only symbols in files under it |
 | `language` | `string` | No | `go`, `python`, `typescript`, `tsx`, `javascript`, `rust`, `java` |
 | `exported_only` | `boolean` | No | Return only exported/public symbols (default `false`) |
 | `limit` | `integer` | No | Max items `1..200` (default `50`) |
