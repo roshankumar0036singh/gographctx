@@ -9,10 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -107,6 +110,12 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.IgnoreFile) == "" {
 		return fmt.Errorf("%w: ignore_file must not be empty", ErrInvalidConfig)
 	}
+	if strings.ContainsRune(c.DataDir, 0) {
+		return fmt.Errorf("%w: data_dir must not contain a NUL byte", ErrInvalidConfig)
+	}
+	if strings.ContainsRune(c.IgnoreFile, 0) {
+		return fmt.Errorf("%w: ignore_file must not contain a NUL byte", ErrInvalidConfig)
+	}
 	if c.MaxCallChainDepth < 1 {
 		return fmt.Errorf("%w: max_call_chain_depth must be >= 1, got %d", ErrInvalidConfig, c.MaxCallChainDepth)
 	}
@@ -181,21 +190,114 @@ func mergeFileInto(cfg *Config, path string) error {
 		return nil
 	}
 	if trimmed[0] == '{' {
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(cfg); err != nil {
-			return fmt.Errorf("%w: parse JSON config %q: %w", ErrInvalidConfig, path, err)
-		}
-		var trailing any
-		if err := dec.Decode(&trailing); err != io.EOF {
-			if err == nil {
-				return fmt.Errorf("%w: unexpected trailing JSON value in %q", ErrInvalidConfig, path)
-			}
-			return fmt.Errorf("%w: trailing content in %q: %w", ErrInvalidConfig, path, err)
-		}
-		return nil
+		// Count the lines trimmed from the top so errors match the file.
+		lead := len(raw) - len(bytes.TrimLeftFunc(raw, unicode.IsSpace))
+		return mergeJSONInto(cfg, path, trimmed, 1+bytes.Count(raw[:lead], []byte("\n")))
 	}
-	return parseKeyValueConfig(cfg, path, trimmed)
+	return parseKeyValueConfig(cfg, path, raw)
+}
+
+// mergeJSONInto decodes one JSON object into cfg a key at a time, so that every
+// error can name the line and, where known, the field.
+func mergeJSONInto(cfg *Config, path string, data []byte, firstLine int) error {
+	lineAt := func(offset int64) int {
+		offset = min(max(offset, 0), int64(len(data)))
+		return firstLine + bytes.Count(data[:offset], []byte("\n"))
+	}
+	syntaxError := func(err error) error {
+		offset := int64(len(data)) // truncated input carries no offset
+		var syn *json.SyntaxError
+		if errors.As(err, &syn) {
+			offset = syn.Offset - 1
+		}
+		return fmt.Errorf("%w: parse JSON config %s:%d: %w", ErrInvalidConfig, path, lineAt(offset), err)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	var doc json.RawMessage
+	if err := dec.Decode(&doc); err != nil {
+		return syntaxError(err)
+	}
+	rest := bytes.TrimLeftFunc(data[dec.InputOffset():], unicode.IsSpace)
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		line := lineAt(int64(len(data) - len(rest)))
+		if err == nil {
+			return fmt.Errorf("%w: unexpected trailing JSON value at %s:%d", ErrInvalidConfig, path, line)
+		}
+		return fmt.Errorf("%w: trailing content at %s:%d: %w", ErrInvalidConfig, path, line, err)
+	}
+
+	fields := reflect.ValueOf(cfg).Elem()
+	keys := validKeys()
+	obj := json.NewDecoder(bytes.NewReader(doc))
+	if _, err := obj.Token(); err != nil { // opening brace
+		return syntaxError(err)
+	}
+	for obj.More() {
+		tok, err := obj.Token()
+		if err != nil {
+			return syntaxError(err)
+		}
+		key, _ := tok.(string)
+		line := lineAt(obj.InputOffset())
+		var val json.RawMessage
+		if err := obj.Decode(&val); err != nil {
+			return syntaxError(err)
+		}
+		// encoding/json matches keys without regard to case, so do the same.
+		i := slices.IndexFunc(keys, func(k string) bool { return strings.EqualFold(k, key) })
+		if i < 0 {
+			return fmt.Errorf("%w: %s:%d: %w", ErrInvalidConfig, path, line, unknownKeyError(key))
+		}
+		if err := json.Unmarshal(val, fields.Field(i).Addr().Interface()); err != nil {
+			return fmt.Errorf("%w: %s:%d: field %q: %w", ErrInvalidConfig, path, line, keys[i], err)
+		}
+	}
+	return nil
+}
+
+// validKeys lists the config keys from Config's json tags, in field order.
+func validKeys() []string {
+	t := reflect.TypeFor[Config]()
+	keys := make([]string, t.NumField())
+	for i := range keys {
+		keys[i], _, _ = strings.Cut(t.Field(i).Tag.Get("json"), ",")
+	}
+	return keys
+}
+
+// unknownKeyError suggests the closest valid key, or lists them all when none is close.
+func unknownKeyError(key string) error {
+	keys := validKeys()
+	lower := strings.ToLower(key)
+	best := slices.MinFunc(keys, func(a, b string) int {
+		return editDistance(lower, a) - editDistance(lower, b)
+	})
+	if editDistance(lower, best) <= max(len(lower), len(best))/2 {
+		return fmt.Errorf("unknown config key %q, did you mean %q?", key, best)
+	}
+	return fmt.Errorf("unknown config key %q (valid keys: %s)", key, strings.Join(keys, ", "))
+}
+
+// editDistance is the Levenshtein distance between a and b.
+func editDistance(a, b string) int {
+	row := make([]int, len(b)+1)
+	for j := range row {
+		row[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		diag := row[0]
+		row[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			diag, row[j] = row[j], min(row[j]+1, row[j-1]+1, diag+cost)
+		}
+	}
+	return row[len(b)]
 }
 
 func parseKeyValueConfig(cfg *Config, path string, data []byte) error {
@@ -335,7 +437,7 @@ func setConfigKey(cfg *Config, key, val string) error {
 		}
 		cfg.Languages = langs
 	default:
-		return fmt.Errorf("unknown config key %q", key)
+		return unknownKeyError(key)
 	}
 	return nil
 }
