@@ -152,25 +152,28 @@ Uses gitignore-compatible syntax (`#` comments, `!` negation, `/` anchoring, `**
 
 ## IDE & Coding Agent MCP Setup
 
+Every config below starts `gographctx` as a stdio MCP server:
+
+- `gographctx serve <repo>` loads or builds the index and serves MCP from it.
+- `gographctx watch <repo>` serves MCP the same way and re-indexes changed files while you edit.
+
+Before you paste a path:
+
+- **The binary must be on `PATH`.** Run `gographctx version` in a terminal. If that fails, put the absolute path to the binary in `"command"` instead (`C:\\Users\\you\\bin\\gographctx.exe` on Windows).
+- **Cursor and Claude Desktop need an absolute path to the repository.** `${workspaceFolder}` is a VS Code variable.
+- **Windows paths in JSON:** escape each backslash (`C:\\src\\my-repo`) or write forward slashes (`C:/src/my-repo`).
+- **WSL:** in a VS Code WSL Remote window the MCP server starts inside WSL. Use the Linux repository path (`/home/you/my-repo`), not the Windows path.
+
 ### Claude Code
 ```bash
 claude mcp add gographctx -- gographctx serve /path/to/your/repo
 ```
 *(Use `gographctx watch /path/to/your/repo` instead if you want live incremental re-indexing while editing.)*
 
-### Cursor / Windsurf / Claude Desktop / Cline (`mcpServers`)
-```json
-{
-  "mcpServers": {
-    "gographctx": {
-      "command": "gographctx",
-      "args": ["watch", "/absolute/path/to/your/repo"]
-    }
-  }
-}
-```
-
 ### VS Code Copilot MCP (`.vscode/mcp.json`)
+
+Save this file in the repository root. It starts the server from the workspace folder when Copilot Chat (Agent mode) first uses it.
+
 ```json
 {
   "servers": {
@@ -182,3 +185,59 @@ claude mcp add gographctx -- gographctx serve /path/to/your/repo
   }
 }
 ```
+
+`${workspaceFolder}` expands to the repository root in a single-folder workspace. In a multi-root workspace, or when the repository is a subfolder, replace it with an absolute path. If `gographctx` is not on `PATH`, replace `"command"` with the absolute path to the binary.
+
+### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+
+Use `.cursor/mcp.json` in the repository for a project-scoped server, or `~/.cursor/mcp.json` for all projects.
+
+```json
+{
+  "mcpServers": {
+    "gographctx": {
+      "command": "gographctx",
+      "args": ["watch", "/absolute/path/to/your/repo"]
+    }
+  }
+}
+```
+
+Use `"serve"` instead of `"watch"` if you do not want the server to re-index files as you edit. On Windows, escape the backslashes in the path, or use forward slashes:
+
+```json
+{
+  "mcpServers": {
+    "gographctx": {
+      "command": "C:\\Users\\you\\bin\\gographctx.exe",
+      "args": ["watch", "C:\\src\\my-repo"]
+    }
+  }
+}
+```
+
+### Claude Desktop (`claude_desktop_config.json`)
+
+Add the server to:
+
+| Platform | Config file |
+|---|---|
+| macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| Windows | `%APPDATA%\\Claude\\claude_desktop_config.json` |
+
+```json
+{
+  "mcpServers": {
+    "gographctx": {
+      "command": "gographctx",
+      "args": ["watch", "/absolute/path/to/your/repo"]
+    }
+  }
+}
+```
+
+Save the file and restart Claude Desktop. Put the absolute path to the repository in `"args"` (and to the binary in `"command"` if it is not on `PATH`). If you edit files outside GoGraphCtx, `"watch"` keeps the index current; `"serve"` uses the index as it is.
+
+### Windsurf and Cline
+
+Use the same `mcpServers` block as the Cursor example in that editor's MCP settings file.
