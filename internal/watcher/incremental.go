@@ -30,6 +30,8 @@ const (
 	ChangeDeleted  ChangeAction = "deleted"
 )
 
+const maxReverseDepHops = 2
+
 // ChangeSet reports the symbol diffs and blast radius processed during an incremental update.
 type ChangeSet struct {
 	File              string        `json:"file"`
@@ -210,8 +212,10 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 
 	// Snapshot existing symbols for relPath and reverse dependents BEFORE replacing nodes.
 	var oldNodes []graph.Node
+	var oldImportSigs []string
 	e.g.View(func(v *graph.ReadView) {
 		oldNodes = v.GetByFile(relPath)
+		oldImportSigs = fileImportEdgeSigs(v, relPath)
 	})
 
 	diff := diffFileSymbols(oldNodes, newSymFrag.Nodes)
@@ -220,6 +224,9 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 	if isNewFile {
 		action = ChangeAdded
 	}
+
+	oldPF := e.parsedCache[relPath]
+	importsChanged := !isNewFile && oldPF != nil && !importsEqual(oldPF.Imports, newPF.Imports)
 
 	cs := ChangeSet{
 		File:            relPath,
@@ -230,6 +237,7 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 	}
 
 	bodyOnly := !isNewFile &&
+		!importsChanged &&
 		len(diff.addedNames) == 0 &&
 		len(diff.removedNames) == 0 &&
 		len(diff.modifiedNames) == 0
@@ -238,7 +246,7 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 	// Compute blast radius before structural replacement removes stale outgoing/incoming hints.
 	depSet := make(map[string]struct{})
 	if !bodyOnly {
-		for _, dep := range e.depTracker.Dependents(relPath) {
+		for _, dep := range e.depTracker.DependentsWithinHops(relPath, maxReverseDepHops) {
 			depSet[dep] = struct{}{}
 		}
 		if len(diff.addedSimpleNames) > 0 {
@@ -282,6 +290,36 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 		return ChangeSet{}, err
 	}
 
+	// On a cold restart (oldPF == nil), compare resolved EdgeImports signatures
+	// after re-resolving relPath so import-only edits still propagate to 1-to-2-hop dependents.
+	if bodyOnly && oldPF == nil && !isNewFile {
+		var newImportSigs []string
+		e.g.View(func(v *graph.ReadView) {
+			newImportSigs = fileImportEdgeSigs(v, relPath)
+		})
+		if !slices.Equal(oldImportSigs, newImportSigs) {
+			cs.BodyOnly = false
+			extraDeps := e.depTracker.DependentsWithinHops(relPath, maxReverseDepHops)
+			var extraParsed []*parser.ParsedFile
+			for _, depRel := range extraDeps {
+				if depRel == relPath {
+					continue
+				}
+				if dpf, err := e.ensureParsedLocked(ctx, depRel); err == nil {
+					extraParsed = append(extraParsed, dpf)
+					depList = append(depList, depRel)
+				}
+			}
+			if len(extraParsed) > 0 {
+				if err := e.reResolveAndPersistLocked(ctx, extraParsed); err != nil {
+					return ChangeSet{}, err
+				}
+			}
+			slices.SortFunc(depList, cmp.Compare[string])
+			targets = append([]string{relPath}, depList...)
+		}
+	}
+
 	cs.ReResolvedFiles = targets
 	cs.DependentsUpdated = len(depList)
 	cs.Duration = time.Since(start)
@@ -317,7 +355,7 @@ func (e *IncrementalEngine) RemoveFile(ctx context.Context, pathArg string) (Cha
 	})
 	slices.Sort(removedNames)
 
-	deps := e.depTracker.Dependents(relPath)
+	deps := e.depTracker.DependentsWithinHops(relPath, maxReverseDepHops)
 	e.g.RemoveFile(relPath)
 	e.depTracker.RemoveFile(relPath)
 	delete(e.parsedCache, relPath)
@@ -584,4 +622,43 @@ func extractQNameFromDiffKey(key string) string {
 		return key[bar+1 : hash]
 	}
 	return key
+}
+
+func importsEqual(a, b []parser.ParsedImport) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return slices.Equal(canonicalImportKeys(a), canonicalImportKeys(b))
+}
+
+func canonicalImportKeys(imports []parser.ParsedImport) []string {
+	keys := make([]string, len(imports))
+	for i, imp := range imports {
+		names := slices.Clone(imp.Names)
+		slices.Sort(names)
+		keys[i] = fmt.Sprintf("%s|%s|%s|%t|%t|%t|%t",
+			imp.Path, imp.Alias, strings.Join(names, ","),
+			imp.IsWildcard, imp.IsTypeOnly, imp.IsRelative, imp.Exported)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func fileImportEdgeSigs(v *graph.ReadView, relPath string) []string {
+	if v == nil || relPath == "" {
+		return nil
+	}
+	var sigs []string
+	for _, n := range v.GetByFile(relPath) {
+		if n.Kind != graph.KindFile {
+			continue
+		}
+		for _, e := range v.GetOutgoingEdges(n.UID, graph.EdgeImports) {
+			if tgt, ok := v.GetNode(e.Target); ok {
+				sigs = append(sigs, tgt.QName+"|"+e.Label)
+			}
+		}
+	}
+	slices.Sort(sigs)
+	return sigs
 }
