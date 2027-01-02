@@ -752,7 +752,20 @@ func (r *GoResolver) resolveOneCall(
 	// 2. Method or package-qualified call: expr.Method(...)
 	// Tier 1: Call on enclosing method's own receiver (s.validateCommand() or s.EmbeddedMethod())
 	if inFunc && call.ReceiverBinding == "" && callerFn.ReceiverType != "" && isCallerReceiverExpr(call.ReceiverName, callerFn, types) {
-		if target, viaEmbed, ok := r.resolveGoReceiverMethod(ctx, rc, file, fileScope, fileScope, callerFn.ReceiverType, call.CalleeName, localClassByName, impByAlias); ok {
+		if target, viaEmbed, ok, ambiguous := r.resolveGoReceiverMethodStatus(ctx, rc, file, fileScope, fileScope, callerFn.ReceiverType, call.CalleeName, localClassByName, impByAlias); ambiguous {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.ReceiverName + "." + call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey(callerFn.ReceiverType, fileScope, call.CalleeName),
+				Status:      graph.CallStatusAmbiguous,
+				Tier:        resolver.TierUnresolved,
+				Reason:      "ambiguous promoted method on self receiver " + callerFn.ReceiverType,
+			}, true
+		} else if ok {
 			methodDesc := "self receiver: " + callerFn.ReceiverType + "." + call.CalleeName
 			if viaEmbed != "" {
 				methodDesc = "self receiver via embedded " + viaEmbed + ": " + call.CalleeName
@@ -857,7 +870,20 @@ func (r *GoResolver) resolveOneCall(
 				Reason:      reason,
 			}, true
 		}
-		if target, viaEmbed, found := r.resolveGoReceiverMethod(ctx, rc, file, fileScope, targetPkg, targetType, call.CalleeName, localClassByName, impByAlias); found {
+		if target, viaEmbed, found, ambiguous := r.resolveGoReceiverMethodStatus(ctx, rc, file, fileScope, targetPkg, targetType, call.CalleeName, localClassByName, impByAlias); ambiguous {
+			return nil, &resolver.UnresolvedCall{
+				CallerUID:   callerUID,
+				CallerQName: call.CallerQName,
+				File:        file.Path,
+				Line:        call.Line,
+				Column:      uint16(call.Col),
+				CalleeExpr:  call.ReceiverName + "." + call.CalleeName,
+				LookupKey:   resolver.BuildLookupKey(targetType, targetPkg, call.CalleeName),
+				Status:      graph.CallStatusAmbiguous,
+				Tier:        resolver.TierUnresolved,
+				Reason:      "ambiguous promoted method on receiver type " + targetType,
+			}, true
+		} else if found {
 			desc := "receiver type inferred: " + targetType + "." + call.CalleeName
 			if viaEmbed != "" {
 				desc = "receiver type via embedded " + viaEmbed + ": " + call.CalleeName
@@ -1200,7 +1226,18 @@ func isExternalGoPkg(pkg string, impByAlias map[string]resolver.ResolvedImport) 
 	return false
 }
 
-func (r *GoResolver) resolveGoReceiverMethod(
+// resolveGoReceiverMethodStatus looks up methodName on typeName and on the
+// members it promotes through embedded structs, level by level.
+//
+// Go promotion rules applied here:
+//   - a method declared on the receiver type itself wins over any promoted one;
+//   - a promoted method at a shallower embedding depth wins over a deeper one;
+//   - two or more distinct methods promoted at the same shallowest depth are
+//     ambiguous, so no target is returned and ambiguous is true.
+//
+// The same method reached through several embedding paths (a diamond) counts
+// once. Cycles in the embedding graph are guarded by the visited set.
+func (r *GoResolver) resolveGoReceiverMethodStatus(
 	ctx context.Context,
 	rc *resolver.ResolutionContext,
 	file *parser.ParsedFile,
@@ -1210,90 +1247,110 @@ func (r *GoResolver) resolveGoReceiverMethod(
 	methodName string,
 	localClassByName map[string]parser.ParsedClass,
 	impByAlias map[string]resolver.ResolvedImport,
-) (node graph.Node, viaEmbed string, ok bool) {
-	// Breadth-first search over typeName and any embedded Bases.
+) (node graph.Node, viaEmbed string, ok bool, ambiguous bool) {
 	type queueItem struct {
-		pkg  string
-		typ  string
-		via  string
-		step int
+		pkg   string
+		typ   string
+		via   string
+		depth int
 	}
 	visited := make(map[string]struct{})
-	queue := []queueItem{{pkg: pkgScope, typ: typeName}}
+	level := []queueItem{{pkg: pkgScope, typ: typeName}}
 
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-
-		visitKey := cur.pkg + "::" + cur.typ
-		if _, seen := visited[visitKey]; seen {
-			continue
+	for len(level) > 0 {
+		var next []queueItem
+		type hit struct {
+			node graph.Node
+			via  string
 		}
-		visited[visitKey] = struct{}{}
-
-		// 1. Check same-file methods first when same package.
-		if file != nil && (cur.pkg == "" || cur.pkg == fileScope) {
-			if n, found := FindSameFileFuncUID(rc, file, "", methodName, cur.typ); found {
-				return n, cur.via, true
+		var hits []hit
+		seenHit := make(map[graph.UID]struct{})
+		for _, cur := range level {
+			visitKey := cur.pkg + "::" + cur.typ
+			if _, seen := visited[visitKey]; seen {
+				continue
 			}
-		}
+			visited[visitKey] = struct{}{}
 
-		// 2. Check graph View for <pkg>::<typ>::<methodName>.
-		if rc != nil && rc.View != nil && cur.typ != "" {
-			if cur.pkg != "" {
+			var foundNode graph.Node
+			found := false
+			// 1. Check same-file methods first when same package.
+			if file != nil && (cur.pkg == "" || cur.pkg == fileScope) {
+				if n, ok := FindSameFileFuncUID(rc, file, "", methodName, cur.typ); ok {
+					foundNode, found = n, true
+				}
+			}
+			// 2. Check graph View for <pkg>::<typ>::<methodName>.
+			if !found && rc != nil && rc.View != nil && cur.typ != "" && cur.pkg != "" {
 				qname := cur.pkg + "::" + cur.typ + "::" + methodName
-				if n, found, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); found {
-					return n, cur.via, true
+				if n, ok, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qname), false, nil); ok {
+					foundNode, found = n, true
 				}
 			}
-		}
+			if found {
+				if _, dup := seenHit[foundNode.UID]; !dup {
+					seenHit[foundNode.UID] = struct{}{}
+					hits = append(hits, hit{node: foundNode, via: cur.via})
+				}
+				// A type that declares the method does not promote it from
+				// its own embedded fields, so do not descend past it.
+				continue
+			}
 
-		// 3. Embedded type qualifiers are scoped to the declaring file, not the
-		// caller. Resolve them only when that file's imports are available.
-		bases, declarationFile := lookupStructBases(rc, file, cur.pkg, cur.typ, localClassByName)
-		if len(bases) == 0 {
-			continue
-		}
-		baseImports := impByAlias
-		declarationKnown := file != nil && declarationFile == file.Path
-		if !declarationKnown {
-			baseImports = nil
-			if decl := rc.LookupFile(declarationFile); decl != nil {
-				declarationKnown = true
-				if imports, err := r.ResolveImports(ctx, decl, rc); err == nil {
-					baseImports = indexGoImportsByAlias(imports)
+			// 3. Embedded type qualifiers are scoped to the declaring file, not the
+			// caller. Resolve them only when that file's imports are available.
+			bases, declarationFile := lookupStructBases(rc, file, cur.pkg, cur.typ, localClassByName)
+			if len(bases) == 0 {
+				continue
+			}
+			baseImports := impByAlias
+			declarationKnown := file != nil && declarationFile == file.Path
+			if !declarationKnown {
+				baseImports = nil
+				if decl := rc.LookupFile(declarationFile); decl != nil {
+					declarationKnown = true
+					if imports, err := r.ResolveImports(ctx, decl, rc); err == nil {
+						baseImports = indexGoImportsByAlias(imports)
+					}
 				}
 			}
-		}
-		for _, rawBase := range bases {
-			base := resolver.StripTypeDecorations(rawBase)
-			basePkg, baseType := cur.pkg, base
-			if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
-				alias := base[:idx]
-				baseType = base[idx+1:]
-				if imp, ok := baseImports[alias]; ok && !imp.IsExternal && imp.TargetPackage != "" {
-					basePkg = imp.TargetPackage
-				} else if !declarationKnown {
-					// A cold incremental graph may already have a qualified
-					// INHERITS link even when the declaring file is not cached.
-					var found bool
-					basePkg, found = indexedGoBasePackage(rc, cur.pkg, cur.typ, rawBase, baseType)
-					if !found {
+			for _, rawBase := range bases {
+				base := resolver.StripTypeDecorations(rawBase)
+				basePkg, baseType := cur.pkg, base
+				if idx := strings.LastIndexByte(base, '.'); idx >= 0 {
+					alias := base[:idx]
+					baseType = base[idx+1:]
+					if imp, ok := baseImports[alias]; ok && !imp.IsExternal && imp.TargetPackage != "" {
+						basePkg = imp.TargetPackage
+					} else if !declarationKnown {
+						// A cold incremental graph may already have a qualified
+						// INHERITS link even when the declaring file is not cached.
+						var found bool
+						basePkg, found = indexedGoBasePackage(rc, cur.pkg, cur.typ, rawBase, baseType)
+						if !found {
+							continue
+						}
+					} else {
 						continue
 					}
-				} else {
-					continue
 				}
+				via := baseType
+				if cur.via != "" {
+					via = cur.via + "." + baseType
+				}
+				next = append(next, queueItem{pkg: basePkg, typ: baseType, via: via, depth: cur.depth + 1})
 			}
-			via := baseType
-			if cur.via != "" {
-				via = cur.via + "." + baseType
-			}
-			queue = append(queue, queueItem{pkg: basePkg, typ: baseType, via: via, step: cur.step + 1})
 		}
+		if len(hits) == 1 {
+			return hits[0].node, hits[0].via, true, false
+		}
+		if len(hits) > 1 {
+			return graph.Node{}, "", false, true
+		}
+		level = next
 	}
 
-	return graph.Node{}, "", false
+	return graph.Node{}, "", false, false
 }
 
 // resolveGoUniqueImplementerMethod resolves an interface call to a unique concrete
