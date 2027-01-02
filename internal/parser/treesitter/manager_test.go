@@ -178,7 +178,7 @@ public class Greeter {
 }
 
 func TestLanguageAndExtensionDiscovery(t *testing.T) {
-	wantLangs := []string{LangCSharp, LangGo, LangJava, LangJavaScript, LangPython, LangRuby, LangRust, LangTSX, LangTypeScript}
+	wantLangs := []string{LangCSharp, LangElixir, LangGo, LangJava, LangJavaScript, LangPython, LangRuby, LangRust, LangTSX, LangTypeScript}
 	if got := SupportedLanguages(); !slices.Equal(got, wantLangs) {
 		t.Fatalf("SupportedLanguages() = %v, want %v", got, wantLangs)
 	}
@@ -199,6 +199,8 @@ func TestLanguageAndExtensionDiscovery(t *testing.T) {
 		"Greeter.CS":       LangCSharp,
 		"Application.JAVA": LangJava,
 		"lib.rb":           LangRuby,
+		"app.ex":           LangElixir,
+		"mix.exs":          LangElixir,
 	}
 	for path, want := range cases {
 		got, ok := DetectLanguage(path)

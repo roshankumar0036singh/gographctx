@@ -14,6 +14,7 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 	csharpgrammar "github.com/odvcencio/gotreesitter/grammars/c_sharp"
+	elixirgrammar "github.com/odvcencio/gotreesitter/grammars/elixir"
 	golanggrammar "github.com/odvcencio/gotreesitter/grammars/go"
 	javagrammar "github.com/odvcencio/gotreesitter/grammars/java"
 	jsgrammar "github.com/odvcencio/gotreesitter/grammars/javascript"
@@ -36,6 +37,7 @@ const (
 	LangRust       = "rust"
 	LangJava       = "java"
 	LangRuby       = "ruby"
+	LangElixir     = "elixir"
 )
 
 var (
@@ -102,6 +104,11 @@ var builtinSpecs = []languageSpec{
 		name:       LangRuby,
 		extensions: []string{".rb"},
 		load:       rubygrammar.Language,
+	},
+	{
+		name:       LangElixir,
+		extensions: []string{".ex", ".exs"},
+		load:       elixirgrammar.Language,
 	},
 }
 
