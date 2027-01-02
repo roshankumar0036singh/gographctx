@@ -18,6 +18,7 @@ import (
 	golanggrammar "github.com/odvcencio/gotreesitter/grammars/go"
 	javagrammar "github.com/odvcencio/gotreesitter/grammars/java"
 	jsgrammar "github.com/odvcencio/gotreesitter/grammars/javascript"
+	kotlingrammar "github.com/odvcencio/gotreesitter/grammars/kotlin"
 	pythongrammar "github.com/odvcencio/gotreesitter/grammars/python"
 	rubygrammar "github.com/odvcencio/gotreesitter/grammars/ruby"
 	rustgrammar "github.com/odvcencio/gotreesitter/grammars/rust"
@@ -40,6 +41,7 @@ const (
 	LangRuby       = "ruby"
 	LangElixir     = "elixir"
 	LangScala      = "scala"
+	LangKotlin     = "kotlin"
 )
 
 var (
@@ -116,6 +118,11 @@ var builtinSpecs = []languageSpec{
 		name:       LangScala,
 		extensions: []string{".scala", ".sc"},
 		load:       scalagrammar.Language,
+	},
+	{
+		name:       LangKotlin,
+		extensions: []string{".kt", ".kts"},
+		load:       kotlingrammar.Language,
 	},
 }
 

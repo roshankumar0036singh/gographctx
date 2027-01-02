@@ -193,7 +193,7 @@ func LeadingDocComment(targetNode *gotreesitter.Node, source []byte, lang *gotre
 	nextStartRow := targetNode.StartPoint().Row
 	for prev := targetNode.PrevSibling(); prev != nil; prev = prev.PrevSibling() {
 		typ := prev.Type(lang)
-		if typ != "comment" && typ != "line_comment" && typ != "block_comment" {
+		if typ != "comment" && typ != "line_comment" && typ != "block_comment" && typ != "multiline_comment" {
 			break
 		}
 		endRow := prev.EndPoint().Row
