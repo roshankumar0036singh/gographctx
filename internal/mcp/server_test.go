@@ -175,3 +175,185 @@ func TestServerContentLengthFramingAndCancelShutdown(t *testing.T) {
 		t.Fatalf("Serve did not shut down cleanly on context cancel")
 	}
 }
+
+// stdioWireResponse retains raw result and id tokens so that tests can check
+// wire-level response shape and integer IDs without float64 conversion.
+type stdioWireResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *mcp.RPCError   `json:"error"`
+}
+
+func runStdioRequests(t *testing.T, requests ...string) []stdioWireResponse {
+	t.Helper()
+	var out bytes.Buffer
+	srv := mcp.NewServer(mcp.NewHandler(graph.New(), mcp.FormatterConfig{}),
+		strings.NewReader(strings.Join(requests, "\n")+"\n"), &out, io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Serve(ctx); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+
+	var responses []stdioWireResponse
+	scanner := bufio.NewScanner(&out)
+	for scanner.Scan() {
+		var response stdioWireResponse
+		if err := json.Unmarshal(scanner.Bytes(), &response); err != nil {
+			t.Fatalf("invalid JSON-RPC response %q: %v", scanner.Text(), err)
+		}
+		responses = append(responses, response)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("read responses: %v", err)
+	}
+	return responses
+}
+
+func assertStdioEnvelope(t *testing.T, resp stdioWireResponse, id string) {
+	t.Helper()
+	if resp.JSONRPC != "2.0" || string(resp.ID) != id {
+		t.Fatalf("response envelope: jsonrpc=%q id=%s; want 2.0 and %s", resp.JSONRPC, resp.ID, id)
+	}
+}
+
+func assertStdioSuccess(t *testing.T, resp stdioWireResponse, id string) {
+	t.Helper()
+	assertStdioEnvelope(t, resp, id)
+	if resp.Error != nil || len(resp.Result) == 0 {
+		t.Fatalf("expected result without RPC error, got result=%s error=%+v", resp.Result, resp.Error)
+	}
+}
+
+func TestServerStdioProtocolErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		request string
+		id      string
+		code    int
+	}{
+		{"wrong version", `{"jsonrpc":"1.0","id":0,"method":"ping"}`, "0", -32600},
+		{"missing version", `{"id":"version","method":"ping"}`, `"version"`, -32600},
+		{"missing method", `{"jsonrpc":"2.0","id":12}`, "12", -32600},
+		{"blank method", `{"jsonrpc":"2.0","id":"blank","method":"  "}`, `"blank"`, -32600},
+		{"initialize array params", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":[]}`, "1", -32602},
+		{"initialize invalid version type", `{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":2}}`, "2", -32602},
+		{"tools/call missing params", `{"jsonrpc":"2.0","id":3,"method":"tools/call"}`, "3", -32602},
+		{"tools/call null params", `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":null}`, "4", -32602},
+		{"tools/call array params", `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":[]}`, "5", -32602},
+		{"tools/call missing name", `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{}}`, "6", -32602},
+		{"tools/call blank name", `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":" "}}`, "7", -32602},
+		{"tools/call non-string name", `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":9}}`, "8", -32602},
+		{"unknown tool", `{"jsonrpc":"2.0","id":"unknown","method":"tools/call","params":{"name":"not_a_tool"}}`, `"unknown"`, -32602},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A valid request after the bad one proves the server can continue
+			// processing on the same stdio connection.
+			responses := runStdioRequests(t, tt.request,
+				`{"jsonrpc":"2.0","id":"next","method":"ping"}`)
+			if len(responses) != 2 {
+				t.Fatalf("expected error and subsequent ping response, got %+v", responses)
+			}
+			resp := responses[0]
+			assertStdioEnvelope(t, resp, tt.id)
+			if resp.Error == nil || resp.Error.Code != tt.code || resp.Error.Message == "" || len(resp.Result) != 0 {
+				t.Fatalf("expected RPC error %d without result, got error=%+v result=%s", tt.code, resp.Error, resp.Result)
+			}
+			assertStdioSuccess(t, responses[1], `"next"`)
+		})
+	}
+}
+
+func TestServerStdioPreservesRequestIDs(t *testing.T) {
+	ids := []string{"0", "-42", "9007199254740993", `""`, `"request-\"quoted\""`}
+	requests := make([]string, len(ids))
+	for i, id := range ids {
+		requests[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"ping"}`, id)
+	}
+	responses := runStdioRequests(t, requests...)
+	if len(responses) != len(ids) {
+		t.Fatalf("expected %d replies, got %d", len(ids), len(responses))
+	}
+	for i, id := range ids {
+		assertStdioSuccess(t, responses[i], id)
+	}
+}
+
+func TestServerStdioNotificationsStaySilent(t *testing.T) {
+	responses := runStdioRequests(t,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"previous","reason":"cancelled by client"}}`,
+		`{"jsonrpc":"2.0","method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"unknown/notification"}`,
+		`{"jsonrpc":"2.0","id":"after-notifications","method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"tools/call"}`,
+	)
+	if len(responses) != 1 {
+		t.Fatalf("notifications must not emit replies; got %+v", responses)
+	}
+	assertStdioSuccess(t, responses[0], `"after-notifications"`)
+}
+
+func TestServerStdioToolArgumentError(t *testing.T) {
+	// Invalid arguments to a known tool are reported as a tool result with
+	// isError, not an RPC-level error (unlike an invalid tools/call envelope).
+	responses := runStdioRequests(t,
+		`{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"get_callers","arguments":{"symbol":""}}}`)
+	if len(responses) != 1 {
+		t.Fatalf("expected one reply, got %d", len(responses))
+	}
+	assertStdioSuccess(t, responses[0], `"call"`)
+	var result mcp.CallToolResult
+	if err := json.Unmarshal(responses[0].Result, &result); err != nil {
+		t.Fatalf("invalid tool result: %v", err)
+	}
+	if !result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" ||
+		!strings.Contains(result.Content[0].Text, "symbol is required") {
+		t.Fatalf("expected tool argument error, got %+v", result)
+	}
+}
+
+func TestServerStdioCancelNotificationOnlyConnection(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out bytes.Buffer
+	srv := mcp.NewServer(mcp.NewHandler(graph.New(), mcp.FormatterConfig{}), reader, &out, io.Discard)
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+
+	// Keep stdin open after a notification, with no request/response handshake.
+	// This differs from the framed request cancellation case above.
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(writer, `{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n")
+		wrote <- err
+	}()
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.Fatalf("write notification: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("notification write did not complete")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve returned error on cancellation: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not shut down with stdin open")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("notification emitted unexpected stdout: %q", out.String())
+	}
+}
