@@ -165,7 +165,7 @@ Configuration precedence: **Defaults → `<repo>/.ggctxrc` (or `--config`) → `
   "follow_symlinks": false,
   "max_call_chain_depth": 10,
   "max_search_results": 100,
-  "languages": ["go", "python", "typescript", "javascript", "rust", "java", "csharp"]
+  "languages": ["go", "python", "typescript", "javascript", "rust", "java", "csharp", "elixir"]
 }
 ```
 

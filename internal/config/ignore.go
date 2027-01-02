@@ -19,6 +19,10 @@ var DefaultIgnorePatterns = []string{
 	"node_modules/",
 	"vendor/",
 	".bundle/",
+	"_build/",
+	// Skip fetched Elixir dependencies without hiding other languages under deps.
+	"**/deps/**/*.ex",
+	"**/deps/**/*.exs",
 	"__pycache__/",
 	".pytest_cache/",
 	".mypy_cache/",

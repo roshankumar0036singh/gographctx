@@ -1,6 +1,6 @@
 # Supported Languages & Resolution Capabilities
 
-All 6 core languages are parsed via compiled-in **pure-Go `gotreesitter` grammars** (`CGO_ENABLED=0`—zero runtime C/Python dependencies).
+All core languages are parsed via compiled-in **pure-Go `gotreesitter` grammars** (`CGO_ENABLED=0`—zero runtime C/Python dependencies).
 
 | Language | Extensions | Imports & Modules | Receiver Type Inference | Links (`INHERITS` / `IMPLEMENTS` / `DECORATED_BY`) |
 |---|---|---|---|---|
@@ -10,3 +10,4 @@ All 6 core languages are parsed via compiled-in **pure-Go `gotreesitter` grammar
 | **JavaScript / JSX** | `.js`, `.jsx`, `.mjs`, `.cjs` | Relative ESM/CommonJS `require` + `package.json` `exports` / `main` | Class constructors, `new`, return inference | `extends` (`INHERITS`), `@decorator` (`DECORATED_BY`) |
 | **Rust** | `.rs` | `Cargo.toml` crate name + workspace members, `crate::`, `super::`, `self::`, `mod.rs` / `use ...::{...}` | Let bindings with type annotations, `::new()` constructors, `Result<T, E>` / `Option<T>` unwrapping, `impl Trait for Struct` | `impl Trait for Struct` (`IMPLEMENTS`), supertraits (`INHERITS`) |
 | **Java** | `.java` | Standard package roots (`src/main/java`, etc.), single/wildcard imports, static imports, inner classes | Declared local variable types, `new`, static factory chains, arity overload filtering | `extends` (`INHERITS`), `implements` (`IMPLEMENTS`), `@Annotation` (`DECORATED_BY`) |
+| **Elixir** | `.ex`, `.exs` | `alias` (including `{...}` groups and `as:`), `import` (including `only:`), nested module aliases, arity matching with `\\` defaults; functions injected by `use` are not expanded | None (module calls are explicit; variable receivers stay unresolved) | `use` of a repository module (`INHERITS`), `defimpl` (`IMPLEMENTS`) |
