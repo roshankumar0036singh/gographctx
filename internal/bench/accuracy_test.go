@@ -129,3 +129,166 @@ func TestSCIPDecodeAndAccuracyEvaluation(t *testing.T) {
 		t.Fatalf("expected 1.00 oracle recall on covered edges, got %.3f (%+v)", rep.Recall, rep)
 	}
 }
+
+// TestRubyOracleMiniFixtures is an embedded, offline stand-in for the Faraday and
+// Sinatra oracle runs: one hand-written truth set per Ruby idiom.
+func TestRubyOracleMiniFixtures(t *testing.T) {
+	edge := func(callerFile, caller, calleeFile, callee string) CallEdgeTruth {
+		return CallEdgeTruth{CallerFile: callerFile, CallerName: caller, CalleeFile: calleeFile, CalleeName: callee}
+	}
+	cases := []struct {
+		name  string
+		files map[string]string
+		truth []CallEdgeTruth
+	}{
+		{
+			name: "attr_accessors",
+			files: map[string]string{"lib/options.rb": `class Options
+  attr_reader :timeout
+  attr_accessor :proxy
+  attr_writer :adapter
+
+  def describe
+    self.timeout
+    self.proxy
+    self.adapter = :net_http
+  end
+end
+`},
+			truth: []CallEdgeTruth{
+				edge("lib/options.rb", "describe", "lib/options.rb", "timeout"),
+				edge("lib/options.rb", "describe", "lib/options.rb", "proxy"),
+				edge("lib/options.rb", "describe", "lib/options.rb", "adapter="),
+			},
+		},
+		{
+			name: "super",
+			files: map[string]string{
+				"lib/middleware.rb": `class Middleware
+  def initialize(app)
+    @app = app
+  end
+
+  def call(env)
+    env
+  end
+end
+`,
+				"lib/logger.rb": `require_relative "middleware"
+
+class Logger < Middleware
+  def initialize(app, io)
+    super(app)
+    @io = io
+  end
+
+  def call(env)
+    super
+  end
+end
+`,
+			},
+			truth: []CallEdgeTruth{
+				edge("lib/logger.rb", "initialize", "lib/middleware.rb", "initialize"),
+				edge("lib/logger.rb", "call", "lib/middleware.rb", "call"),
+			},
+		},
+		{
+			name: "reopened_class",
+			files: map[string]string{
+				"lib/base.rb": `class Base
+  def route
+    compile
+  end
+end
+`,
+				"lib/base_ext.rb": `require_relative "base"
+
+class Base
+  def compile
+    1
+  end
+end
+`,
+			},
+			truth: []CallEdgeTruth{edge("lib/base.rb", "route", "lib/base_ext.rb", "compile")},
+		},
+		{
+			name: "setters",
+			files: map[string]string{"lib/response.rb": `class Response
+  def status=(value)
+    @status = value
+  end
+
+  def finish
+    self.status = 200
+  end
+end
+`},
+			truth: []CallEdgeTruth{edge("lib/response.rb", "finish", "lib/response.rb", "status=")},
+		},
+		{
+			name: "self_class",
+			files: map[string]string{"lib/request.rb": `class Request
+  def self.default_options
+    {}
+  end
+
+  def options
+    self.class.default_options
+  end
+end
+`},
+			truth: []CallEdgeTruth{edge("lib/request.rb", "options", "lib/request.rb", "default_options")},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRecallFixtureFiles(t, dir, tc.files)
+			assertRecallAccuracy(t, "ruby-"+tc.name, dir, tc.truth, 1.00, 1.00)
+		})
+	}
+}
+
+func TestF1AndFilePairMetrics(t *testing.T) {
+	dir := t.TempDir()
+	writeRecallFixtureFiles(t, dir, map[string]string{
+		"lib/a.rb": `require_relative "b"
+
+class A
+  def run
+    B.new.first
+    B.new.second
+  end
+end
+`,
+		"lib/b.rb": `class B
+  def first
+  end
+
+  def second
+  end
+end
+`,
+	})
+	res, err := pipeline.IndexRepository(context.Background(), dir, config.DefaultConfig(), pipeline.IndexOptions{Force: true})
+	if err != nil {
+		t.Fatalf("IndexRepository: %v", err)
+	}
+	// One real edge, plus one into a file that nothing calls.
+	rep := EvaluateGraphAccuracy("ruby-pairs", res.Graph, []CallEdgeTruth{
+		{CallerFile: "./lib/a.rb", CallerName: "run", CalleeFile: "lib/b.rb", CalleeName: "first"},
+		{CallerFile: "lib/a.rb", CallerName: "run", CalleeFile: "lib/missing.rb", CalleeName: "gone"},
+	})
+	want := FilePairAccuracy{Truth: 2, Predicted: 1, Matched: 1, Precision: 1, Recall: 0.5}
+	if rep.FilePairs != want {
+		t.Fatalf("file pairs = %+v, want %+v", rep.FilePairs, want)
+	}
+	if got := f1Score(rep.PrecisionCertain, rep.Recall); rep.F1 != got || rep.F1 <= 0 {
+		t.Fatalf("F1 = %v, want %v", rep.F1, got)
+	}
+	if f1Score(0, 0) != 0 {
+		t.Fatalf("f1Score(0, 0) must be 0")
+	}
+}
