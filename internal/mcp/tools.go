@@ -224,7 +224,7 @@ func AllToolDefinitions() []ToolDefinition {
 		{
 			Name:        "file_outline",
 			Title:       "File Symbol Outline",
-			Description: "Return the structured symbol outline of a single indexed source file, ordered by source line (symbols) and alphabetically (imports). Suppresses unexported symbols when include_private=false while preserving module and imports; returns found=false if unindexed and truncates symbols under token budget (truncated=true). Use to map one file's structure; use find_symbol to locate symbols across files or repo_overview for repo-wide stats.",
+			Description: "Return the structured symbol outline of a single indexed source file, ordered by source line (symbols) and alphabetically (imports), plus a hierarchy that nests methods, fields and inner types under their enclosing type. Suppresses unexported symbols when include_private=false while preserving module and imports; returns found=false if unindexed and truncates symbols under token budget (truncated=true). Use to map one file's structure; use find_symbol to locate symbols across files or repo_overview for repo-wide stats.",
 			Annotations: readOnlyAnnotations("File Symbol Outline"),
 			InputSchema: map[string]any{
 				"type":                 "object",
@@ -240,9 +240,14 @@ func AllToolDefinitions() []ToolDefinition {
 						"default":     true,
 						"description": "Include unexported/private symbols (default true).",
 					},
+					"include_hierarchy": map[string]any{
+						"type":        "boolean",
+						"default":     true,
+						"description": "Include the nested hierarchy (default true). Set false to leave the whole token budget to symbols.",
+					},
 				},
 			},
-			OutputSchema: envelopeOutputSchema("Object with found, file, language, module, imports array, and symbols array ordered by start_line."),
+			OutputSchema: envelopeOutputSchema("Object with found, file, language, module, imports array, symbols array ordered by start_line, and hierarchy array of the same symbols (name, kind, start_line, receiver, children)."),
 		},
 		{
 			Name:        "search_code",

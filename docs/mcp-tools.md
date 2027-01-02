@@ -96,6 +96,22 @@ Return a structured outline (module, imports, classes/structs/interfaces/fields,
 |---|---|---|---|
 | `file` | `string` | **Yes** | Repository-relative file path |
 | `include_private` | `boolean` | No | Include unexported/private symbols (default `true`) |
+| `include_hierarchy` | `boolean` | No | Include `hierarchy` next to the flat `symbols` (default `true`) |
+
+`symbols` is a flat list with all details. `hierarchy` holds the same symbols as a compact tree: methods, fields and inner types sit under their enclosing type, and local functions under their function.
+
+```json
+"hierarchy": [
+  {"name": "Store", "kind": "Struct", "start_line": 5, "children": [
+    {"name": "ID", "kind": "Property", "start_line": 6},
+    {"name": "Save", "kind": "Function", "start_line": 14}
+  ]},
+  {"name": "Close", "kind": "Function", "start_line": 20, "receiver": "Pool"}
+]
+```
+
+- `receiver` appears when the owning type isn't the parent in the tree: it is declared in another file, hidden by `include_private: false`, or cut by the token budget.
+- Both parts share the token budget and are cut at the same symbol. For a large file, `include_hierarchy: false` leaves more room for `symbols`.
 
 ---
 

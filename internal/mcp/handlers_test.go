@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -293,5 +294,120 @@ func TestHandlerGetHierarchyAndTracePath(t *testing.T) {
 	}
 	if !strings.Contains(string(refIfaceRaw), `"pkg::PGStore"`) || !strings.Contains(string(refIfaceRaw), `"IMPLEMENTS"`) {
 		t.Fatalf("unexpected find_references(Saver, hierarchy) output: %s", refIfaceRaw)
+	}
+}
+
+type outlineData struct {
+	Symbols   []mcp.SymbolSummary `json:"symbols"`
+	Hierarchy []*mcp.OutlineNode  `json:"hierarchy"`
+}
+
+func callFileOutline(t *testing.T, budget int, argsJSON string) (mcp.FormattedResponse, outlineData, string) {
+	t.Helper()
+	g := graph.New()
+	const file = "pkg/store.go"
+	for _, n := range []graph.Node{
+		{Kind: graph.KindFile, Name: file, QName: file},
+		{Kind: graph.KindFunction, Name: "Open", QName: "pkg::Store::Open", Receiver: "Store", StartLine: 3, EndLine: 4, Exported: true},
+		{Kind: graph.KindStruct, Name: "Store", QName: "pkg::Store", StartLine: 6, EndLine: 9, Exported: true},
+		{Kind: graph.KindProperty, Name: "ID", QName: "pkg::Store::ID", Receiver: "Store", StartLine: 7, EndLine: 7, Exported: true},
+		{Kind: graph.KindProperty, Name: "mu", QName: "pkg::Store::mu", Receiver: "Store", StartLine: 8, EndLine: 8},
+		{Kind: graph.KindStruct, Name: "cache", QName: "pkg::cache", StartLine: 11, EndLine: 12},
+		{Kind: graph.KindFunction, Name: "Get", QName: "pkg::cache::Get", Receiver: "cache", StartLine: 14, EndLine: 15, Exported: true},
+		{Kind: graph.KindFunction, Name: "Close", QName: "pkg::Pool::Close", Receiver: "Pool", StartLine: 17, EndLine: 18, Exported: true},
+		{Kind: graph.KindFunction, Name: "New", QName: "pkg::New", StartLine: 20, EndLine: 21, Exported: true},
+	} {
+		n.File, n.Language = file, "go"
+		if _, err := g.AddNode(n); err != nil {
+			t.Fatalf("AddNode(%s): %v", n.QName, err)
+		}
+	}
+	h := mcp.NewHandler(g, mcp.FormatterConfig{DefaultTokenBudget: budget, FixedTimestamp: "2026-11-28T00:00:00Z"})
+	raw, err := h.HandleCall(context.Background(), "file_outline", json.RawMessage(argsJSON))
+	if err != nil {
+		t.Fatalf("file_outline(%s): %v", argsJSON, err)
+	}
+	var data outlineData
+	env := mcp.FormattedResponse{Data: &data}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, raw)
+	}
+	return env, data, string(raw)
+}
+
+// outlineString writes a tree as "Store(ID mu) Close<Pool>".
+func outlineString(nodes []*mcp.OutlineNode) string {
+	parts := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		s := n.Name
+		if n.Receiver != "" {
+			s += "<" + n.Receiver + ">"
+		}
+		if len(n.Children) > 0 {
+			s += "(" + outlineString(n.Children) + ")"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, " ")
+}
+
+func TestFileOutlineHierarchy(t *testing.T) {
+	const big = 100000
+	tests := []struct{ name, args, want string }{
+		{"nests members in line order", `{"file":"pkg/store.go"}`, "Store(Open ID mu) cache(Get) Close<Pool> New"},
+		{"private parent is hidden", `{"file":"pkg/store.go","include_private":false}`, "Store(Open ID) Get<cache> Close<Pool> New"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, data, raw := callFileOutline(t, big, tt.args)
+			if got := outlineString(data.Hierarchy); got != tt.want {
+				t.Fatalf("got  %s\nwant %s\n%s", got, tt.want, raw)
+			}
+		})
+	}
+
+	t.Run("flat symbols do not change", func(t *testing.T) {
+		with, withData, _ := callFileOutline(t, big, `{"file":"pkg/store.go"}`)
+		without, withoutData, raw := callFileOutline(t, big, `{"file":"pkg/store.go","include_hierarchy":false}`)
+		if strings.Contains(raw, `"hierarchy"`) {
+			t.Fatalf("include_hierarchy=false still returned a hierarchy: %s", raw)
+		}
+		if with.Returned != 8 || with.Total != 8 || without.Returned != 8 || without.Total != 8 {
+			t.Fatalf("counts changed: with %d/%d, without %d/%d", with.Returned, with.Total, without.Returned, without.Total)
+		}
+		if !reflect.DeepEqual(withData.Symbols, withoutData.Symbols) {
+			t.Fatalf("symbols differ:\n%+v\n%+v", withData.Symbols, withoutData.Symbols)
+		}
+	})
+}
+
+func TestFileOutlineHierarchyTokenBudget(t *testing.T) {
+	full, _, _ := callFileOutline(t, 100000, `{"file":"pkg/store.go"}`)
+	var count func([]*mcp.OutlineNode) int
+	count = func(nodes []*mcp.OutlineNode) int {
+		total := len(nodes)
+		for _, n := range nodes {
+			total += count(n.Children)
+		}
+		return total
+	}
+	cutParent := false
+	for budget := 150; budget <= full.Metadata.EstimatedTokens; budget++ {
+		env, data, raw := callFileOutline(t, budget, `{"file":"pkg/store.go"}`)
+		if env.Returned > 0 && env.Metadata.EstimatedTokens > budget {
+			t.Fatalf("budget %d exceeded: %s", budget, raw)
+		}
+		if n := count(data.Hierarchy); n != env.Returned || len(data.Symbols) != env.Returned {
+			t.Fatalf("budget %d: %d in hierarchy, %d symbols, returned %d", budget, n, len(data.Symbols), env.Returned)
+		}
+		if env.Returned == 1 {
+			cutParent = true
+			if got := outlineString(data.Hierarchy); got != "Open<Store>" {
+				t.Fatalf("method whose type was cut: got %s", got)
+			}
+		}
+	}
+	if !cutParent {
+		t.Fatal("no budget cut the list after the first symbol")
 	}
 }

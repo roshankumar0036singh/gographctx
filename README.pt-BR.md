@@ -105,7 +105,7 @@ Veja [docs/benchmarks.md](docs/benchmarks.md) para a comparação detalhada cont
 | `get_callers` | Chamadores diretos, com confiança e locais de chamada | `symbol`, `file`, `include_likely`, `limit` |
 | `get_callees` | Chamadas diretas realizadas pelo símbolo | `symbol`, `file`, `include_likely`, `limit` |
 | `get_impact` | Impacto transitivo sobre dependentes | `symbol`, `file`, `max_depth`, `limit` |
-| `file_outline` | Estrutura de símbolos e importações de um arquivo | `file`, `include_private` |
+| `file_outline` | Estrutura de símbolos e importações de um arquivo | `file`, `include_private`, `include_hierarchy` |
 | `search_code` | Busca com múltiplos filtros e complexidade ciclomática | `name_pattern`, `qname_pattern`, `kinds`, `min_complexity`, `max_complexity` |
 | `repo_overview` | Métricas, linguagens e cobertura de resolução | `include_top_complex`, `limit` |
 | `get_hierarchy` | Hierarquia de tipos, interfaces e métodos | `symbol`, `file`, `direction`, `max_depth`, `limit` |
