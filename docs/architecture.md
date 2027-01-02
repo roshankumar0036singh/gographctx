@@ -51,7 +51,8 @@ Unlike heuristic indexers that emit alphabetical guesses or substring matches as
 ## Storage Engine (Snapshot + WAL)
 
 - **Compact binary format (`.ggctx/index.ggctx`):** Interned string table, uvarint node/edge encoding, optional zstd frame compression, atomic temp-file write + rename.
-- **Write-Ahead Log (`.ggctx/wal.log`):** Appends CRC32C-checksummed file replacement/deletion records on incremental edits; auto-compacts when exceeding `wal_compact_threshold_bytes` (default 4 MiB) and cleanly tolerates trailing partial WAL frames on crash recovery.
+- **Write-Ahead Log (`.ggctx/index.wal`):** Appends CRC32C-checksummed file replacement/deletion records on incremental edits; auto-compacts when exceeding `wal_compact_threshold_bytes` (default 4 MiB) and cleanly tolerates trailing partial WAL frames on crash recovery.
+- **Crash-safe compaction:** Before renaming the new snapshot into place, compaction appends a checkpoint frame holding its checksum to the WAL. If the process stops before the WAL is reset, replay skips the frames that snapshot already contains.
 
 ---
 

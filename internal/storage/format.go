@@ -35,6 +35,9 @@ const (
 	// WAL operation tags.
 	WALOpReplaceFile uint8 = 1
 	WALOpRemoveFile  uint8 = 2
+	// WALOpCheckpoint carries the checksum of a snapshot that already holds every
+	// frame before it. Compact writes it ahead of the snapshot rename.
+	WALOpCheckpoint uint8 = 3
 )
 
 var (

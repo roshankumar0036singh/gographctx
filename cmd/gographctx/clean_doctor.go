@@ -137,11 +137,14 @@ func isProtectedCleanPath(absRoot, storeDir string) (bool, string) {
 	return false, ""
 }
 
-func parseRepoCommandFlags(name string, args []string, errOut io.Writer) (commonFlags, string, string, int) {
+func parseRepoCommandFlags(name string, args []string, errOut io.Writer, extra ...func(*flag.FlagSet)) (commonFlags, string, string, int) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	registerCommonFlags(fs, &cf, "text")
+	for _, register := range extra {
+		register(fs)
+	}
 	reordered := reorderFlagsBeforeArgs(args, map[string]bool{
 		"config":  true,
 		"workers": true,
@@ -177,7 +180,10 @@ func parseRepoCommandFlags(name string, args []string, errOut io.Writer) (common
 }
 
 func runClean(args []string, out io.Writer, errOut io.Writer) int {
-	cf, normFmt, absRoot, code := parseRepoCommandFlags("clean", args, errOut)
+	var compact bool
+	cf, normFmt, absRoot, code := parseRepoCommandFlags("clean", args, errOut, func(fs *flag.FlagSet) {
+		fs.BoolVar(&compact, "compact", false, "fold the WAL into the snapshot instead of removing the index")
+	})
 	if code != 0 {
 		return code
 	}
@@ -195,6 +201,9 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 	}
 
 	storeDir := resolveStoreDir(absRoot, cfg)
+	if compact {
+		return runCheckpoint(storeDir, cfg, normFmt, cf.quiet, out, errOut)
+	}
 	report := cleanReport{
 		StoreDir:     storeDir,
 		RemovedFiles: []string{},
@@ -251,6 +260,61 @@ func runClean(args []string, out io.Writer, errOut io.Writer) int {
 	report.RemovedDir = true
 
 	return writeCleanReport(out, normFmt, cf.quiet, report)
+}
+
+type checkpointReport struct {
+	StoreDir       string `json:"store_dir"`
+	FramesFolded   int    `json:"wal_frames_folded"`
+	WALBytesBefore int64  `json:"wal_bytes_before"`
+	WALBytesAfter  int64  `json:"wal_bytes_after"`
+}
+
+// runCheckpoint loads the snapshot and WAL and rewrites them as a single snapshot.
+// It takes no lock, so no `watch` process may be writing to the same store.
+func runCheckpoint(storeDir string, cfg config.Config, format string, quiet bool, out, errOut io.Writer) int {
+	snapPath := filepath.Join(storeDir, storage.SnapshotFileName)
+	if _, err := os.Stat(snapPath); err != nil {
+		_, _ = fmt.Fprintf(errOut, "no index to compact at %s: %v\n", snapPath, err)
+		return 1
+	}
+	report := checkpointReport{StoreDir: storeDir}
+	walPath := filepath.Join(storeDir, storage.WALFileName)
+	if info, err := os.Stat(walPath); err == nil {
+		report.WALBytesBefore = info.Size()
+	}
+
+	store, g, stats, err := storage.LoadStore(
+		storeDir,
+		storage.WriteOptions{Compress: cfg.CompressSnapshots, Sync: cfg.SyncWrites},
+		storage.WALOptions{Sync: cfg.SyncWrites, CompactThresholdBytes: cfg.WALCompactThresholdBytes},
+		storage.LoadOptions{AllowTrailingPartialWAL: true},
+	)
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "load index failed: %v\n", err)
+		return 1
+	}
+	_, err = store.Compact(g)
+	if closeErr := store.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(errOut, "compact failed: %v\n", err)
+		return 1
+	}
+	report.FramesFolded = stats.WALFramesApplied
+	if info, err := os.Stat(walPath); err == nil {
+		report.WALBytesAfter = info.Size()
+	}
+
+	if format == "json" {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+	} else if !quiet {
+		_, _ = fmt.Fprintf(out, "Compacted %s: folded %d WAL frames (%d -> %d bytes)\n",
+			storeDir, report.FramesFolded, report.WALBytesBefore, report.WALBytesAfter)
+	}
+	return 0
 }
 
 func writeCleanReport(out io.Writer, format string, quiet bool, report cleanReport) int {

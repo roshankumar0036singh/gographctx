@@ -92,6 +92,8 @@ func NewIncrementalEngine(ctx context.Context, repoRoot string, cfg config.Confi
 	walOpts := storage.WALOptions{Sync: cfg.SyncWrites, CompactThresholdBytes: cfg.WALCompactThresholdBytes}
 	store, loadedG, _, err := storage.LoadStore(res.StoreDir, snapOpts, walOpts, storage.LoadOptions{
 		AllowTrailingPartialWAL: true,
+		// An earlier session may have left the WAL over the threshold.
+		CompactAfterReplay: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("load incremental store: %w", err)

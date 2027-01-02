@@ -242,6 +242,8 @@ func decodeSnapshotFromReader(r recordReader, nodeCount, edgeCount, siteCount ui
 // ReplayWAL streams CRC-32C-verified WAL frames sequentially onto g.
 // When allowTrailingPartial is true, torn/zeroed trailing incomplete frames stop replay
 // cleanly and set result.TruncatedTail = true; otherwise ErrCorruptWAL is returned.
+// Frames ahead of a checkpoint that names the snapshot next to the WAL are already
+// in that snapshot (an interrupted compaction) and are not applied again.
 func ReplayWAL(path string, g *graph.Graph, allowTrailingPartial bool) (WALReplayResult, error) {
 	if strings.TrimSpace(path) == "" {
 		return WALReplayResult{}, fmt.Errorf("%w: empty WAL path", ErrInvalidFormat)
@@ -282,6 +284,7 @@ func ReplayWAL(path string, g *graph.Graph, allowTrailingPartial bool) (WALRepla
 		LastValidOffset: WALHeaderSize,
 	}
 	scratch := make([]byte, 0, 4096)
+	applyFrom := checkpointEnd(path)
 
 	for {
 		var lenBuf [4]byte
@@ -339,17 +342,72 @@ func ReplayWAL(path string, g *graph.Graph, allowTrailingPartial bool) (WALRepla
 			return res, fmt.Errorf("%w: CRC mismatch at offset %d (got %#x, want %#x)", ErrCorruptWAL, res.LastValidOffset, gotCRC, wantCRC)
 		}
 
-		if err := applyWALFrame(body, g); err != nil {
-			return res, err
+		frameBytes := int64(4) + int64(need)
+		apply := res.LastValidOffset >= applyFrom && body[0] != WALOpCheckpoint
+		if apply || body[0] == WALOpCheckpoint {
+			if err := applyWALFrame(body, g); err != nil {
+				return res, err
+			}
 		}
 
-		frameBytes := int64(4) + int64(need)
 		res.LastValidOffset += frameBytes
 		res.BytesReplayed += frameBytes
-		res.FramesApplied++
+		if apply {
+			res.FramesApplied++
+		}
 	}
 
 	return res, nil
+}
+
+// checkpointEnd returns the WAL offset just past the last checkpoint frame naming
+// the snapshot that sits beside walPath, or 0 when there is none. It stops quietly
+// at anything unreadable; the replay loop is what reports damage.
+func checkpointEnd(walPath string) int64 {
+	snap, err := os.Open(filepath.Join(filepath.Dir(walPath), SnapshotFileName))
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = snap.Close() }()
+	var hdrBuf [SnapshotHeaderSize]byte
+	if _, err := io.ReadFull(snap, hdrBuf[:]); err != nil {
+		return 0
+	}
+	hdr, err := UnmarshalSnapshotHeader(hdrBuf[:])
+	if err != nil {
+		return 0
+	}
+	want := checkpointBody(hdr.Checksum)
+
+	f, err := os.Open(walPath)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = f.Close() }()
+
+	var end int64
+	offset := int64(WALHeaderSize)
+	frame := make([]byte, 4+len(want)+4) // length, body, CRC
+	for {
+		if _, err := f.ReadAt(frame[:4], offset); err != nil {
+			return end
+		}
+		frameLen := int64(binary.LittleEndian.Uint32(frame[:4]))
+		if frameLen == 0 {
+			return end
+		}
+		next := offset + 4 + frameLen + 4
+		if frameLen == int64(len(want)) {
+			if _, err := f.ReadAt(frame, offset); err != nil {
+				return end
+			}
+			body := frame[4 : 4+len(want)]
+			if bytes.Equal(body, want) && binary.LittleEndian.Uint32(frame[4+len(want):]) == crc32.Checksum(body, crc32cTable) {
+				end = next
+			}
+		}
+		offset = next
+	}
 }
 
 // LoadStore coordinates startup recovery for a Store directory:
@@ -432,6 +490,11 @@ func applyWALFrame(body []byte, g *graph.Graph) error {
 		return fmt.Errorf("%w: %w", ErrCorruptWAL, err)
 	}
 	switch op {
+	case WALOpCheckpoint:
+		if len(body) != 1+sha256.Size {
+			return fmt.Errorf("%w: checkpoint frame is %d bytes", ErrCorruptWAL, len(body))
+		}
+		return nil
 	case WALOpRemoveFile:
 		file, err := r.readString()
 		if err != nil {
