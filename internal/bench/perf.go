@@ -30,6 +30,8 @@ type SLATargets struct {
 	MaxMCPQueryP95Ms       float64 `json:"max_mcp_query_p95_ms"`
 	MaxCLIStartupMs        float64 `json:"max_cli_startup_ms"`
 	MaxBinarySizeMB        float64 `json:"max_binary_size_mb"`
+	MaxFlaskSnapshotKB     float64 `json:"max_flask_snapshot_kb"`
+	MaxGo1kSnapshotKB      float64 `json:"max_go1k_snapshot_kb"`
 }
 
 // DefaultSLATargets returns the targets documented in CONTEXT.md Phase 30.
@@ -44,6 +46,8 @@ func DefaultSLATargets() SLATargets {
 		MaxMCPQueryP95Ms:       10,
 		MaxCLIStartupMs:        50,
 		MaxBinarySizeMB:        30,
+		MaxFlaskSnapshotKB:     48,
+		MaxGo1kSnapshotKB:      450,
 	}
 }
 
@@ -58,6 +62,11 @@ type RepoIndexMetric struct {
 	CallSites     int     `json:"call_sites"`
 	StrongTierPct float64 `json:"strong_tier_pct"`
 	SnapshotBytes int64   `json:"snapshot_bytes"`
+}
+
+// SnapshotKB returns the on-disk size of .ggctx/index.ggctx in KiB.
+func (m RepoIndexMetric) SnapshotKB() float64 {
+	return float64(m.SnapshotBytes) / 1024
 }
 
 // LatencySummary summarizes median/p95/p99 latencies in milliseconds.
@@ -95,6 +104,12 @@ func CheckSLAs(res PerfSuiteResult, targets SLATargets) []string {
 	}
 	if res.Go1k.PeakRSSMB > targets.MaxGo1kRSSMB {
 		breaches = append(breaches, fmt.Sprintf("Go-1k peak RSS %.2fMB > %.2fMB", res.Go1k.PeakRSSMB, targets.MaxGo1kRSSMB))
+	}
+	if kb := res.Flask.SnapshotKB(); kb > targets.MaxFlaskSnapshotKB {
+		breaches = append(breaches, fmt.Sprintf("Flask snapshot %.1fKB > %.1fKB", kb, targets.MaxFlaskSnapshotKB))
+	}
+	if kb := res.Go1k.SnapshotKB(); kb > targets.MaxGo1kSnapshotKB {
+		breaches = append(breaches, fmt.Sprintf("Go-1k snapshot %.1fKB > %.1fKB", kb, targets.MaxGo1kSnapshotKB))
 	}
 	if res.IncrementalBody.P50Ms > targets.MaxIncrementalBodyMs {
 		breaches = append(breaches, fmt.Sprintf("Incremental body p50 %.2fms > %.2fms", res.IncrementalBody.P50Ms, targets.MaxIncrementalBodyMs))

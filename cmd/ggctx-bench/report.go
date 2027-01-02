@@ -42,8 +42,10 @@ func CompareBaseline(cur, prev FullBenchReport, maxRegressionRatio float64) ([]R
 	}{
 		{"flask_index_ms", prev.Performance.Flask.DurationMs, cur.Performance.Flask.DurationMs},
 		{"flask_rss_mb", prev.Performance.Flask.PeakRSSMB, cur.Performance.Flask.PeakRSSMB},
+		{"flask_snapshot_kb", prev.Performance.Flask.SnapshotKB(), cur.Performance.Flask.SnapshotKB()},
 		{"go_1k_index_ms", prev.Performance.Go1k.DurationMs, cur.Performance.Go1k.DurationMs},
 		{"go_1k_rss_mb", prev.Performance.Go1k.PeakRSSMB, cur.Performance.Go1k.PeakRSSMB},
+		{"go_1k_snapshot_kb", prev.Performance.Go1k.SnapshotKB(), cur.Performance.Go1k.SnapshotKB()},
 		{"incremental_body_p50_ms", prev.Performance.IncrementalBody.P50Ms, cur.Performance.IncrementalBody.P50Ms},
 		{"incremental_export_p50_ms", prev.Performance.IncrementalExport.P50Ms, cur.Performance.IncrementalExport.P50Ms},
 		{"mcp_query_p95_ms", prev.Performance.MCPQueries.P95Ms, cur.Performance.MCPQueries.P95Ms},
@@ -86,8 +88,10 @@ func RenderMarkdownReport(rep FullBenchReport) string {
 	sb.WriteString("|--------|----------|--------|--------|\n")
 	writeSLARow(&sb, "Flask index (83 .py files)", fmt.Sprintf("%.2f ms", rep.Performance.Flask.DurationMs), fmt.Sprintf("< %.0f ms", rep.Targets.MaxFlaskIndexMs), rep.Performance.Flask.DurationMs <= rep.Targets.MaxFlaskIndexMs)
 	writeSLARow(&sb, "Flask peak RSS", fmt.Sprintf("%.2f MB", rep.Performance.Flask.PeakRSSMB), fmt.Sprintf("< %.0f MB", rep.Targets.MaxFlaskRSSMB), rep.Performance.Flask.PeakRSSMB <= rep.Targets.MaxFlaskRSSMB)
+	writeSLARow(&sb, "Flask snapshot size", fmt.Sprintf("%.1f KB", rep.Performance.Flask.SnapshotKB()), fmt.Sprintf("< %.0f KB", rep.Targets.MaxFlaskSnapshotKB), rep.Performance.Flask.SnapshotKB() <= rep.Targets.MaxFlaskSnapshotKB)
 	writeSLARow(&sb, "Go-1k index (1000 .go files)", fmt.Sprintf("%.2f ms", rep.Performance.Go1k.DurationMs), fmt.Sprintf("< %.0f ms", rep.Targets.MaxGo1kIndexMs), rep.Performance.Go1k.DurationMs <= rep.Targets.MaxGo1kIndexMs)
 	writeSLARow(&sb, "Go-1k peak RSS", fmt.Sprintf("%.2f MB", rep.Performance.Go1k.PeakRSSMB), fmt.Sprintf("< %.0f MB", rep.Targets.MaxGo1kRSSMB), rep.Performance.Go1k.PeakRSSMB <= rep.Targets.MaxGo1kRSSMB)
+	writeSLARow(&sb, "Go-1k snapshot size", fmt.Sprintf("%.1f KB", rep.Performance.Go1k.SnapshotKB()), fmt.Sprintf("< %.0f KB", rep.Targets.MaxGo1kSnapshotKB), rep.Performance.Go1k.SnapshotKB() <= rep.Targets.MaxGo1kSnapshotKB)
 	writeSLARow(&sb, "Incremental body edit (p50)", fmt.Sprintf("%.2f ms", rep.Performance.IncrementalBody.P50Ms), fmt.Sprintf("< %.0f ms", rep.Targets.MaxIncrementalBodyMs), rep.Performance.IncrementalBody.P50Ms <= rep.Targets.MaxIncrementalBodyMs)
 	writeSLARow(&sb, "Incremental export edit (p50)", fmt.Sprintf("%.2f ms", rep.Performance.IncrementalExport.P50Ms), fmt.Sprintf("< %.0f ms", rep.Targets.MaxIncrementalExportMs), rep.Performance.IncrementalExport.P50Ms <= rep.Targets.MaxIncrementalExportMs)
 	writeSLARow(&sb, "MCP tool query (p95)", fmt.Sprintf("%.2f ms", rep.Performance.MCPQueries.P95Ms), fmt.Sprintf("< %.0f ms", rep.Targets.MaxMCPQueryP95Ms), rep.Performance.MCPQueries.P95Ms <= rep.Targets.MaxMCPQueryP95Ms)

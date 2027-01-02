@@ -166,6 +166,8 @@ Measured via [`cmd/ggctx-bench`](../cmd/ggctx-bench/main.go) on `linux/amd64` (`
 | CLI cold startup (`version`) | **3.21 ms** | 17.38 ms | `< 50 ms` |
 | Static binary size (`CGO_ENABLED=0`, 8 languages) | **21.92 MB** | 21.10 MB (`v0.4.0`: 23.0 MB) | `< 30 MB` |
 
+Snapshot size (`.ggctx/index.ggctx`) is also gated: Flask-83 must stay under 48 KB and Go-1000 under 450 KB.
+
 ### Multi-Tool Comparison (`flask-synth` CI Corpus)
 
 | Tool | Category | Index Time (Linux CI) | Peak RSS | Query p95 | Call Graph | Impact BFS | Confidence Tiers | External DB / Runtime |
