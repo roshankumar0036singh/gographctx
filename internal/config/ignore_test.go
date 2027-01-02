@@ -3,7 +3,11 @@ package config
 import (
 	"errors"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 )
 
@@ -307,4 +311,173 @@ func TestLoadRepoIgnoreMatcherLayeringAndErrors(t *testing.T) {
 	if err != nil || same != m {
 		t.Fatalf("ChildFromFile missing file = (%v, %v)", same, err)
 	}
+}
+
+// TestNestedIgnoreNegationMatrix layers per-directory ignore files the way the
+// discovery walk does. Each expectation is also checked against git when present.
+func TestNestedIgnoreNegationMatrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		files   map[string]string // directory ("" for root) -> .gitignore content
+		ignored []string
+		kept    []string
+	}{
+		{
+			"child re-includes a file the root excludes",
+			map[string]string{"": "*.log", "pkg": "!keep.log"},
+			[]string{"a.log", "pkg/a.log", "other/keep.log"},
+			[]string{"pkg/keep.log", "pkg/sub/keep.log"},
+		},
+		{
+			"child excludes a file the root re-includes",
+			map[string]string{"": "*.log\n!keep.log", "pkg": "keep.log"},
+			[]string{"pkg/keep.log", "pkg/sub/keep.log"},
+			[]string{"keep.log", "other/keep.log"},
+		},
+		{
+			"deepest file wins over three levels",
+			map[string]string{"": "*.gen", "a": "!*.gen", "a/b": "*.gen"},
+			[]string{"x.gen", "a/b/x.gen", "a/b/c/x.gen"},
+			[]string{"a/x.gen", "a/c/x.gen"},
+		},
+		{
+			"child cannot re-include below an excluded directory",
+			map[string]string{"": "out/", "out": "!keep.go"},
+			[]string{"out/keep.go"},
+			[]string{"main.go"},
+		},
+		{
+			"child re-includes a directory the root excludes",
+			map[string]string{"": "gen/", "pkg": "!gen/"},
+			[]string{"gen/a.go", "other/gen/a.go"},
+			[]string{"pkg/gen/a.go", "pkg/sub/gen/a.go"},
+		},
+		{
+			"leading slash anchors to the child directory",
+			map[string]string{"pkg": "/local.go"},
+			[]string{"pkg/local.go"},
+			[]string{"local.go", "pkg/sub/local.go"},
+		},
+		{
+			"middle slash anchors to the child directory",
+			map[string]string{"pkg": "sub/*.go\n!sub/keep.go"},
+			[]string{"pkg/sub/a.go"},
+			[]string{"pkg/sub/keep.go", "sub/a.go", "pkg/x/sub/a.go"},
+		},
+		{
+			"leading globstar stays inside the child directory",
+			map[string]string{"pkg": "**/tmp/\n!**/keep/tmp/"},
+			[]string{"pkg/tmp/a", "pkg/x/tmp/a"},
+			[]string{"tmp/a", "pkg/keep/tmp/a"},
+		},
+		{
+			"child negation after a root trailing globstar",
+			map[string]string{"": "dist/**", "dist": "!types.d.ts"},
+			[]string{"dist/a.js", "dist/sub/a.js", "dist/sub/types.d.ts"},
+			[]string{"dist/types.d.ts"},
+		},
+		{
+			"directory-only negation restores traversal but not files",
+			map[string]string{"": "data/**", "data": "!*/"},
+			[]string{"data/a.csv", "data/sub/a.csv"},
+			[]string{"main.go"},
+		},
+		{
+			"allowlist in a child directory",
+			map[string]string{"web": "*\n!*/\n!*.ts\n!.gitignore"},
+			[]string{"web/a.js", "web/src/a.js"},
+			[]string{"a.js", "web/a.ts", "web/src/a.ts"},
+		},
+		{
+			"sibling rules do not leak",
+			map[string]string{"a": "*.txt", "ab": "!*.txt\n*.md"},
+			[]string{"a/x.txt", "ab/x.md"},
+			[]string{"ab/x.txt", "a/x.md", "x.txt", "x.md"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			write := func(rel, content string) {
+				full := filepath.Join(root, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dirs := make([]string, 0, len(tc.files))
+			for dir, content := range tc.files {
+				dirs = append(dirs, dir)
+				write(path.Join(dir, ".gitignore"), content+"\n")
+			}
+			sort.Strings(dirs) // parents before children
+
+			m := &IgnoreMatcher{}
+			for _, dir := range dirs {
+				next, err := m.ChildFromFile(dir, filepath.Join(root, filepath.FromSlash(dir), ".gitignore"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				m = next
+			}
+			for _, p := range tc.ignored {
+				write(p, "")
+				if !m.ShouldIgnorePath(p, false) {
+					t.Errorf("ShouldIgnorePath(%q) = false, want true", p)
+				}
+			}
+			for _, p := range tc.kept {
+				write(p, "")
+				if m.ShouldIgnorePath(p, false) {
+					t.Errorf("ShouldIgnorePath(%q) = true, want false", p)
+				}
+			}
+
+			t.Run("git", func(t *testing.T) {
+				listed := gitUntracked(t, root)
+				for _, p := range tc.ignored {
+					if listed[p] {
+						t.Errorf("git does not ignore %q", p)
+					}
+				}
+				for _, p := range tc.kept {
+					if !listed[p] {
+						t.Errorf("git ignores %q", p)
+					}
+				}
+			})
+		})
+	}
+}
+
+// gitUntracked returns the files git would add in a fresh repository at root,
+// without the user's or system's git configuration.
+func gitUntracked(t *testing.T, root string) map[string]bool {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	run := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", root, "-c", "core.excludesFile=" + os.DevNull}, args...)...)
+		cmd.Env = []string{"GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "GIT_") {
+				cmd.Env = append(cmd.Env, kv)
+			}
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return string(out)
+	}
+	run("init", "-q")
+	listed := map[string]bool{}
+	for _, p := range strings.Split(run("ls-files", "--others", "--exclude-standard", "-z"), "\x00") {
+		listed[p] = true
+	}
+	return listed
 }
