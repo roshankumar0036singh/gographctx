@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -41,6 +42,77 @@ def process(text: str) -> str:
 		}
 	}
 	return root
+}
+
+// compareWithForcedIndex uses a separate store so the oracle cannot read the
+// incremental engine's snapshot or WAL. Compare graph content, not just counts.
+func compareWithForcedIndex(t *testing.T, root string, cfg config.Config, incremental *graph.Graph) {
+	t.Helper()
+	full, err := pipeline.IndexRepository(context.Background(), root, cfg, pipeline.IndexOptions{
+		Force: true, StoreDir: filepath.Join(t.TempDir(), "full-index"),
+	})
+	if err != nil {
+		t.Fatalf("forced full index failed: %v", err)
+	}
+	if len(full.Errors) != 0 {
+		t.Fatalf("forced full index errors: %v", full.Errors)
+	}
+	if got, want := incremental.AllNodes(), full.Graph.AllNodes(); !reflect.DeepEqual(got, want) {
+		t.Errorf("nodes differ from forced full index\nincremental: %+v\nfull: %+v", got, want)
+	}
+	if got, want := incremental.AllEdges(), full.Graph.AllEdges(); !reflect.DeepEqual(got, want) {
+		t.Errorf("edges differ from forced full index\nincremental: %+v\nfull: %+v", got, want)
+	}
+	if got, want := incremental.GetCallSites(), full.Graph.GetCallSites(); !reflect.DeepEqual(got, want) {
+		t.Errorf("call sites differ from forced full index\nincremental: %+v\nfull: %+v", got, want)
+	}
+}
+
+func TestIncrementalMatchesForcedIndexAfterEditsRenamesAndDeletes(t *testing.T) {
+	root := createIncrementalRepoFixture(t)
+	cfg := config.DefaultConfig()
+	cfg.Workers = 2
+	eng, err := watcher.NewIncrementalEngine(context.Background(), root, cfg, pipeline.IndexOptions{})
+	if err != nil {
+		t.Fatalf("NewIncrementalEngine failed: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	compareWithForcedIndex(t, root, cfg, eng.Graph())
+
+	// Editing an export changes resolution in its importing file.
+	if err := os.WriteFile(filepath.Join(root, "pkg", "helpers.py"), []byte(`def clean(raw: str) -> str:
+    return raw.strip()
+
+def emit_metric(val: str) -> str:
+    return val
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.UpdateFile(context.Background(), "pkg/helpers.py"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("edit", func(t *testing.T) { compareWithForcedIndex(t, root, cfg, eng.Graph()) })
+
+	// A rename is represented by removing the old path and adding the new path.
+	if err := os.Rename(filepath.Join(root, "pkg", "standalone.py"), filepath.Join(root, "pkg", "renamed.py")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RemoveFile(context.Background(), "pkg/standalone.py"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.UpdateFile(context.Background(), "pkg/renamed.py"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("rename", func(t *testing.T) { compareWithForcedIndex(t, root, cfg, eng.Graph()) })
+
+	if err := os.Remove(filepath.Join(root, "pkg", "helpers.py")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.RemoveFile(context.Background(), "pkg/helpers.py"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("delete", func(t *testing.T) { compareWithForcedIndex(t, root, cfg, eng.Graph()) })
 }
 
 func TestIncrementalEngineBodyExportAndDeleteUpdates(t *testing.T) {
