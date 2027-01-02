@@ -215,7 +215,7 @@ Full JSON schemas and envelope examples are documented in [docs/mcp-tools.md](do
 - **[MCP Tools Reference](docs/mcp-tools.md)** - Complete schemas, confidence summaries, and token-budget truncation behavior
 - **[CLI, Configuration & IDE Setup](docs/cli-and-config.md)** - `index`, `serve`, `watch`, `query`, `stats`, `.ggctxrc`, `.ggctxignore`, `GGCTX_*` env vars, and editor configs
 - **[Architecture & Storage](docs/architecture.md)** - In-memory `Graph`/`ReadView`, compact `.ggctx` binary snapshots, CRC32C WAL, 8-tier resolver, and `fsnotify` watcher
-- **[Language Support Matrix](docs/languages.md)** - Go, Python, TypeScript/TSX, JavaScript/JSX, Rust, Java, C#, Ruby, and Elixir AST + resolution capabilities
+- **[Language Support Matrix](docs/languages.md)** - Go, Python, TypeScript/TSX, JavaScript/JSX, Rust, Java, C#, Ruby, Elixir, and Dart AST + resolution capabilities
 - **[Benchmarks & SCIP Validation](docs/benchmarks.md)** - Reproducible `v0.4.0` real-repo benchmarks across 8 languages and multi-tool comparison suite
 - **[Contributing Guide](CONTRIBUTING.md)** · **[Security Policy](SECURITY.md)** · **[Code of Conduct](CODE_OF_CONDUCT.md)** · **[MIT License](LICENSE)**
 

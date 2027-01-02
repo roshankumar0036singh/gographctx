@@ -63,6 +63,7 @@ var defaultExtToLang = map[string]string{
 	".rb":   "ruby",
 	".ex":   "elixir",
 	".exs":  "elixir",
+	".dart": "dart",
 }
 
 // DetectLanguage resolves the canonical parser language for filePath using reg

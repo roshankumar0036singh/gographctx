@@ -14,6 +14,7 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 	csharpgrammar "github.com/odvcencio/gotreesitter/grammars/c_sharp"
+	dartgrammar "github.com/odvcencio/gotreesitter/grammars/dart"
 	elixirgrammar "github.com/odvcencio/gotreesitter/grammars/elixir"
 	golanggrammar "github.com/odvcencio/gotreesitter/grammars/go"
 	javagrammar "github.com/odvcencio/gotreesitter/grammars/java"
@@ -40,6 +41,7 @@ const (
 	LangRuby       = "ruby"
 	LangElixir     = "elixir"
 	LangScala      = "scala"
+	LangDart       = "dart"
 )
 
 var (
@@ -116,6 +118,11 @@ var builtinSpecs = []languageSpec{
 		name:       LangScala,
 		extensions: []string{".scala", ".sc"},
 		load:       scalagrammar.Language,
+	},
+	{
+		name:       LangDart,
+		extensions: []string{".dart"},
+		load:       dartgrammar.Language,
 	},
 }
 
