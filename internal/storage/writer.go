@@ -46,6 +46,12 @@ type SnapshotStats struct {
 // WriteSnapshot atomically serializes the graph to path using write-to-temp,
 // optional fsync, and os.Rename. Output is deterministic for equal graphs.
 func WriteSnapshot(path string, g *graph.Graph, opts WriteOptions) (SnapshotStats, error) {
+	return writeSnapshot(path, g, opts, nil)
+}
+
+// writeSnapshot is WriteSnapshot with a hook that runs once the checksum is known
+// and before anything is written. A hook error aborts the write.
+func writeSnapshot(path string, g *graph.Graph, opts WriteOptions, beforeWrite func([32]byte) error) (SnapshotStats, error) {
 	if strings.TrimSpace(path) == "" {
 		return SnapshotStats{}, fmt.Errorf("%w: empty snapshot path", ErrInvalidFormat)
 	}
@@ -94,6 +100,11 @@ func WriteSnapshot(path string, g *graph.Graph, opts WriteOptions) (SnapshotStat
 	}
 	hdrBytes := header.MarshalBinary()
 
+	if beforeWrite != nil {
+		if err := beforeWrite(sum); err != nil {
+			return SnapshotStats{}, err
+		}
+	}
 	if err := atomicWriteFile(path, hdrBytes[:], payload, opts.Sync); err != nil {
 		return SnapshotStats{}, err
 	}
@@ -358,6 +369,10 @@ func (w *WALWriter) AppendRemoveFile(file string) (int, error) {
 	return w.appendRawFrame(body.buf.Bytes())
 }
 
+func checkpointBody(snapshotSum [32]byte) []byte {
+	return append([]byte{WALOpCheckpoint}, snapshotSum[:]...)
+}
+
 func (w *WALWriter) appendRawFrame(body []byte) (int, error) {
 	// Frame layout: [FrameLen uint32][Body...][CRC32C uint32]
 	frameLen := uint32(len(body))
@@ -428,6 +443,9 @@ type Store struct {
 	walOpts  WALOptions
 	wal      *WALWriter
 	closed   bool
+
+	// compactHook lets tests stop Compact between its two file swaps.
+	compactHook func() error
 }
 
 // OpenStore opens or creates a Snapshot+WAL storage directory.
@@ -503,6 +521,10 @@ func (s *Store) NeedsCompaction() bool {
 
 // Compact atomically writes a fresh base snapshot from g, then atomically resets the WAL
 // to an empty header so subsequent restarts avoid replaying compacted history.
+//
+// The two swaps cannot be made atomic together, so a checkpoint frame naming the new
+// snapshot is appended to the WAL first. If the process stops before the reset,
+// ReplayWAL skips the frames the snapshot already holds.
 func (s *Store) Compact(g *graph.Graph) (SnapshotStats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -510,9 +532,22 @@ func (s *Store) Compact(g *graph.Graph) (SnapshotStats, error) {
 		return SnapshotStats{}, ErrClosed
 	}
 
-	stats, err := WriteSnapshot(s.snapPath, g, s.snapOpts)
+	stats, err := writeSnapshot(s.snapPath, g, s.snapOpts, func(sum [32]byte) error {
+		if s.wal == nil || s.wal.Size() <= WALHeaderSize {
+			return nil // nothing to replay, so nothing to mark
+		}
+		if _, err := s.wal.appendRawFrame(checkpointBody(sum)); err != nil {
+			return fmt.Errorf("mark WAL checkpoint: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return SnapshotStats{}, err
+	}
+	if s.compactHook != nil {
+		if err := s.compactHook(); err != nil {
+			return SnapshotStats{}, err
+		}
 	}
 
 	if s.wal != nil {

@@ -981,3 +981,42 @@ func Start(w pkg.Worker) { w.Run() }
 		t.Fatalf("strict query should retain only the concrete caller: %+v", strict)
 	}
 }
+
+func TestRunCleanCompact(t *testing.T) {
+	ctx := context.Background()
+	repo := createCLIFixtureRepo(t)
+	var out, errOut strings.Builder
+	if code := run(ctx, []string{"clean", repo, "--compact"}, nil, &out, &errOut); code != 1 {
+		t.Fatalf("compact without an index returned %d", code)
+	}
+	if code := run(ctx, []string{"index", repo}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("index failed (%d): %s", code, errOut.String())
+	}
+	storeDir := filepath.Join(repo, ".ggctx")
+	wal, err := storage.OpenWAL(filepath.Join(storeDir, storage.WALFileName), storage.WALOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wal.AppendRemoveFile("missing.go"); err != nil {
+		t.Fatal(err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run(ctx, []string{"clean", repo, "--compact", "--format", "json"}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("compact failed (%d): %s", code, errOut.String())
+	}
+	var report checkpointReport
+	if err := json.Unmarshal([]byte(out.String()), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.FramesFolded != 1 || report.WALBytesAfter != storage.WALHeaderSize || report.WALBytesBefore <= report.WALBytesAfter {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if _, err := os.Stat(filepath.Join(storeDir, storage.SnapshotFileName)); err != nil {
+		t.Fatalf("snapshot missing after compaction: %v", err)
+	}
+}

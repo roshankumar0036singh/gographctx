@@ -27,7 +27,7 @@ var completionCommandTable = []completionCommand{
 	{"stats", withCommonFlags("--audit", "--by-language", "--by-tier", "--lang")},
 	{"export", withCommonFlags("--out")},
 	{"import", commonCompletionFlags},
-	{"clean", commonCompletionFlags},
+	{"clean", withCommonFlags("--compact")},
 	{"doctor", commonCompletionFlags},
 	{"version", []string{"--format"}},
 	{"completion", []string{"--help", "-h"}},

@@ -58,6 +58,7 @@ gographctx <command> [flags] [args]
 | `gographctx stats <path> [--lang] [--audit]` | Read graph stats directly from `.ggctx/index.ggctx`; optionally show resolution diagnostics |
 | `gographctx export [path] --out <bundle.ggctx.tar.gz>` | Export the existing index store to a portable bundle |
 | `gographctx import <bundle.ggctx.tar.gz> [path]` | Import a bundle into the target repository's index store |
+| `gographctx clean [path] [--compact]` | Remove the index store; with `--compact`, keep it and fold the WAL into the snapshot |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
 | `gographctx completion <shell>` | Generate shell tab-completion scripts |
 
@@ -88,6 +89,16 @@ Run the appropriate command in your shell profile to enable completion in new se
 
 ### Query Flags
 In addition to common flags below, `gographctx query` supports `--path <repo>` (default `.`), `--symbol <name|qname>`, `--file <relpath>`, `--target <path|package>` (`get_dependencies`), `--limit <n>` (mapped to `max_paths` for `trace_path` and `max_lines` for `get_symbol_source`), `--depth <n>` (`get_impact`, `get_hierarchy`, or `trace_path`), and `--args '<json>'`. `--from <symbol>` and `--to <symbol>` provide the `trace_path` endpoints. Positional shortcuts also accept `find_dead_code <file-pattern>`, `get_dependencies <target>`, and `trace_path <from-symbol> <to-symbol>`.
+
+### WAL compaction
+
+`watch` appends each change to `.ggctx/index.wal` and folds it into `index.ggctx` once it reaches `wal_compact_threshold_bytes` (default 4 MiB), both while running and when it starts. To compact on demand:
+
+```bash
+gographctx clean ./your-repo --compact [--format json]
+```
+
+Stop any `watch` process on the same repository first; the store has no cross-process lock. If a compaction is interrupted, the next load recovers from the WAL. A binary older than this feature cannot read a WAL left that way; run `gographctx index --force` with it.
 
 ### Resolution audit
 
