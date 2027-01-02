@@ -1,10 +1,10 @@
 # GoGraphCtx MCP Tools Reference
 
-GoGraphCtx implements the **Model Context Protocol (MCP)** over stdio (`initialize`, `ping`, `tools/list`, `tools/call`) with both **newline-delimited JSON** and **`Content-Length`** framing. Rather than exposing raw graph queries or bloating LLM context with 30–50 overlapping tools, GoGraphCtx exposes **13 focused, read-only tools** with token budgets (`default: 4000`) and confidence metadata.
+GoGraphCtx implements the **Model Context Protocol (MCP)** over stdio (`initialize`, `ping`, `tools/list`, `tools/call`) with both **newline-delimited JSON** and **`Content-Length`** framing. Rather than exposing raw graph queries or bloating LLM context with 30–50 overlapping tools, GoGraphCtx exposes **14 focused, read-only tools** with token budgets (`default: 4000`) and confidence metadata.
 
 ---
 
-## Envelope Format (Returned by All 13 Tools)
+## Envelope Format (Returned by All 14 Tools)
 
 Every `tools/call` response wraps the tool result in a deterministic JSON envelope:
 
@@ -270,6 +270,29 @@ Example arguments:
   "symbol": "pkg::Service::Handle",
   "context_lines": 3,
   "max_lines": 80
+}
+```
+
+---
+
+## 14. `get_unresolved_sites`
+
+List call sites that have no resolved edge, so you know which calls to verify with grep. The response has `sites` in source order and `reasons`, the counts per status and reason over all matches (largest 10 groups).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `file` | `string` | No | Repository-relative path (exact match); omit for the whole repository |
+| `status` | `string` | No | `unresolved`, `ambiguous`, `external` or `all` (default: unresolved and ambiguous) |
+| `limit` | `integer` | No | Maximum sites `1..200` (default `50`) |
+
+Dynamic calls are recorded as `unresolved`, with the cause in `reason` where the resolver gives one.
+
+Example arguments:
+
+```json
+{
+  "file": "app/services/billing.rb",
+  "limit": 20
 }
 ```
 

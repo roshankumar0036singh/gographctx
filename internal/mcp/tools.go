@@ -592,5 +592,34 @@ func AllToolDefinitions() []ToolDefinition {
 			},
 			OutputSchema: envelopeOutputSchema("Object with found, symbol, file, start_line, end_line, source text, and numbered lines array."),
 		},
+		{
+			Name:        "get_unresolved_sites",
+			Title:       "List Unresolved Call Sites",
+			Description: "List call sites that have no resolved edge, with caller, line, callee expression, status and reason, plus counts grouped by reason. Defaults to unresolved and ambiguous sites; set status to external or all to see calls into code outside the index. Returns found=false if file is not indexed. Use to learn which dynamic or ambiguous calls to verify with grep; use get_callers for resolved callers of one symbol.",
+			Annotations: readOnlyAnnotations("List Unresolved Call Sites"),
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"properties": map[string]any{
+					"file": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path (exact match). Omit to list the whole repository.",
+					},
+					"status": map[string]any{
+						"type":        "string",
+						"enum":        []string{"unresolved", "ambiguous", "external", "all"},
+						"description": "Optional status filter. Omit for unresolved and ambiguous.",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"default":     50,
+						"description": "Maximum call sites to return (default 50).",
+					},
+				},
+			},
+			OutputSchema: envelopeOutputSchema("Object with found, file, reasons (status, reason, count) and sites (caller, file, line, column, callee_expr, status, reason, candidates)."),
+		},
 	}
 }

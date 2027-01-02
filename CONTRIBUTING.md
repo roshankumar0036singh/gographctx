@@ -47,7 +47,7 @@ internal/
     lang/               # Language-specific import, call & hierarchy resolvers
   pipeline/             # Discovery -> parse -> skeleton -> resolve -> compact snapshot
   watcher/              # DepTracker, incremental engine & debounced fsnotify watcher
-  mcp/                  # Stdio JSON-RPC server, 13 tool handlers, token-budget formatter
+  mcp/                  # Stdio JSON-RPC server, 14 tool handlers, token-budget formatter
   bench/                # Performance corpus generators, OS RSS capture, SCIP oracle decoder
 docs/                   # User & contributor documentation
 ```

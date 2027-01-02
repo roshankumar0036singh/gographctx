@@ -1,10 +1,12 @@
 package mcp
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/roshankumar0036singh/gographctx/internal/graph"
@@ -300,6 +302,132 @@ func (h *Handler) handleGetSymbolSource(v *graph.ReadView, rawArgs json.RawMessa
 				"source":     strings.Join(plainLines[:n], "\n"),
 				"lines":      numbered[:n],
 			}
+		},
+	}, nil
+}
+
+// maxReasonGroups caps the reason summary, which the token budget cannot shrink.
+const maxReasonGroups = 10
+
+type unresolvedSite struct {
+	Caller     string   `json:"caller,omitempty"`
+	File       string   `json:"file"`
+	Line       uint32   `json:"line"`
+	Column     uint16   `json:"column,omitempty"`
+	CalleeExpr string   `json:"callee_expr"`
+	Status     string   `json:"status"`
+	Reason     string   `json:"reason,omitempty"`
+	Candidates []string `json:"candidates,omitempty"`
+}
+
+type reasonCount struct {
+	Status string `json:"status"`
+	Reason string `json:"reason"`
+	Count  int    `json:"count"`
+}
+
+func (h *Handler) handleGetUnresolvedSites(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
+	var args struct {
+		File   string `json:"file"`
+		Status string `json:"status"`
+		Limit  int    `json:"limit"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return ToolPayload{}, err
+	}
+
+	var statuses []graph.CallStatus
+	switch strings.ToLower(strings.TrimSpace(args.Status)) {
+	case "":
+		statuses = []graph.CallStatus{graph.CallStatusUnresolved, graph.CallStatusAmbiguous}
+	case "unresolved":
+		statuses = []graph.CallStatus{graph.CallStatusUnresolved}
+	case "ambiguous":
+		statuses = []graph.CallStatus{graph.CallStatusAmbiguous}
+	case "external":
+		statuses = []graph.CallStatus{graph.CallStatusExternal}
+	case "all":
+		statuses = []graph.CallStatus{graph.CallStatusUnresolved, graph.CallStatusAmbiguous, graph.CallStatusExternal}
+	default:
+		return ToolPayload{}, fmt.Errorf("%w: invalid status %q (expected unresolved, ambiguous, external, or all)", ErrInvalidArgs, args.Status)
+	}
+
+	file := h.formatter.StripRepoPath(args.File)
+	if file != "" && len(v.FileNodes(file)) == 0 {
+		return ToolPayload{
+			Summary: fmt.Sprintf("File %q is not indexed", file),
+			BuildEnvelope: func(_ int) (int, any) {
+				return 0, map[string]any{"found": false, "file": file}
+			},
+		}, nil
+	}
+
+	all := v.FilterCallSites(graph.CallSiteQuery{File: file, Statuses: statuses})
+
+	groups := make(map[reasonCount]int)
+	for _, s := range all {
+		groups[reasonCount{Status: s.Status.String(), Reason: s.Reason}]++
+	}
+	reasons := make([]reasonCount, 0, len(groups))
+	for g, n := range groups {
+		g.Count = n
+		reasons = append(reasons, g)
+	}
+	slices.SortFunc(reasons, func(a, b reasonCount) int {
+		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Status, b.Status), cmp.Compare(a.Reason, b.Reason))
+	})
+	omittedReasons := max(0, len(reasons)-maxReasonGroups)
+	reasons = reasons[:len(reasons)-omittedReasons]
+
+	name := func(uid graph.UID) string {
+		n, _ := v.GetNode(uid)
+		return n.QName
+	}
+	capped := all[:min(len(all), clampLimit(args.Limit, defaultToolLimit, maxToolLimit))]
+	sites := make([]unresolvedSite, len(capped))
+	tiers := make([]graph.ResolutionTier, len(capped))
+	for i, s := range capped {
+		sites[i] = unresolvedSite{
+			Caller:     name(s.Caller),
+			File:       h.formatter.StripRepoPath(s.File),
+			Line:       s.Line,
+			Column:     s.Column,
+			CalleeExpr: s.CalleeExpr,
+			Status:     s.Status.String(),
+			Reason:     s.Reason,
+		}
+		for _, c := range s.Candidates {
+			if q := name(c); q != "" {
+				sites[i].Candidates = append(sites[i].Candidates, q)
+			}
+		}
+		tiers[i] = s.Tier
+	}
+
+	scope := file
+	if scope == "" {
+		scope = "the repository"
+	}
+	return ToolPayload{
+		Summary:      fmt.Sprintf("%d call site(s) without a resolved edge in %s", len(all), scope),
+		Total:        len(all),
+		MaxItems:     len(sites),
+		PreTruncated: len(sites) < len(all),
+		ItemTiers:    tiers,
+		BuildEnvelope: func(n int) (int, any) {
+			n = min(n, len(sites))
+			env := map[string]any{
+				"found":   true,
+				"reasons": reasons,
+				"sites":   sites[:n],
+			}
+			if file != "" {
+				env["file"] = file
+			}
+			if omittedReasons > 0 {
+				env["omitted_reason_groups"] = omittedReasons
+			}
+			return n, env
 		},
 	}, nil
 }

@@ -26,7 +26,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Binary-15.8%20MB%20Static-22c55e" alt="15.8 MB Static Binary">
   <img src="https://img.shields.io/badge/Database-Zero%20External%20DB-0ea5e9" alt="Zero External DB">
-  <img src="https://img.shields.io/badge/MCP-13%20Focused%20Tools-8b5cf6" alt="13 ferramentas MCP">
+  <img src="https://img.shields.io/badge/MCP-14%20Focused%20Tools-8b5cf6" alt="14 ferramentas MCP">
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-Welcome-brightgreen.svg" alt="PRs Welcome"></a>
 </p>
 
@@ -58,7 +58,7 @@
 1. **Fim do desperdício de tokens com `grep`:** Responde consultas estruturais dentro de um orçamento configurável (`4000` tokens padrão), sem poluir o contexto com comentários ou homônimos.
 2. **8 Níveis de Confiança Transparentes:** Separa arestas confirmadas (`CALLS`) de hipóteses (`LIKELY_CALLS` / `CallSite`), garantindo segurança em refatorações automatizadas.
 3. **Binário Estático de 15.8 MB sem Banco Externo:** Parsers `gotreesitter` em Go puro (`CGO_ENABLED=0`) para **Go, Python, TypeScript/TSX, JavaScript/JSX, Rust e Java**.
-4. **13 ferramentas MCP com orçamento de tokens:** Consultas estruturais com limite de tokens (padrão: 4000), indicação de truncamento, caminhos relativos ao repositório e resumo de confiança.
+4. **14 ferramentas MCP com orçamento de tokens:** Consultas estruturais com limite de tokens (padrão: 4000), indicação de truncamento, caminhos relativos ao repositório e resumo de confiança.
 5. **Watcher Incremental em Tempo Real (`~22.8ms`):** `fsnotify` atualiza somente arquivos modificados e dependentes afetados durante sessões MCP ativas.
 
 ---
@@ -97,7 +97,7 @@ Executado com [`cmd/ggctx-bench`](cmd/ggctx-bench/main.go) (`go1.25.1`, `windows
 
 Veja [docs/benchmarks.md](docs/benchmarks.md) para a comparação detalhada contra **CGC**, **SCIP**, **Universal Ctags**, **ast-grep**, **Serena** e **ripgrep** (incluindo **98,4% de precisão no Flask** vs. **69,2% no CGC**, transparência `unresolved_hints` e `~492 ms` vs. `92,7 s` de indexação).
 
-## 13 ferramentas MCP
+## 14 ferramentas MCP
 
 | Ferramenta | Finalidade | Parâmetros principais |
 |---|---|---|
@@ -114,6 +114,7 @@ Veja [docs/benchmarks.md](docs/benchmarks.md) para a comparação detalhada cont
 | `find_dead_code` | Símbolos potencialmente não utilizados | `file_pattern`, `kinds`, `exclude_exported`, `include_entrypoints`, `limit` |
 | `get_dependencies` | Dependências de arquivos/pacotes e ciclos de importação | `target`, `direction`, `include_external`, `detect_cycles`, `limit` |
 | `get_symbol_source` | Leitura das linhas de código-fonte de um símbolo | `symbol`, `file`, `context_lines`, `max_lines` |
+| `get_unresolved_sites` | Chamadas sem aresta resolvida, agrupadas por motivo | `file`, `status`, `limit` |
 
 Consulte a [referência de ferramentas MCP](docs/mcp-tools.md) para os esquemas e detalhes das consultas.
 

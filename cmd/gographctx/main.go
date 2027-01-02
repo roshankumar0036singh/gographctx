@@ -490,7 +490,7 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 	if fs.NArg() > 1 && rawArgsJSON == "" {
 		arg1 := fs.Arg(1)
 		switch toolName {
-		case "file_outline", "find_dead_code":
+		case "file_outline", "find_dead_code", "get_unresolved_sites":
 			if fileArg == "" {
 				fileArg = arg1
 			}
@@ -553,7 +553,7 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 			if fileArg != "" {
 				argMap["file_pattern"] = fileArg
 			}
-		case "file_outline":
+		case "file_outline", "get_unresolved_sites":
 			if fileArg != "" {
 				argMap["file"] = fileArg
 			}
