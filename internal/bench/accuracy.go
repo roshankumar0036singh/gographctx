@@ -24,6 +24,16 @@ type CategoryAccuracy struct {
 	Recall  float64 `json:"recall"`
 }
 
+// FilePairAccuracy scores the distinct (caller file, callee file) pairs behind the
+// certain and likely edges, ignoring symbol names. Same-file pairs are included.
+type FilePairAccuracy struct {
+	Truth     int     `json:"truth"`
+	Predicted int     `json:"predicted"`
+	Matched   int     `json:"matched"`
+	Precision float64 `json:"precision"`
+	Recall    float64 `json:"recall"`
+}
+
 // AccuracyReport summarizes GoGraphCtx call resolution precision, recall, library-vs-test split, and strong-tier share.
 type AccuracyReport struct {
 	Corpus              string                      `json:"corpus"`
@@ -37,6 +47,8 @@ type AccuracyReport struct {
 	PrecisionOverall    float64                     `json:"precision_overall"`
 	FalsePositiveRate   float64                     `json:"false_positive_rate,omitempty"`
 	Recall              float64                     `json:"recall"`
+	F1                  float64                     `json:"f1"`
+	FilePairs           FilePairAccuracy            `json:"file_pairs"`
 	LibraryTruthEdges   int                         `json:"library_truth_edges,omitempty"`
 	LibraryRecall       float64                     `json:"library_recall,omitempty"`
 	TestTruthEdges      int                         `json:"test_truth_edges,omitempty"`
@@ -56,7 +68,10 @@ func EvaluateGraphAccuracy(corpus string, g *graph.Graph, truth []CallEdgeTruth)
 	}
 
 	truthSet := make(map[string]CallEdgeTruth, len(truth))
+	truthPairs := make(map[[2]string]struct{})
+	predPairs := make(map[[2]string]struct{})
 	for _, t := range truth {
+		truthPairs[filePairKey(t.CallerFile, t.CalleeFile)] = struct{}{}
 		truthSet[edgeMatchKey(t.CallerFile, t.CallerName, t.CalleeFile, t.CalleeName)] = t
 	}
 
@@ -94,6 +109,7 @@ func EvaluateGraphAccuracy(corpus string, g *graph.Graph, truth []CallEdgeTruth)
 			if !okS || !okT || src.File == "" || tgt.File == "" || tgt.Kind == graph.KindExternal {
 				continue
 			}
+			predPairs[filePairKey(src.File, tgt.File)] = struct{}{}
 			keys := predKeysForEdge(src, tgt)
 			canonical := keys[0]
 			for _, candidate := range keys {
@@ -190,6 +206,9 @@ func EvaluateGraphAccuracy(corpus string, g *graph.Graph, truth []CallEdgeTruth)
 	if rep.GroundTruthEdges > 0 {
 		rep.Recall = float64(rep.MatchedWithLikely) / float64(rep.GroundTruthEdges)
 	}
+	// F1 pairs certain precision with recall, as docs/benchmarks.md does.
+	rep.F1 = f1Score(rep.PrecisionCertain, rep.Recall)
+	rep.FilePairs = scoreFilePairs(truthPairs, predPairs)
 	return rep
 }
 
@@ -218,9 +237,40 @@ func CheckAccuracyGates(rep AccuracyReport, minPrecision, minStrongTier, minReca
 	return breaches
 }
 
+func scoreFilePairs(truth, predicted map[[2]string]struct{}) FilePairAccuracy {
+	acc := FilePairAccuracy{Truth: len(truth), Predicted: len(predicted)}
+	for pair := range predicted {
+		if _, ok := truth[pair]; ok {
+			acc.Matched++
+		}
+	}
+	if acc.Predicted > 0 {
+		acc.Precision = float64(acc.Matched) / float64(acc.Predicted)
+	}
+	if acc.Truth > 0 {
+		acc.Recall = float64(acc.Matched) / float64(acc.Truth)
+	}
+	return acc
+}
+
+func f1Score(precision, recall float64) float64 {
+	if precision+recall == 0 {
+		return 0
+	}
+	return 2 * precision * recall / (precision + recall)
+}
+
+func filePairKey(callerFile, calleeFile string) [2]string {
+	return [2]string{normalizeFilePath(callerFile), normalizeFilePath(calleeFile)}
+}
+
+func normalizeFilePath(file string) string {
+	return strings.TrimPrefix(strings.ReplaceAll(file, "\\", "/"), "./")
+}
+
 func edgeMatchKey(callerFile, callerName, calleeFile, calleeName string) string {
-	cf := strings.TrimPrefix(strings.ReplaceAll(callerFile, "\\", "/"), "./")
-	tf := strings.TrimPrefix(strings.ReplaceAll(calleeFile, "\\", "/"), "./")
+	cf := normalizeFilePath(callerFile)
+	tf := normalizeFilePath(calleeFile)
 	cn := normalizeShortSymbol(callerName)
 	tn := normalizeShortSymbol(calleeName)
 	return fmt.Sprintf("%s:%s->%s:%s", cf, cn, tf, tn)

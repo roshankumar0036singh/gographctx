@@ -372,3 +372,15 @@ func TestSelectSCIPIndexerAndDominantLanguage(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkdownReportAccuracyTables(t *testing.T) {
+	md := RenderMarkdownReport(FullBenchReport{Accuracy: &bench.AccuracyReport{
+		Corpus: "ruby", GroundTruthEdges: 8, MatchedCertain: 6,
+		PrecisionCertain: 1, Recall: 0.75, F1: 0.8571, StrongTierRatio: 0.9,
+		FilePairs: bench.FilePairAccuracy{Truth: 4, Predicted: 5, Matched: 3, Precision: 0.6, Recall: 0.75},
+	}})
+	want := "| ruby | 8 | 6 | 100.0% | 75.0% | 90.0% | 0.8571 | 3/4 (60.0% / 75.0%) |"
+	if !strings.Contains(md, want) {
+		t.Fatalf("expected %q in rendered markdown report:\n%s", want, md)
+	}
+}

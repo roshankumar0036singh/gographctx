@@ -100,11 +100,13 @@ func RenderMarkdownReport(rep FullBenchReport) string {
 
 	if rep.Accuracy != nil {
 		sb.WriteString("\n## 2. Accuracy Validation vs SCIP Compiler Oracle\n\n")
-		sb.WriteString("| Corpus | Truth Edges | Certain Matched | Precision (Certain) | Recall | Strong-Tier % |\n")
-		sb.WriteString("|--------|-------------|-----------------|---------------------|--------|---------------|\n")
-		fmt.Fprintf(&sb, "| %s | %d | %d | %.1f%% | %.1f%% | %.1f%% |\n",
-			rep.Accuracy.Corpus, rep.Accuracy.GroundTruthEdges, rep.Accuracy.MatchedCertain,
-			rep.Accuracy.PrecisionCertain*100, rep.Accuracy.Recall*100, rep.Accuracy.StrongTierRatio*100)
+		a := rep.Accuracy
+		sb.WriteString("| Corpus | Truth Edges | Certain Matched | Precision (Certain) | Recall | Strong-Tier % | F1 | File-Pair (Matched, P / R) |\n")
+		sb.WriteString("|--------|-------------|-----------------|---------------------|--------|---------------|----|----------------------------|\n")
+		fmt.Fprintf(&sb, "| %s | %d | %d | %.1f%% | %.1f%% | %.1f%% | %.4f | %d/%d (%.1f%% / %.1f%%) |\n",
+			a.Corpus, a.GroundTruthEdges, a.MatchedCertain,
+			a.PrecisionCertain*100, a.Recall*100, a.StrongTierRatio*100, a.F1,
+			a.FilePairs.Matched, a.FilePairs.Truth, a.FilePairs.Precision*100, a.FilePairs.Recall*100)
 	}
 
 	sb.WriteString("\n## 3. Multi-Tool Comparison (GoGraphCtx vs CGC, SCIP, Ctags, ast-grep, Serena, Ripgrep)\n\n")
