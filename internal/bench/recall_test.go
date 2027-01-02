@@ -967,3 +967,302 @@ end
 		assertRecallAccuracy(t, "ruby-sinatra", dir, truth, 0.975, 0.90)
 	})
 }
+
+// TestCSharpCuratedAccuracy runs in short mode. The truth list is written by hand from
+// C# binding rules. The tool does not know which symbols are defined, so the truth is
+// the union of the NET and !NET builds. Caller names are distinct and competing
+// declarations sit in different files, so picking the wrong one shows up.
+func TestCSharpCuratedAccuracy(t *testing.T) {
+	dir := t.TempDir()
+	writeRecallFixtureFiles(t, dir, map[string]string{
+		"src/Shop/IPriced.cs": `namespace Shop {
+    public interface IPriced {
+        int Price();
+    }
+}
+`,
+		"src/Shop/Entity.cs": `namespace Shop {
+    public abstract class Entity {
+        public void Touch() {}
+    }
+}
+`,
+		"src/Shop/Book.cs": `namespace Shop {
+    public class Book : Entity, IPriced {
+        public int Price() { return 10; }
+    }
+}
+`,
+		"src/Shop/Game.cs": `namespace Shop {
+    public class Game : Entity, IPriced {
+        public int Price() { return 60; }
+    }
+}
+`,
+		// Calls to and through constrained generic methods and classes.
+		"src/Shop/Register.cs": `namespace Shop {
+    public class Register {
+        public int Quote<T>(T item) where T : IPriced {
+            return item.Price();
+        }
+        public void Refresh<T>(T item) where T : Entity {
+            item.Touch();
+        }
+        public int QuoteBook(Book book) {
+            return book.Price();
+        }
+        public void ExplicitTypeArgument() {
+            Quote<Book>(new Book());
+        }
+        public void InferredTypeArgument() {
+            Refresh(new Game());
+        }
+    }
+
+    public class Shelf<T> where T : class, IPriced {
+        public int Total(T first) {
+            return first.Price();
+        }
+    }
+}
+`,
+		// Partial class: overloads, delegate parameter shadowing, and calls cross the two parts.
+		"src/Shop/Ledger.cs": `using System;
+namespace Shop {
+    public partial class Ledger {
+        public void Record(int amount) {}
+        public void Post(int amount) {
+            Record(amount);
+        }
+        public void Tag(string memo) {
+            Record(memo);
+        }
+        public void Close() {
+            Flush();
+        }
+        public void Replay(Action Flush) {
+            Flush();
+        }
+    }
+}
+`,
+		"src/Shop/Ledger.Text.cs": `namespace Shop {
+    public partial class Ledger {
+        public void Record(string memo) {}
+        public void Flush() {}
+        public void Reopen() {
+            Close();
+        }
+    }
+}
+`,
+		"src/Shop/Desk.cs": `namespace Shop {
+    public class Desk {
+        public void SaleAmount(Ledger ledger) {
+            ledger.Record(5);
+        }
+        public void SaleMemo(Ledger ledger) {
+            ledger.Record("gift");
+        }
+        public void SaleVariable(Ledger ledger, string memo) {
+            ledger.Record(memo);
+        }
+        public void SaleComputed(Ledger ledger) {
+            var cents = Cents();
+            ledger.Record(cents);
+        }
+        private int Cents() { return 250; }
+    }
+}
+`,
+		// Overload selection by parameter type and by arity.
+		"src/Shop/Printer.Books.cs": `namespace Shop {
+    public partial class Printer {
+        public void Print(Book book) {}
+        public void Feed(int lines) {}
+    }
+}
+`,
+		"src/Shop/Printer.Games.cs": `namespace Shop {
+    public partial class Printer {
+        public void Print(Game game) {}
+        public void Feed() {}
+    }
+}
+`,
+		"src/Shop/Press.cs": `namespace Shop {
+    public class Press {
+        public void PrintBook(Printer printer) {
+            var book = new Book();
+            printer.Print(book);
+        }
+        public void PrintGame(Printer printer) {
+            printer.Print(new Game());
+        }
+        public void FeedNone(Printer printer) {
+            printer.Feed();
+        }
+        public void FeedOne(Printer printer) {
+            printer.Feed(1);
+        }
+    }
+}
+`,
+		// Optional parameters: an overload that needs no default wins over one that does.
+		"src/Shop/Mailer.cs": `namespace Shop {
+    public partial class Mailer {
+        public void Send(string to, int retries = 3) {}
+        public void Log(string message) {}
+    }
+}
+`,
+		"src/Shop/Mailer.Levels.cs": `namespace Shop {
+    public partial class Mailer {
+        public void Log(string message, int level = 0) {}
+        public static void Reset(bool hard = false) {}
+    }
+}
+`,
+		"src/Shop/Clerk.cs": `namespace Shop {
+    public class Clerk {
+        public void NotifyDefault(Mailer mailer) {
+            mailer.Send("a@example.com");
+        }
+        public void NotifyRetry(Mailer mailer) {
+            mailer.Send("a@example.com", 5);
+        }
+        public void NotifyNamed(Mailer mailer) {
+            mailer.Send("a@example.com", retries: 1);
+        }
+        public void LogPlain(Mailer mailer) {
+            mailer.Log("sent");
+        }
+        public void LogLevel(Mailer mailer) {
+            mailer.Log("sent", 2);
+        }
+        public void ResetDefault() {
+            Mailer.Reset();
+        }
+    }
+}
+`,
+		// #if / #else: one Clock per build, and each caller must bind to its own.
+		"src/Shop/Clock.Net.cs": `#if NET
+namespace Shop {
+    public static class Clock {
+        public static void Tick() {}
+    }
+}
+#endif
+`,
+		"src/Shop/Clock.Legacy.cs": `#if !NET
+namespace Shop {
+    public static class Clock {
+        public static void Tick() {}
+    }
+}
+#endif
+`,
+		"src/Shop/Scheduler.cs": `namespace Shop {
+    public class Scheduler {
+#if NET
+        public void StartModern() {
+            Clock.Tick();
+        }
+#else
+        public void StartLegacy() {
+            Clock.Tick();
+        }
+#endif
+        public void Boot() {
+#if NET
+            WarmModern();
+#else
+            WarmLegacy();
+#endif
+        }
+        private void WarmModern() {}
+        private void WarmLegacy() {}
+    }
+}
+`,
+		// Negative cases: only Fill may produce an edge. The other calls share a name
+		// with a method here but target .NET or a dynamic receiver.
+		"src/Shop/Basket.cs": `using System;
+using System.Collections.Generic;
+using System.IO;
+namespace Shop {
+    public class Basket {
+        public void Add(int sku) {}
+        public void Trim() {}
+        public void WriteLine(string text) {}
+        public void Fill() {
+            Add(7);
+        }
+        public void Collect(List<int> ids) {
+            ids.Add(1);
+        }
+        public string Clean(string raw) {
+            return raw.Trim();
+        }
+        public void Shout() {
+            Console.WriteLine("x");
+        }
+        public void Late(dynamic target) {
+            target.Record(1);
+        }
+        public void Drain(Stream stream) {
+            stream.Flush();
+        }
+    }
+}
+`,
+	})
+
+	edge := func(callerFile, caller, calleeFile, callee, category string) CallEdgeTruth {
+		return CallEdgeTruth{CallerFile: "src/Shop/" + callerFile, CallerName: caller, CalleeFile: "src/Shop/" + calleeFile, CalleeName: callee, Category: category}
+	}
+	truth := []CallEdgeTruth{
+		edge("Register.cs", "Quote", "IPriced.cs", "Price", "generic"),
+		edge("Register.cs", "Refresh", "Entity.cs", "Touch", "generic"),
+		edge("Register.cs", "QuoteBook", "Book.cs", "Price", "var_or_module"),
+		edge("Register.cs", "ExplicitTypeArgument", "Register.cs", "Quote", "generic"),
+		edge("Register.cs", "ExplicitTypeArgument", "Book.cs", "Book", "constructor"),
+		edge("Register.cs", "InferredTypeArgument", "Register.cs", "Refresh", "generic"),
+		edge("Register.cs", "InferredTypeArgument", "Game.cs", "Game", "constructor"),
+		edge("Register.cs", "Total", "IPriced.cs", "Price", "generic"),
+
+		edge("Ledger.cs", "Post", "Ledger.cs", "Record", "partial"),
+		edge("Ledger.cs", "Tag", "Ledger.Text.cs", "Record", "partial"),
+		edge("Ledger.cs", "Close", "Ledger.Text.cs", "Flush", "partial"),
+		edge("Ledger.Text.cs", "Reopen", "Ledger.cs", "Close", "partial"),
+
+		edge("Desk.cs", "SaleAmount", "Ledger.cs", "Record", "overload"),
+		edge("Desk.cs", "SaleMemo", "Ledger.Text.cs", "Record", "overload"),
+		edge("Desk.cs", "SaleVariable", "Ledger.Text.cs", "Record", "overload"),
+		edge("Desk.cs", "SaleComputed", "Desk.cs", "Cents", "plain"),
+		edge("Desk.cs", "SaleComputed", "Ledger.cs", "Record", "var_or_module"),
+
+		edge("Press.cs", "PrintBook", "Book.cs", "Book", "constructor"),
+		edge("Press.cs", "PrintBook", "Printer.Books.cs", "Print", "overload"),
+		edge("Press.cs", "PrintGame", "Game.cs", "Game", "constructor"),
+		edge("Press.cs", "PrintGame", "Printer.Games.cs", "Print", "overload"),
+		edge("Press.cs", "FeedNone", "Printer.Games.cs", "Feed", "overload"),
+		edge("Press.cs", "FeedOne", "Printer.Books.cs", "Feed", "overload"),
+
+		edge("Clerk.cs", "NotifyDefault", "Mailer.cs", "Send", "optional"),
+		edge("Clerk.cs", "NotifyRetry", "Mailer.cs", "Send", "optional"),
+		edge("Clerk.cs", "NotifyNamed", "Mailer.cs", "Send", "optional"),
+		edge("Clerk.cs", "LogPlain", "Mailer.cs", "Log", "optional"),
+		edge("Clerk.cs", "LogLevel", "Mailer.Levels.cs", "Log", "optional"),
+		edge("Clerk.cs", "ResetDefault", "Mailer.Levels.cs", "Reset", "optional"),
+
+		edge("Scheduler.cs", "StartModern", "Clock.Net.cs", "Tick", "preprocessor"),
+		edge("Scheduler.cs", "StartLegacy", "Clock.Legacy.cs", "Tick", "preprocessor"),
+		edge("Scheduler.cs", "Boot", "Scheduler.cs", "WarmModern", "preprocessor"),
+		edge("Scheduler.cs", "Boot", "Scheduler.cs", "WarmLegacy", "preprocessor"),
+
+		edge("Basket.cs", "Fill", "Basket.cs", "Add", "plain"),
+	}
+	assertRecallAccuracy(t, "csharp-curated", dir, truth, 0.90, 0.95)
+}
