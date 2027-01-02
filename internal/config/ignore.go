@@ -384,9 +384,7 @@ func matchSegments(patSegs, pathSegs []string) bool {
 		}
 		return false
 	}
-	for pi < len(patSegs) && patSegs[pi] == "**" {
-		pi++
-	}
+	// A trailing /** matches descendants, not the prefix directory itself.
 	return pi == len(patSegs)
 }
 

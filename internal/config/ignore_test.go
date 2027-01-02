@@ -178,6 +178,81 @@ lead_space  \
 	}
 }
 
+func TestTrailingGlobstarKeepsPrefixTraversable(t *testing.T) {
+	type check struct {
+		path  string
+		isDir bool
+		want  bool
+	}
+	cases := []struct {
+		name, baseDir, rules string
+		checks               []check
+	}{
+		{
+			"descendants", "", "out/**\n!out/keep.go",
+			[]check{{"out", true, false}, {"out/keep.go", false, false},
+				{"out/drop.go", false, true}, {"out/sub", true, true},
+				{"out/sub/nested.go", false, true}, {"pkg/out/drop.go", false, false}},
+		},
+		{
+			"anchored", "", "/out/**\n!/out/keep.go",
+			[]check{{"out", true, false}, {"out/keep.go", false, false},
+				{"out/drop.go", false, true}, {"pkg/out", true, false}},
+		},
+		{
+			"scoped", "pkg", "out/**\n!out/keep.go",
+			[]check{{"pkg/out", true, false}, {"pkg/out/keep.go", false, false},
+				{"pkg/out/drop.go", false, true}, {"other/out/drop.go", false, false}},
+		},
+		{
+			"middle and trailing", "", "a/**/b/**\n!a/**/b/keep.go",
+			[]check{{"a/b", true, false}, {"a/b/keep.go", false, false},
+				{"a/b/drop.go", false, true}, {"a/x/b", true, false},
+				{"a/x/b/keep.go", false, false}, {"a/x/b/drop.go", false, true}},
+		},
+		{
+			"consecutive globstars", "", "out/**/**\n!out/keep.go",
+			[]check{{"out", true, false}, {"out/keep.go", false, false},
+				{"out/drop.go", false, true}},
+		},
+		{
+			"directory only", "", "out/**/\n!out/sub/",
+			[]check{{"out", true, false}, {"out/file.go", false, false},
+				{"out/sub", true, false}, {"out/sub/file.go", false, false},
+				{"out/sub/deep", true, true}},
+		},
+		{
+			"last match wins", "", "out/**\n!out/keep.go\nout/keep.go\n!out/keep.go",
+			[]check{{"out", true, false}, {"out/keep.go", false, false}, {"out/drop.go", false, true}},
+		},
+		{
+			"later exclusion wins", "", "out/**\n!out/keep.go\nout/keep.go",
+			[]check{{"out", true, false}, {"out/keep.go", false, true}},
+		},
+		{
+			"explicit ancestor exclusion", "", "out/\n!out/keep.go",
+			[]check{{"out", true, true}, {"out/keep.go", false, true}},
+		},
+		{
+			"standalone globstar", "", "**/**",
+			[]check{{"top", true, true}, {"top/file.go", false, true}, {"file.go", false, true}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := ParseIgnoreRules(tc.baseDir, tc.rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range tc.checks {
+				if got := m.ShouldIgnorePath(c.path, c.isDir); got != c.want {
+					t.Errorf("ShouldIgnorePath(%q, %v) = %v, want %v", c.path, c.isDir, got, c.want)
+				}
+			}
+		})
+	}
+}
+
 func TestLoadRepoIgnoreMatcherLayeringAndErrors(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*.tmp\n!keep.tmp\n"), 0o644); err != nil {
