@@ -20,7 +20,7 @@ var commonCompletionFlags = []string{"--config", "--force", "--format", "--quiet
 // completionCommandTable feeds all four scripts. Tests compare it with the
 // dispatch in run and with each command's FlagSet.
 var completionCommandTable = []completionCommand{
-	{"index", commonCompletionFlags},
+	{"index", withCommonFlags("--progress")},
 	{"serve", withCommonFlags("--allow-insecure-remote", "--auth-token", "--cors-origin", "--http")},
 	{"watch", withCommonFlags("--allow-insecure-remote", "--auth-token", "--cors-origin", "--http", "--no-mcp")},
 	{"query", withCommonFlags("--args", "--depth", "--file", "--from", "--limit", "--path", "--symbol", "--target", "--to")},
