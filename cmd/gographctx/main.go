@@ -557,14 +557,14 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 			if fileArg != "" {
 				argMap["file"] = fileArg
 			}
-		case "get_callers", "get_callees", "get_impact", "get_hierarchy", "find_references", "get_symbol_source":
+		case "get_callers", "get_callees", "get_impact", "get_hierarchy", "find_references", "get_symbol_source", "find_implementations":
 			if symbolArg != "" {
 				argMap["symbol"] = symbolArg
 			}
 			if fileArg != "" {
 				argMap["file"] = fileArg
 			}
-			if depthArg > 0 && (toolName == "get_impact" || toolName == "get_hierarchy") {
+			if depthArg > 0 && (toolName == "get_impact" || toolName == "get_hierarchy" || toolName == "find_implementations") {
 				argMap["max_depth"] = depthArg
 			}
 		case "find_dead_code":

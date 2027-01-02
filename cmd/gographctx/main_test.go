@@ -335,6 +335,7 @@ func TestQueryNewToolsRejectMissingRequiredArguments(t *testing.T) {
 		{name: "get_hierarchy", want: "symbol is required"},
 		{name: "find_references", want: "symbol is required"},
 		{name: "get_symbol_source", want: "symbol is required"},
+		{name: "find_implementations", want: "symbol is required"},
 		{name: "trace_path", want: "from_symbol and to_symbol are required"},
 	}
 	for _, tt := range tests {
@@ -979,5 +980,13 @@ func Start(w pkg.Worker) { w.Run() }
 	strict := query(`{"symbol":"pkg::Worker::Run","include_likely":false}`)
 	if len(strict) != 1 || strict["cmd/app::Start"].Symbol.UID != direct.Symbol.UID {
 		t.Fatalf("strict query should retain only the concrete caller: %+v", strict)
+	}
+
+	var implOut, implErr bytes.Buffer
+	if code := run(context.Background(), []string{"query", "find_implementations", "Runner", "--file", "pkg/job.go", "--path", repo, "--format", "json"}, nil, &implOut, &implErr); code != 0 {
+		t.Fatalf("query find_implementations failed (%d): %s", code, implErr.String())
+	}
+	if !strings.Contains(implOut.String(), `"pkg::Worker"`) {
+		t.Fatalf("expected pkg::Worker in CLI find_implementations output:\n%s", implOut.String())
 	}
 }

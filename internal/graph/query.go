@@ -58,6 +58,41 @@ type HierarchyResult struct {
 	Implementations []MethodOverrideEntry `json:"implementations,omitempty"`
 }
 
+// ImplementationOptions configures incoming INHERITS / IMPLEMENTS traversal.
+type ImplementationOptions struct {
+	Transitive  bool // Traverse multi-hop subtypes/implementations (up to MaxDepth) instead of direct depth-1 only
+	MaxDepth    int  // Maximum traversal depth (<= 0 defaults to 1 unless Transitive is true, where <= 0 means unbounded)
+	CertainOnly bool // When true, follow only certain-tier INHERITS / IMPLEMENTS edges
+}
+
+// ImplementationEntry describes a subtype or concrete implementer reachable via incoming INHERITS / IMPLEMENTS edges.
+type ImplementationEntry struct {
+	Node            Node           `json:"node"`
+	OwnerType       *Node          `json:"owner_type,omitempty"`
+	Depth           int            `json:"depth"`
+	Relation        EdgeKind       `json:"relation"`
+	Tier            ResolutionTier `json:"tier"`
+	EffectiveTier   ResolutionTier `json:"effective_tier"`
+	Confidence      float32        `json:"confidence"`
+	ConfidenceLabel string         `json:"confidence_label"`
+	Certain         bool           `json:"certain"`
+	Direct          bool           `json:"direct"`
+	Reason          string         `json:"reason,omitempty"`
+}
+
+// ImplementationsResult captures discovered implementations and subtypes for an interface, trait, mixin, class, or method.
+type ImplementationsResult struct {
+	Target          Node                  `json:"target"`
+	Found           bool                  `json:"found"`
+	IsMethod        bool                  `json:"is_method,omitempty"`
+	OwnerType       *Node                 `json:"owner_type,omitempty"`
+	Transitive      bool                  `json:"transitive"`
+	MaxDepth        int                   `json:"max_depth"`
+	CertainCount    int                   `json:"certain_count"`
+	LikelyCount     int                   `json:"likely_count"`
+	Implementations []ImplementationEntry `json:"implementations,omitempty"`
+}
+
 // PathEdgeScope selects which edge kinds FindPath traverses.
 type PathEdgeScope uint8
 
@@ -272,6 +307,13 @@ func (g *Graph) Hierarchy(uid UID, opts HierarchyOptions) HierarchyResult {
 	return g.hierarchyLocked(uid, opts)
 }
 
+// FindImplementations returns concrete implementers and subtypes reachable via incoming INHERITS / IMPLEMENTS edges.
+func (g *Graph) FindImplementations(uid UID, opts ImplementationOptions) ImplementationsResult {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.findImplementationsLocked(uid, opts)
+}
+
 // FindPath returns shortest bounded paths from sourceUID to targetUID.
 func (g *Graph) FindPath(sourceUID, targetUID UID, opts PathOptions) PathResult {
 	g.mu.RLock()
@@ -353,6 +395,9 @@ func (v *ReadView) Descendants(uid UID) []Node {
 }
 func (v *ReadView) Hierarchy(uid UID, opts HierarchyOptions) HierarchyResult {
 	return v.g.hierarchyLocked(uid, opts)
+}
+func (v *ReadView) FindImplementations(uid UID, opts ImplementationOptions) ImplementationsResult {
+	return v.g.findImplementationsLocked(uid, opts)
 }
 func (v *ReadView) FindPath(sourceUID, targetUID UID, opts PathOptions) PathResult {
 	return v.g.findPathLocked(sourceUID, targetUID, opts)
@@ -794,14 +839,227 @@ func (g *Graph) hierarchyLocked(uid UID, opts HierarchyOptions) HierarchyResult 
 	return res
 }
 
+type implEdgeChoice struct {
+	depth         int
+	relation      EdgeKind
+	tier          ResolutionTier
+	effectiveTier ResolutionTier
+	reason        string
+}
+
+func betterImplChoice(a, b implEdgeChoice) bool {
+	if c := cmp.Compare(a.effectiveTier, b.effectiveTier); c != 0 {
+		return c < 0
+	}
+	if a.relation != b.relation {
+		return a.relation == EdgeImplements
+	}
+	if c := cmp.Compare(a.tier, b.tier); c != 0 {
+		return c < 0
+	}
+	return a.reason < b.reason
+}
+
+func (g *Graph) findImplementationsLocked(uid UID, opts ImplementationOptions) ImplementationsResult {
+	transitive := opts.Transitive || opts.MaxDepth > 1
+	reportedMaxDepth := 1
+	if transitive {
+		if opts.MaxDepth > 0 {
+			reportedMaxDepth = opts.MaxDepth
+		} else {
+			reportedMaxDepth = 0
+		}
+	}
+	res := ImplementationsResult{
+		Transitive: transitive,
+		MaxDepth:   reportedMaxDepth,
+	}
+	if !g.init || uid.IsZero() {
+		return res
+	}
+	startID, ok := g.uidToID[uid]
+	if !ok {
+		return res
+	}
+
+	target := g.nodes[startID].Clone()
+	res.Target = target
+	res.Found = true
+
+	maxDepth := 1
+	if transitive {
+		if opts.MaxDepth > 0 {
+			maxDepth = opts.MaxDepth
+		} else {
+			maxDepth = g.nodeCount
+		}
+	}
+
+	traversalRootID := startID
+	if target.Kind == KindFunction {
+		if ownerID, hasOwner := g.findMethodOwnerLocked(startID, target); hasOwner {
+			traversalRootID = ownerID
+			ownerCopy := g.nodes[ownerID].Clone()
+			res.IsMethod = true
+			res.OwnerType = &ownerCopy
+		}
+	}
+
+	certainState := g.runImplementationBFS(traversalRootID, maxDepth, true)
+	chosen := certainState
+	if !opts.CertainOnly {
+		allState := g.runImplementationBFS(traversalRootID, maxDepth, false)
+		for nid, cert := range certainState {
+			allState[nid] = cert
+		}
+		chosen = allState
+	}
+	if len(chosen) == 0 {
+		return res
+	}
+
+	// Sort type entries deterministically before optional method lookup so same-file methods preserve order.
+	type typeCandidate struct {
+		id     uint32
+		choice implEdgeChoice
+	}
+	cands := make([]typeCandidate, 0, len(chosen))
+	for nid, ch := range chosen {
+		cands = append(cands, typeCandidate{id: nid, choice: ch})
+	}
+	slices.SortFunc(cands, func(a, b typeCandidate) int {
+		if c := cmp.Compare(a.choice.depth, b.choice.depth); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.choice.effectiveTier, b.choice.effectiveTier); c != 0 {
+			return c
+		}
+		if a.choice.relation != b.choice.relation {
+			if a.choice.relation == EdgeImplements {
+				return -1
+			}
+			return 1
+		}
+		return compareNodesByLocation(g.nodes[a.id], g.nodes[b.id])
+	})
+
+	var entries []ImplementationEntry
+	if res.IsMethod {
+		seenMethods := make(map[uint32]struct{})
+		for _, cand := range cands {
+			ownerNode := g.nodes[cand.id].Clone()
+			for _, mID := range g.collectTypeMethodsNamedLocked(cand.id, ownerNode, target.Name) {
+				if _, dup := seenMethods[mID]; dup {
+					continue
+				}
+				seenMethods[mID] = struct{}{}
+				ownerCopy := ownerNode
+				entries = append(entries, buildImplementationEntry(g.nodes[mID].Clone(), &ownerCopy, cand.choice))
+			}
+		}
+	} else {
+		entries = make([]ImplementationEntry, 0, len(cands))
+		for _, cand := range cands {
+			entries = append(entries, buildImplementationEntry(g.nodes[cand.id].Clone(), nil, cand.choice))
+		}
+	}
+
+	for _, entry := range entries {
+		if entry.Certain {
+			res.CertainCount++
+		} else {
+			res.LikelyCount++
+		}
+	}
+	res.Implementations = entries
+	return res
+}
+
+func buildImplementationEntry(node Node, owner *Node, ch implEdgeChoice) ImplementationEntry {
+	return ImplementationEntry{
+		Node:            node,
+		OwnerType:       owner,
+		Depth:           ch.depth,
+		Relation:        ch.relation,
+		Tier:            ch.tier,
+		EffectiveTier:   ch.effectiveTier,
+		Confidence:      ch.effectiveTier.Confidence(),
+		ConfidenceLabel: ch.effectiveTier.Label(),
+		Certain:         ch.effectiveTier.IsCertain(),
+		Direct:          ch.depth == 1,
+		Reason:          ch.reason,
+	}
+}
+
+func (g *Graph) runImplementationBFS(startID uint32, maxDepth int, certainOnly bool) map[uint32]implEdgeChoice {
+	out := make(map[uint32]implEdgeChoice)
+	if maxDepth <= 0 {
+		return out
+	}
+
+	frontier := []uint32{startID}
+	for depth := 1; depth <= maxDepth && len(frontier) > 0; depth++ {
+		var nextFrontier []uint32
+		for _, currID := range frontier {
+			parentEff := TierStructural
+			if currID != startID {
+				parentEff = out[currID].effectiveTier
+			}
+			for _, eid := range g.incoming[currID] {
+				e := &g.edges[eid]
+				if !e.alive() || (e.kind != EdgeInherits && e.kind != EdgeImplements) {
+					continue
+				}
+				if certainOnly && !e.tier.IsCertain() {
+					continue
+				}
+				srcID := e.source
+				if srcID == startID {
+					continue
+				}
+
+				effTier := e.tier
+				if parentEff > effTier {
+					effTier = parentEff
+				}
+				cand := implEdgeChoice{
+					depth:         depth,
+					relation:      e.kind,
+					tier:          e.tier,
+					effectiveTier: effTier,
+					reason:        g.labels.get(e.labelID),
+				}
+				if prev, visited := out[srcID]; !visited {
+					out[srcID] = cand
+					nextFrontier = append(nextFrontier, srcID)
+				} else if prev.depth == depth && betterImplChoice(cand, prev) {
+					out[srcID] = cand
+				}
+			}
+		}
+		frontier = nextFrontier
+	}
+	return out
+}
+
+func isNamedTypeKind(n Node) bool {
+	switch n.Kind {
+	case KindClass, KindStruct, KindInterface, KindEnum:
+		return true
+	case KindModule:
+		return !strings.HasPrefix(n.QName, "mod:")
+	default:
+		return false
+	}
+}
+
 func (g *Graph) findMethodOwnerLocked(methodID uint32, methodNode Node) (uint32, bool) {
 	for _, eid := range g.incoming[methodID] {
 		e := &g.edges[eid]
 		if !e.alive() || e.kind != EdgeContains {
 			continue
 		}
-		k := g.nodes[e.source].Kind
-		if k == KindClass || k == KindStruct || k == KindInterface || k == KindEnum {
+		if isNamedTypeKind(g.nodes[e.source]) {
 			return e.source, true
 		}
 	}
@@ -810,8 +1068,7 @@ func (g *Graph) findMethodOwnerLocked(methodID uint32, methodNode Node) (uint32,
 			ownerQName := methodNode.QName[:idx]
 			if list, ok := g.byQName[ownerQName]; ok {
 				for _, id := range list.appendTo(nil) {
-					k := g.nodes[id].Kind
-					if k == KindClass || k == KindStruct || k == KindInterface || k == KindEnum {
+					if isNamedTypeKind(g.nodes[id]) {
 						return id, true
 					}
 				}
@@ -819,6 +1076,44 @@ func (g *Graph) findMethodOwnerLocked(methodID uint32, methodNode Node) (uint32,
 		}
 	}
 	return 0, false
+}
+
+func (g *Graph) collectTypeMethodsNamedLocked(ownerID uint32, ownerNode Node, methodName string) []uint32 {
+	if methodName == "" {
+		return nil
+	}
+	var ids []uint32
+	seen := make(map[uint32]struct{})
+	for _, eid := range g.outgoing[ownerID] {
+		e := &g.edges[eid]
+		if !e.alive() || e.kind != EdgeContains {
+			continue
+		}
+		cand := &g.nodes[e.target]
+		if cand.Kind != KindFunction || cand.Name != methodName {
+			continue
+		}
+		seen[e.target] = struct{}{}
+		ids = append(ids, e.target)
+	}
+	if ownerNode.QName != "" {
+		if list, ok := g.byQName[ownerNode.QName+"::"+methodName]; ok {
+			for _, id := range list.appendTo(nil) {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				if g.nodes[id].Kind != KindFunction {
+					continue
+				}
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	slices.SortFunc(ids, func(a, b uint32) int {
+		return compareNodesByLocation(g.nodes[a], g.nodes[b])
+	})
+	return ids
 }
 
 func (g *Graph) collectMethodOverridesLocked(methodName string, typeEntries []HierarchyEntry) []MethodOverrideEntry {

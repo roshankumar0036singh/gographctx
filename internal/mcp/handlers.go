@@ -139,6 +139,21 @@ type MethodOverrideSummary struct {
 	Relation  string        `json:"relation"`
 }
 
+// ImplementationItemSummary summarizes one concrete implementer, subtype, or implementing method in find_implementations.
+type ImplementationItemSummary struct {
+	Symbol          SymbolSummary  `json:"symbol"`
+	OwnerType       *SymbolSummary `json:"owner_type,omitempty"`
+	Depth           int            `json:"depth"`
+	Direct          bool           `json:"direct"`
+	Relation        string         `json:"relation"`
+	Tier            string         `json:"tier"`
+	EffectiveTier   string         `json:"effective_tier"`
+	Confidence      float32        `json:"confidence"`
+	ConfidenceLabel string         `json:"confidence_label"`
+	Certain         bool           `json:"certain"`
+	Reason          string         `json:"reason,omitempty"`
+}
+
 // PathHopSummary summarizes one hop in trace_path.
 type PathHopSummary struct {
 	From            SymbolSummary       `json:"from"`
@@ -204,6 +219,8 @@ func (h *Handler) HandleCall(ctx context.Context, toolName string, rawArgs json.
 			payload, err = h.handleGetDependencies(v, rawArgs)
 		case "get_symbol_source":
 			payload, err = h.handleGetSymbolSource(v, rawArgs)
+		case "find_implementations":
+			payload, err = h.handleFindImplementations(v, rawArgs)
 		default:
 			err = fmt.Errorf("%w: %q", ErrUnknownTool, toolName)
 		}
@@ -1298,6 +1315,10 @@ func (h *Handler) resolveTargetNode(v *graph.ReadView, symbolRef, fileHint strin
 }
 
 func (h *Handler) resolveTargetNodeWithKinds(v *graph.ReadView, symbolRef, fileHint string, preferKinds []graph.NodeKind) (graph.Node, []SymbolSummary, error) {
+	return h.resolveTargetNodeWithOptions(v, symbolRef, fileHint, preferKinds, false)
+}
+
+func (h *Handler) resolveTargetNodeWithOptions(v *graph.ReadView, symbolRef, fileHint string, preferKinds []graph.NodeKind, allowNamedModules bool) (graph.Node, []SymbolSummary, error) {
 	ref := strings.TrimSpace(symbolRef)
 	relHint := h.formatter.StripRepoPath(fileHint)
 
@@ -1313,13 +1334,13 @@ func (h *Handler) resolveTargetNodeWithKinds(v *graph.ReadView, symbolRef, fileH
 	// 2. Exact qualified name lookup.
 	var matches []graph.Node
 	if qNodes := v.GetByQName(ref); len(qNodes) > 0 {
-		matches = filterNonFileNodes(qNodes, relHint)
+		matches = filterSymbolNodes(qNodes, relHint, allowNamedModules)
 	}
 
 	// 3. Exact short name lookup.
 	if len(matches) == 0 {
 		if nNodes := v.GetByName(ref); len(nNodes) > 0 {
-			matches = filterNonFileNodes(nNodes, relHint)
+			matches = filterSymbolNodes(nNodes, relHint, allowNamedModules)
 		}
 	}
 
@@ -1389,10 +1410,13 @@ func (h *Handler) toSymbolSummary(n graph.Node) SymbolSummary {
 	}
 }
 
-func filterNonFileNodes(nodes []graph.Node, fileHint string) []graph.Node {
+func filterSymbolNodes(nodes []graph.Node, fileHint string, allowNamedModules bool) []graph.Node {
 	var out []graph.Node
 	for _, n := range nodes {
-		if n.Kind == graph.KindFile || n.Kind == graph.KindModule || n.Kind == graph.KindExternal {
+		if n.Kind == graph.KindFile || n.Kind == graph.KindExternal {
+			continue
+		}
+		if n.Kind == graph.KindModule && (!allowNamedModules || strings.HasPrefix(n.QName, "mod:")) {
 			continue
 		}
 		if fileHint != "" && n.File != fileHint {
