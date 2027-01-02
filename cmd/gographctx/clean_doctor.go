@@ -52,6 +52,7 @@ type doctorSnapshotStatus struct {
 	NodeCount        int    `json:"node_count,omitempty"`
 	EdgeCount        int    `json:"edge_count,omitempty"`
 	WALFramesApplied int    `json:"wal_frames_applied,omitempty"`
+	WALRepaired      bool   `json:"wal_repaired,omitempty"`
 }
 
 type doctorReport struct {
@@ -142,6 +143,9 @@ func parseRepoCommandFlags(name string, args []string, errOut io.Writer) (common
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	registerCommonFlags(fs, &cf, "text")
+	if name == "doctor" {
+		fs.BoolVar(&cf.repair, "repair", false, "truncate a corrupt trailing WAL frame after verifying the snapshot")
+	}
 	reordered := reorderFlagsBeforeArgs(args, map[string]bool{
 		"config":  true,
 		"workers": true,
@@ -377,14 +381,33 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 		}
 		var frames int
 		if walStatErr == nil && walInfo.Size() > 0 {
-			wres, walErr := storage.ReplayWAL(walPath, g, false)
-			if walErr != nil {
-				report.Snapshot.Valid = false
-				report.Snapshot.Error = walErr.Error()
-				report.Healthy = false
-				break
+			if cf.repair {
+				wres, repairErr := storage.RepairWAL(snapPath, walPath)
+				if repairErr != nil {
+					report.Snapshot.Valid = false
+					report.Snapshot.Error = repairErr.Error()
+					report.Healthy = false
+					break
+				}
+				report.Snapshot.WALRepaired = wres.TruncatedTail
+				walInfo, walStatErr = os.Stat(walPath)
+				if walStatErr != nil {
+					report.Snapshot.Valid = false
+					report.Snapshot.Error = walStatErr.Error()
+					report.Healthy = false
+					break
+				}
 			}
-			frames = wres.FramesApplied
+			if walInfo.Size() > 0 {
+				wres, walErr := storage.ReplayWAL(walPath, g, false)
+				if walErr != nil {
+					report.Snapshot.Valid = false
+					report.Snapshot.Error = walErr.Error()
+					report.Healthy = false
+					break
+				}
+				frames = wres.FramesApplied
+			}
 		}
 		report.Snapshot.Valid = true
 		report.Snapshot.FormatVersion = hdr.Version
@@ -454,6 +477,9 @@ func writeDoctorText(out io.Writer, r doctorReport) {
 	} else if r.Snapshot.Exists {
 		snapState = fmt.Sprintf("valid (%s, v%d, %d nodes, %d edges, wal=%d frames)",
 			r.Snapshot.Path, r.Snapshot.FormatVersion, r.Snapshot.NodeCount, r.Snapshot.EdgeCount, r.Snapshot.WALFramesApplied)
+		if r.Snapshot.WALRepaired {
+			snapState += ", trailing WAL corruption repaired"
+		}
 	}
 	_, _ = fmt.Fprintf(out, "  Snapshot     : %s\n", snapState)
 

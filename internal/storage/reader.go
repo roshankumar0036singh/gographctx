@@ -240,8 +240,9 @@ func decodeSnapshotFromReader(r recordReader, nodeCount, edgeCount, siteCount ui
 }
 
 // ReplayWAL streams CRC-32C-verified WAL frames sequentially onto g.
-// When allowTrailingPartial is true, torn/zeroed trailing incomplete frames stop replay
-// cleanly and set result.TruncatedTail = true; otherwise ErrCorruptWAL is returned.
+// When allowTrailingPartial is true, trailing incomplete frames and CRC32C-invalid final
+// frames stop replay cleanly and set result.TruncatedTail = true. CRC failures before
+// later frames remain errors.
 func ReplayWAL(path string, g *graph.Graph, allowTrailingPartial bool) (WALReplayResult, error) {
 	if strings.TrimSpace(path) == "" {
 		return WALReplayResult{}, fmt.Errorf("%w: empty WAL path", ErrInvalidFormat)
@@ -299,7 +300,7 @@ func ReplayWAL(path string, g *graph.Graph, allowTrailingPartial bool) (WALRepla
 
 		frameLen := binary.LittleEndian.Uint32(lenBuf[:])
 		if frameLen == 0 {
-			if allowTrailingPartial {
+			if allowTrailingPartial && fileSize == res.LastValidOffset+4 {
 				res.TruncatedTail = true
 				break
 			}
@@ -332,7 +333,7 @@ func ReplayWAL(path string, g *graph.Graph, allowTrailingPartial bool) (WALRepla
 		body := scratch[:frameLen]
 		gotCRC := binary.LittleEndian.Uint32(scratch[frameLen:need])
 		if wantCRC := crc32.Checksum(body, crc32cTable); gotCRC != wantCRC {
-			if allowTrailingPartial {
+			if allowTrailingPartial && need == rem {
 				res.TruncatedTail = true
 				break
 			}
@@ -349,6 +350,27 @@ func ReplayWAL(path string, g *graph.Graph, allowTrailingPartial bool) (WALRepla
 		res.FramesApplied++
 	}
 
+	return res, nil
+}
+
+// RepairWAL truncates an invalid trailing WAL tail only after the base snapshot
+// has passed its checksum and format validation.
+func RepairWAL(snapshotPath, walPath string) (WALReplayResult, error) {
+	g, _, err := ReadSnapshot(snapshotPath)
+	if err != nil {
+		return WALReplayResult{}, fmt.Errorf("storage: refusing WAL repair without a valid snapshot: %w", err)
+	}
+
+	res, err := ReplayWAL(walPath, g, true)
+	if err != nil {
+		return res, err
+	}
+	if !res.TruncatedTail {
+		return res, nil
+	}
+	if err := os.Truncate(walPath, res.LastValidOffset); err != nil {
+		return res, fmt.Errorf("storage: truncate corrupt WAL tail at %d: %w", res.LastValidOffset, err)
+	}
 	return res, nil
 }
 

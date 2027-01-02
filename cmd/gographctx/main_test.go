@@ -76,6 +76,37 @@ func writeSnapshotBundle(t *testing.T, path string, snapshot []byte) {
 	}
 }
 
+func writeCorruptTrailingWALFrame(t *testing.T, path string) (int64, []byte) {
+	t.Helper()
+	wal, err := storage.OpenWAL(path, storage.WALOptions{})
+	if err != nil {
+		t.Fatalf("open WAL: %v", err)
+	}
+	if _, err := wal.AppendRemoveFile("pkg/first.go"); err != nil {
+		t.Fatalf("append valid WAL frame: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat WAL after valid frame: %v", err)
+	}
+	validEnd := info.Size()
+	if _, err := wal.AppendRemoveFile("pkg/last.go"); err != nil {
+		t.Fatalf("append trailing WAL frame: %v", err)
+	}
+	if err := wal.Close(); err != nil {
+		t.Fatalf("close WAL: %v", err)
+	}
+	walBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read WAL: %v", err)
+	}
+	walBytes[len(walBytes)-1] ^= 0xff
+	if err := os.WriteFile(path, walBytes, 0o600); err != nil {
+		t.Fatalf("write corrupted WAL: %v", err)
+	}
+	return validEnd, walBytes
+}
+
 func TestCLICommandsEndToEnd(t *testing.T) {
 	repo := createCLIFixtureRepo(t)
 	cfgFile := filepath.Join(repo, "custom.ggctxrc")
@@ -531,6 +562,109 @@ func TestRunDoctor(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(repo, ".ggctxignore"), []byte("*.tmp\n"), 0o600); err != nil {
 			t.Fatalf("WriteFile .ggctxignore failed: %v", err)
 		}
+
+		t.Run("doctor repair requires explicit flag and valid snapshot", func(t *testing.T) {
+			t.Run("without repair leaves corrupt WAL untouched", func(t *testing.T) {
+				repo := createCLIFixtureRepo(t)
+				var indexOut, indexErr bytes.Buffer
+				if code := run(context.Background(), []string{"index", repo}, nil, &indexOut, &indexErr); code != 0 {
+					t.Fatalf("index failed (%d): %s", code, indexErr.String())
+				}
+				walPath := filepath.Join(repo, ".ggctx", storage.WALFileName)
+				_, corruptWAL := writeCorruptTrailingWALFrame(t, walPath)
+
+				var out, errOut bytes.Buffer
+				if code := run(context.Background(), []string{"doctor", repo, "--format", "json"}, nil, &out, &errOut); code != 1 {
+					t.Fatalf("doctor should report corrupt WAL (code=%d): %s", code, errOut.String())
+				}
+				var report doctorReport
+				if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+					t.Fatalf("decode doctor report: %v\n%s", err, out.String())
+				}
+				if report.Healthy || report.Snapshot.Valid || !strings.Contains(report.Snapshot.Error, "CRC mismatch") {
+					t.Fatalf("doctor did not report corrupt WAL: %+v", report.Snapshot)
+				}
+				if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, corruptWAL) {
+					t.Fatalf("doctor without --repair changed WAL: err=%v", err)
+				}
+			})
+
+			t.Run("repair truncates corrupt tail after snapshot verification", func(t *testing.T) {
+				repo := createCLIFixtureRepo(t)
+				var indexOut, indexErr bytes.Buffer
+				if code := run(context.Background(), []string{"index", repo}, nil, &indexOut, &indexErr); code != 0 {
+					t.Fatalf("index failed (%d): %s", code, indexErr.String())
+				}
+				walPath := filepath.Join(repo, ".ggctx", storage.WALFileName)
+				validEnd, _ := writeCorruptTrailingWALFrame(t, walPath)
+
+				var out, errOut bytes.Buffer
+				if code := run(context.Background(), []string{"doctor", repo, "--repair", "--format", "json"}, nil, &out, &errOut); code != 0 {
+					t.Fatalf("doctor --repair failed (%d): %s\n%s", code, errOut.String(), out.String())
+				}
+				var report doctorReport
+				if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+					t.Fatalf("decode doctor repair report: %v\n%s", err, out.String())
+				}
+				if !report.Healthy || !report.Snapshot.Valid || !report.Snapshot.WALRepaired || report.Snapshot.WALFramesApplied != 1 {
+					t.Fatalf("unexpected repaired doctor report: %+v", report.Snapshot)
+				}
+				info, err := os.Stat(walPath)
+				if err != nil {
+					t.Fatalf("stat repaired WAL: %v", err)
+				}
+				if info.Size() != validEnd {
+					t.Fatalf("expected repaired WAL size %d, got %d", validEnd, info.Size())
+				}
+				g, _, err := storage.ReadSnapshot(filepath.Join(repo, ".ggctx", storage.SnapshotFileName))
+				if err != nil {
+					t.Fatalf("verified snapshot after repair: %v", err)
+				}
+				if result, err := storage.ReplayWAL(walPath, g, false); err != nil || result.FramesApplied != 1 {
+					t.Fatalf("repaired WAL should pass strict CRC32C replay: result=%+v err=%v", result, err)
+				}
+			})
+
+			t.Run("invalid snapshot prevents repair and preserves both files", func(t *testing.T) {
+				repo := createCLIFixtureRepo(t)
+				var indexOut, indexErr bytes.Buffer
+				if code := run(context.Background(), []string{"index", repo}, nil, &indexOut, &indexErr); code != 0 {
+					t.Fatalf("index failed (%d): %s", code, indexErr.String())
+				}
+				storeDir := filepath.Join(repo, ".ggctx")
+				snapshotPath := filepath.Join(storeDir, storage.SnapshotFileName)
+				walPath := filepath.Join(storeDir, storage.WALFileName)
+				_, corruptWAL := writeCorruptTrailingWALFrame(t, walPath)
+
+				snapshotBytes, err := os.ReadFile(snapshotPath)
+				if err != nil {
+					t.Fatalf("read snapshot: %v", err)
+				}
+				snapshotBytes[len(snapshotBytes)-1] ^= 0xff
+				if err := os.WriteFile(snapshotPath, snapshotBytes, 0o600); err != nil {
+					t.Fatalf("corrupt snapshot checksum: %v", err)
+				}
+				corruptSnapshot := bytes.Clone(snapshotBytes)
+
+				var out, errOut bytes.Buffer
+				if code := run(context.Background(), []string{"doctor", repo, "--repair", "--format", "json"}, nil, &out, &errOut); code != 1 {
+					t.Fatalf("doctor --repair should reject invalid snapshot (code=%d): %s", code, errOut.String())
+				}
+				var report doctorReport
+				if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+					t.Fatalf("decode doctor report: %v\n%s", err, out.String())
+				}
+				if report.Healthy || report.Snapshot.Valid || !strings.Contains(report.Snapshot.Error, storage.ErrChecksumMismatch.Error()) {
+					t.Fatalf("doctor did not report failed snapshot checksum: %+v", report.Snapshot)
+				}
+				if got, err := os.ReadFile(snapshotPath); err != nil || !bytes.Equal(got, corruptSnapshot) {
+					t.Fatalf("repair modified invalid snapshot: err=%v", err)
+				}
+				if got, err := os.ReadFile(walPath); err != nil || !bytes.Equal(got, corruptWAL) {
+					t.Fatalf("repair modified WAL with invalid snapshot: err=%v", err)
+				}
+			})
+		})
 		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("dist/\n"), 0o600); err != nil {
 			t.Fatalf("WriteFile .gitignore failed: %v", err)
 		}

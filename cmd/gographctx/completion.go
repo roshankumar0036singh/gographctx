@@ -28,7 +28,7 @@ var completionCommandTable = []completionCommand{
 	{"export", withCommonFlags("--out")},
 	{"import", commonCompletionFlags},
 	{"clean", commonCompletionFlags},
-	{"doctor", commonCompletionFlags},
+	{"doctor", withCommonFlags("--repair")},
 	{"version", []string{"--format"}},
 	{"completion", []string{"--help", "-h"}},
 	{"help", nil},

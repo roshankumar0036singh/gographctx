@@ -32,6 +32,7 @@ type commonFlags struct {
 	verbose    bool
 	quiet      bool
 	force      bool
+	repair     bool
 	workers    int
 	format     string
 }
@@ -1015,7 +1016,8 @@ Commands:
   export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
   import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
   clean [path]                 Remove index artifacts from the store directory
-  doctor [path]                Validate config, ignore files, snapshot integrity, and print MCP snippet
+  doctor [path] [--repair]     Validate config, ignore files, snapshot integrity, and print MCP snippet
+                               --repair truncates a corrupt trailing WAL frame after snapshot verification
   version                      Print gographctx and index format version
   completion <shell>           Generate shell completion script
 
