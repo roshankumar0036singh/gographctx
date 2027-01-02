@@ -3,6 +3,7 @@ package lang
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -254,5 +255,50 @@ public class Handler implements Map<String, Integer>, Serializable {
 		!hasRef("String", "valueOf", false, true) ||
 		!hasRef("String", "new", true, true) {
 		t.Fatalf("method reference calls mismatch: %+v", pf.Calls)
+	}
+}
+
+func TestJavaParserBuilderChainAndOverride(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	jp, err := NewJavaParser(mgr)
+	if err != nil {
+		t.Fatalf("NewJavaParser failed: %v", err)
+	}
+
+	pf, err := jp.Parse(context.Background(), "demo/MemoryStore.java", []byte(`package demo;
+
+public class MemoryStore implements Store {
+    @Override
+    public void save(Order o) {
+        Order.builder().id("1").note("n").build();
+    }
+}
+`))
+	if err != nil || pf.HasErrors() {
+		t.Fatalf("Parse failed: err=%v errs=%v", err, pf.ParseErrors)
+	}
+
+	if len(pf.Functions) != 1 || !slices.Equal(pf.Functions[0].Decorators, []string{"Override"}) {
+		t.Fatalf("@Override decorator mismatch: %+v", pf.Functions)
+	}
+
+	// Every hop of the chain must be recorded with the expression it is called on.
+	got := make(map[string]string, len(pf.Calls))
+	for _, c := range pf.Calls {
+		got[c.CalleeName] = c.ReceiverName
+	}
+	want := map[string]string{
+		"builder": "Order",
+		"id":      "Order.builder()",
+		"note":    `Order.builder().id("1")`,
+		"build":   `Order.builder().id("1").note("n")`,
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("chain calls = %#v, want %#v", got, want)
 	}
 }

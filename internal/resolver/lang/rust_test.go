@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/roshankumar0036singh/gographctx/internal/graph"
@@ -426,6 +427,75 @@ fn integration_smoke() {
 	for _, exp := range expected {
 		if !hasTarget(exp.file, exp.target) {
 			t.Errorf("%s missing resolved target %s; resolved=%+v", exp.file, exp.target, resByFile[exp.file].Resolved)
+		}
+	}
+}
+
+func TestRustResolverTraitObjectsAndCombinators(t *testing.T) {
+	calls, links := resolveCorpus(t, "", resolverlang.NewRustResolver(), registerRustCorpus,
+		map[string]string{
+			"src/lib.rs": "pub mod shape;\npub mod util;\n",
+			"src/shape.rs": `pub trait Shape {
+    fn area(&self) -> f64;
+}
+
+pub struct Square;
+
+impl Shape for Square {
+    fn area(&self) -> f64 { 1.0 }
+}
+
+impl Square {
+    pub fn side(&self) -> f64 { 1.0 }
+    pub fn checked(self) -> Result<Square, String> { Ok(self) }
+}
+
+// Same method names as the std combinators, to catch name-only matching.
+pub struct Decoy;
+
+impl Decoy {
+    pub fn map(&self) {}
+    pub fn and_then(&self) {}
+}
+`,
+			"src/util.rs": `use crate::shape::{Shape, Square};
+
+pub fn by_ref(s: &dyn Shape) -> f64 {
+    s.area()
+}
+
+pub fn boxed(s: Box<dyn Shape>) -> f64 {
+    s.area()
+}
+
+pub fn option_map(s: Option<Square>) -> Option<f64> {
+    s.map(|x| x.side())
+}
+
+pub fn result_chain(s: Square) -> Result<f64, String> {
+    s.checked().and_then(|q| q.checked()).map(|r| r.side())
+}
+
+pub fn question(s: Square) -> Result<f64, String> {
+    let q = s.checked()?;
+    Ok(q.side())
+}
+`,
+		})
+
+	wantEdges(t, links, "src::shape::Square IMPLEMENTS src::shape::Shape")
+	wantEdges(t, calls,
+		"src::util::by_ref -> src::shape::Shape::area",
+		"src::util::boxed -> src::shape::Shape::area",
+		"src::util::result_chain -> src::shape::Square::checked",
+		"src::util::question -> src::shape::Square::checked",
+		"src::util::question -> src::shape::Square::side",
+	)
+	// Known gap: closure parameters of Option/Result combinators are untyped, so
+	// x.side() in option_map and the calls inside result_chain stay unresolved.
+	for got := range calls {
+		if strings.Contains(got, "Decoy") {
+			t.Errorf("std combinator resolved to an unrelated method: %s", got)
 		}
 	}
 }

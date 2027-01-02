@@ -111,6 +111,12 @@ Every call site and structural relationship is assigned a canonical `ResolutionT
 | **Structural Links** | `INHERITS`: trait super-bounds (`trait Sub: Super`, `where Self: Super`). `IMPLEMENTS`: `impl Trait for Struct` (both same-module and cross-file remote structs). `DECORATED_BY`: attribute items (`#[...]`). |
 | **Unlinked (`IsDynamic` / External)** | Non-identifier/field/scoped calls such as closure or function-pointer expression calls (`IsDynamic: true`, `TierUnresolved`); macro invocations (`foo!`), prelude functions (`drop`, `Ok`, `Err`, `Some`, `None`), raw pointer methods, literal/range receivers, and `std`/`core`/`alloc`/external crate paths (`CallStatusExternal`, `TierUnresolved`). |
 
+**Known gaps** (from `stats --audit` on a small workspace sample):
+
+- Closure parameters of `Option`/`Result` combinators are untyped, so calls such as `opt.map(|x| x.side())` or `res.and_then(|q| q.checked())` stay unresolved.
+- A function path passed as a value (`opt.as_ref().map(Square::side)`) does not create a call edge.
+- A call on `&dyn Trait`, `Box<dyn Trait>` or `&impl Trait` links to the trait method, not to the implementing types.
+
 ---
 
 ### Java
@@ -127,6 +133,12 @@ Every call site and structural relationship is assigned a canonical `ResolutionT
 | **`TierTypeNarrowed`** | Overload resolution filters by exact `ArgumentCount`; when multiple overloads share the same arity, emits `CallStatusAmbiguous` at `TierTypeNarrowed` (no argument-type scoring). |
 | **Structural Links** | `INHERITS`: `extends`. `IMPLEMENTS`: `implements`. `DECORATED_BY`: `@Annotation` modifiers on types and methods. |
 | **Unlinked / External** | `java.*` / `javax.*` / standard library types (`String`, `StringBuilder`, `Object`, `System`, `Math`, `List`, `Map`, `Set`, `Optional`, etc.) and external static imports (`CallStatusExternal`, `TierUnresolved`); untyped stream elements stay `CallStatusUnresolved`. |
+
+**Known gaps** (from `stats --audit` on a small sample):
+
+- A return type is not carried along a chain that starts from a factory or constructor: in `Order.builder().id("1").build()` only `builder()` resolves, and `new Order.Builder().id("1")` does not resolve `id`. Holding the builder in a declared local (`Order.Builder b = Order.builder(); b.id("1");`) resolves.
+- A `var` initialized from such a chain is untyped, so later calls on it stay unresolved.
+- A call through an interface links to the interface method, not to the implementations.
 
 ---
 

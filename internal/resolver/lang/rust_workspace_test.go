@@ -101,3 +101,40 @@ func TestRustResolverCargoWorkspaceCrates(t *testing.T) {
 		}
 	}
 }
+
+func registerRustCorpus(reg *parser.Registry, mgr *treesitter.Manager) error {
+	_, err := parserlang.RegisterRust(reg, mgr)
+	return err
+}
+
+func TestRustResolverWorkspaceCrateEdges(t *testing.T) {
+	files := map[string]string{
+		"core/src/lib.rs":   "pub mod shape;\npub mod util;\npub use crate::shape::Square;\n",
+		"core/src/shape.rs": "pub struct Square;\nimpl Square {\n    pub fn new() -> Self { Square }\n}\n",
+		"core/src/util.rs":  "use crate::shape::Square;\n\npub fn measure(_s: &Square) {}\n\npub fn build() {\n    let s = crate::shape::Square::new();\n    measure(&s);\n}\n",
+		"app/src/main.rs":   "use my_core::Square;\nuse my_core::util::measure;\n\nfn main() {\n    let s = Square::new();\n    measure(&s);\n    my_core::util::build();\n}\n",
+	}
+	repoDir := t.TempDir()
+	for path, body := range map[string]string{
+		"Cargo.toml":      "[workspace]\nmembers = [\"core\", \"app\"]\n",
+		"core/Cargo.toml": "[package]\nname = \"my-core\"\n",
+		"app/Cargo.toml":  "[package]\nname = \"app\"\n",
+	} {
+		full := filepath.Join(repoDir, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	calls, _ := resolveCorpus(t, repoDir, resolverlang.NewRustResolver(), registerRustCorpus, files)
+	wantEdges(t, calls,
+		"core::src::util::build -> core::src::shape::Square::new",
+		"core::src::util::build -> core::src::util::measure",
+		"app::src::main::main -> core::src::shape::Square::new",
+		"app::src::main::main -> core::src::util::measure",
+		"app::src::main::main -> core::src::util::build",
+	)
+}
