@@ -87,7 +87,7 @@ func TestServerStdioProtocolRouting(t *testing.T) {
 	for _, toolName := range []string{
 		"find_symbol", "get_callers", "get_callees", "get_impact", "file_outline",
 		"search_code", "repo_overview", "get_hierarchy", "trace_path", "find_references",
-		"find_dead_code", "get_dependencies", "get_symbol_source",
+		"find_dead_code", "get_dependencies", "get_symbol_source", "find_implementations",
 	} {
 		if !strings.Contains(string(listJSON), `"`+toolName+`"`) {
 			t.Fatalf("tools/list missing %q: %s", toolName, listJSON)

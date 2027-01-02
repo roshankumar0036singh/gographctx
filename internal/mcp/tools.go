@@ -592,5 +592,51 @@ func AllToolDefinitions() []ToolDefinition {
 			},
 			OutputSchema: envelopeOutputSchema("Object with found, symbol, file, start_line, end_line, source text, and numbered lines array."),
 		},
+		{
+			Name:        "find_implementations",
+			Title:       "Find Implementations & Subtypes",
+			Description: "Find concrete types, subtypes, and methods implementing an interface, trait, mixin, base class, or method by traversing incoming INHERITS and IMPLEMENTS edges with hop depth and confidence tiers. Returns found=false if missing, ambiguous=true with candidates if short name is ambiguous (pass file to disambiguate), sets transitive=false for direct 1-hop implementers only, and excludes Tier 7 edges when include_likely=false. Use for polymorphic target discovery; use get_hierarchy for full ancestor+descendant trees.",
+			Annotations: readOnlyAnnotations("Find Implementations & Subtypes"),
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"symbol"},
+				"properties": map[string]any{
+					"symbol": map[string]any{
+						"type":        "string",
+						"description": "Target interface, trait, mixin, class, or method name, qualified_name (e.g. pkg::Store or pkg::Store::Save), or 32-char UID hex.",
+					},
+					"file": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative file path to disambiguate common short names.",
+					},
+					"transitive": map[string]any{
+						"type":        "boolean",
+						"default":     true,
+						"description": "Include transitive/indirect subtypes and implementations up to max_depth (default true; set false for direct 1-hop only).",
+					},
+					"max_depth": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     10,
+						"default":     5,
+						"description": "Maximum incoming INHERITS/IMPLEMENTS traversal depth when transitive=true (default 5).",
+					},
+					"include_likely": map[string]any{
+						"type":        "boolean",
+						"default":     true,
+						"description": "Include Tier 7 type-narrowed/likely INHERITS or IMPLEMENTS edges (default true).",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     200,
+						"default":     50,
+						"description": "Maximum implementation entries to return (default 50).",
+					},
+				},
+			},
+			OutputSchema: envelopeOutputSchema("Object with found, target symbol, is_method, certain/likely counts, and implementations array (symbol, optional owner_type, depth, direct, relation, tier, effective_tier, confidence, confidence_label, certain)."),
+		},
 	}
 }

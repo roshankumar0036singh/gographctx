@@ -188,7 +188,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for full per-language tables, file-
 
 ---
 
-## 13 Focused MCP Tools
+## 14 Focused MCP Tools
 
 | Tool | Purpose | Key Parameters |
 |---|---|---|
@@ -205,6 +205,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for full per-language tables, file-
 | `find_dead_code` | Potentially unused symbols with zero incoming edges | `file_pattern`, `kinds`, `exclude_exported`, `include_entrypoints`, `limit` |
 | `get_dependencies` | File/package import graph & circular import detection | `target`, `direction`, `include_external`, `detect_cycles`, `limit` |
 | `get_symbol_source` | Token-efficient `[start_line, end_line]` source reader | `symbol`, `file`, `context_lines`, `max_lines` |
+| `find_implementations` | Concrete implementers/subtypes across interfaces, traits & mixins | `symbol`, `file`, `transitive`, `max_depth`, `include_likely`, `limit` |
 
 Full JSON schemas and envelope examples are documented in [docs/mcp-tools.md](docs/mcp-tools.md).
 

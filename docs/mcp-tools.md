@@ -1,10 +1,10 @@
 # GoGraphCtx MCP Tools Reference
 
-GoGraphCtx implements the **Model Context Protocol (MCP)** over stdio (`initialize`, `ping`, `tools/list`, `tools/call`) with both **newline-delimited JSON** and **`Content-Length`** framing. Rather than exposing raw graph queries or bloating LLM context with 30–50 overlapping tools, GoGraphCtx exposes **13 focused, read-only tools** with token budgets (`default: 4000`) and confidence metadata.
+GoGraphCtx implements the **Model Context Protocol (MCP)** over stdio (`initialize`, `ping`, `tools/list`, `tools/call`) with both **newline-delimited JSON** and **`Content-Length`** framing. Rather than exposing raw graph queries or bloating LLM context with 30–50 overlapping tools, GoGraphCtx exposes **14 focused, read-only tools** with token budgets (`default: 4000`) and confidence metadata.
 
 ---
 
-## Envelope Format (Returned by All 13 Tools)
+## Envelope Format (Returned by All 14 Tools)
 
 Every `tools/call` response wraps the tool result in a deterministic JSON envelope:
 
@@ -270,6 +270,31 @@ Example arguments:
   "symbol": "pkg::Service::Handle",
   "context_lines": 3,
   "max_lines": 80
+}
+```
+
+---
+
+## 14. `find_implementations`
+
+Find concrete types, subtypes, and methods implementing an interface, trait, mixin, base class, or method by traversing incoming `INHERITS` and `IMPLEMENTS` edges with hop depth and confidence tiers. A missing symbol returns `found: false`.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `symbol` | `string` | **Yes** | Interface, trait, mixin, class, or method name, qualified name, or UID hex |
+| `file` | `string` | No | Repository-relative path to disambiguate the symbol |
+| `transitive` | `boolean` | No | Include indirect subtypes/implementations up to `max_depth` (default `true`; set `false` for depth-1 direct only) |
+| `max_depth` | `integer` | No | Maximum traversal depth `1..10` when `transitive=true` (default `5`) |
+| `include_likely` | `boolean` | No | Include Tier 7 type-narrowed/likely edges (default `true`) |
+| `limit` | `integer` | No | Maximum entries `1..200` (default `50`) |
+
+Example arguments:
+
+```json
+{
+  "symbol": "pkg::StorageBackend",
+  "transitive": true,
+  "max_depth": 3
 }
 ```
 

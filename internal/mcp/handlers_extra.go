@@ -303,3 +303,127 @@ func (h *Handler) handleGetSymbolSource(v *graph.ReadView, rawArgs json.RawMessa
 		},
 	}, nil
 }
+
+func (h *Handler) handleFindImplementations(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
+	var args struct {
+		Symbol        string `json:"symbol"`
+		File          string `json:"file"`
+		Transitive    *bool  `json:"transitive"`
+		MaxDepth      int    `json:"max_depth"`
+		IncludeLikely *bool  `json:"include_likely"`
+		Limit         int    `json:"limit"`
+	}
+	if err := decodeToolArgs(rawArgs, &args); err != nil {
+		return ToolPayload{}, err
+	}
+	if strings.TrimSpace(args.Symbol) == "" {
+		return ToolPayload{}, fmt.Errorf("%w: symbol is required", ErrInvalidArgs)
+	}
+
+	transitive := true
+	if args.Transitive != nil {
+		transitive = *args.Transitive
+	}
+	depth := args.MaxDepth
+	if !transitive {
+		depth = 1
+	} else {
+		if depth <= 0 {
+			depth = defaultHierarchyDepth
+		}
+		if depth > maxImpactMaxDepth {
+			depth = maxImpactMaxDepth
+		}
+	}
+	includeLikely := true
+	if args.IncludeLikely != nil {
+		includeLikely = *args.IncludeLikely
+	}
+	limit := clampLimit(args.Limit, defaultToolLimit, maxToolLimit)
+
+	target, candidates, err := h.resolveTargetNodeWithOptions(v, args.Symbol, args.File, []graph.NodeKind{
+		graph.KindInterface, graph.KindClass, graph.KindModule, graph.KindStruct, graph.KindTypeAlias, graph.KindEnum, graph.KindFunction,
+	}, true)
+	if err != nil {
+		return ToolPayload{}, err
+	}
+	if len(candidates) > 1 {
+		return h.buildAmbiguousPayload(args.Symbol, candidates), nil
+	}
+	if target.UID.IsZero() {
+		return ToolPayload{
+			Summary: fmt.Sprintf("Symbol %q not found", args.Symbol),
+			BuildEnvelope: func(_ int) (int, any) {
+				return 0, map[string]any{"found": false, "symbol": args.Symbol}
+			},
+		}, nil
+	}
+
+	res := v.FindImplementations(target.UID, graph.ImplementationOptions{
+		Transitive:  transitive,
+		MaxDepth:    depth,
+		CertainOnly: !includeLikely,
+	})
+
+	total := len(res.Implementations)
+	capCount := min(total, limit)
+	preTruncated := total > limit
+
+	items := make([]ImplementationItemSummary, 0, capCount)
+	tiers := make([]graph.ResolutionTier, 0, capCount)
+	for i := 0; i < capCount; i++ {
+		e := res.Implementations[i]
+		var ownerSummary *SymbolSummary
+		if e.OwnerType != nil {
+			os := h.toSymbolSummary(*e.OwnerType)
+			ownerSummary = &os
+		}
+		items = append(items, ImplementationItemSummary{
+			Symbol:          h.toSymbolSummary(e.Node),
+			OwnerType:       ownerSummary,
+			Depth:           e.Depth,
+			Direct:          e.Direct,
+			Relation:        e.Relation.String(),
+			Tier:            e.Tier.String(),
+			EffectiveTier:   e.EffectiveTier.String(),
+			Confidence:      e.Confidence,
+			ConfidenceLabel: e.ConfidenceLabel,
+			Certain:         e.Certain,
+			Reason:          e.Reason,
+		})
+		tiers = append(tiers, e.EffectiveTier)
+	}
+
+	targetSummary := h.toSymbolSummary(target)
+	var ownerSummary *SymbolSummary
+	if res.OwnerType != nil {
+		os := h.toSymbolSummary(*res.OwnerType)
+		ownerSummary = &os
+	}
+
+	summary := fmt.Sprintf("Found %d implementation(s) of %s (%d certain, %d likely)", total, target.QName, res.CertainCount, res.LikelyCount)
+	return ToolPayload{
+		Summary:      summary,
+		Total:        total,
+		MaxItems:     len(items),
+		PreTruncated: preTruncated,
+		ItemTiers:    tiers,
+		BuildEnvelope: func(n int) (int, any) {
+			n = min(n, len(items))
+			env := map[string]any{
+				"found":           true,
+				"target":          targetSummary,
+				"is_method":       res.IsMethod,
+				"transitive":      res.Transitive,
+				"max_depth":       res.MaxDepth,
+				"certain_count":   res.CertainCount,
+				"likely_count":    res.LikelyCount,
+				"implementations": items[:n],
+			}
+			if ownerSummary != nil {
+				env["owner_type"] = ownerSummary
+			}
+			return n, env
+		},
+	}, nil
+}
