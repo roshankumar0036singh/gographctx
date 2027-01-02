@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/roshankumar0036singh/gographctx/internal/graph"
 )
 
 func TestRunStatsByTierAndByLanguage(t *testing.T) {
@@ -102,5 +104,69 @@ func TestRunStatsMixedGoRubyCSharp(t *testing.T) {
 	}
 	if !strings.Contains(txtOut.String(), "ruby=") {
 		t.Fatalf("expected ruby= in stats text output, got:\n%s", txtOut.String())
+	}
+}
+
+func TestRunStatsLang(t *testing.T) {
+	repo := t.TempDir()
+	for rel, body := range map[string]string{
+		"main.go":  "package main\n\nimport \"fmt\"\n\nfunc main() {\n\thelper()\n\thelper()\n\tfmt.Println()\n}\n\nfunc helper() {}\n",
+		"extra.go": "package main\n\nfunc extra() { helper() }\n",
+		"app.py":   "def work():\n    pass\n\n\ndef run():\n    work()\n    missing_thing()\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo, rel), []byte(body), 0o600); err != nil {
+			t.Fatalf("WriteFile(%q): %v", rel, err)
+		}
+	}
+	ctx := context.Background()
+	stats := func(args ...string) string {
+		t.Helper()
+		var out, errOut strings.Builder
+		if code := run(ctx, args, nil, &out, &errOut); code != 0 {
+			t.Fatalf("%v failed (%d): %s", args, code, errOut.String())
+		}
+		return out.String()
+	}
+	stats("index", repo, "--format", "json")
+
+	var got struct {
+		GraphStats graph.RepoStats                `json:"graph_stats"`
+		Languages  map[string]graph.LanguageStats `json:"languages"`
+	}
+	raw := stats("stats", repo, "--lang", "--format", "json")
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, raw)
+	}
+	goStats, py := got.Languages["go"], got.Languages["python"]
+	if goStats.Files != 2 || goStats.Functions != 3 || goStats.ResolvedCalls != 3 || goStats.ExternalCalls != 1 {
+		t.Errorf("unexpected go stats: %+v", goStats)
+	}
+	if py.Files != 1 || py.Functions != 2 || py.ResolvedCalls != 1 || py.ExternalCalls+py.AmbiguousCalls+py.UnresolvedCalls != 1 {
+		t.Errorf("unexpected python stats: %+v", py)
+	}
+	sites, nodes := 0, 0
+	for _, s := range got.Languages {
+		sites += s.ExternalCalls + s.AmbiguousCalls + s.UnresolvedCalls
+		nodes += s.Nodes
+	}
+	if sites != got.GraphStats.CallSiteCount {
+		t.Errorf("call sites by language = %d, want %d", sites, got.GraphStats.CallSiteCount)
+	}
+	for language, count := range got.GraphStats.NodesByLanguage {
+		nodes -= count
+		if _, ok := got.Languages[language]; !ok {
+			t.Errorf("missing language %q", language)
+		}
+	}
+	if nodes != 0 {
+		t.Errorf("node counts differ from nodes_by_language by %d", nodes)
+	}
+
+	text := stats("stats", repo, "--lang")
+	if !strings.Contains(text, "LANGUAGE") || strings.Index(text, "\n  go ") > strings.Index(text, "\n  python ") {
+		t.Errorf("expected a table sorted by language:\n%s", text)
+	}
+	if strings.Contains(stats("stats", repo, "--format", "json"), `"languages"`) {
+		t.Error("languages must be opt-in")
 	}
 }

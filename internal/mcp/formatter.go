@@ -1,9 +1,16 @@
 package mcp
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -272,6 +279,90 @@ func summarizeConfidence(tiers []graph.ResolutionTier) ConfidenceSummary {
 		cs.OverallLabel = "certain"
 	}
 	return cs
+}
+
+// compareRanked is the tie-break order for result lists: confidence (strongest
+// first), then file, start line and UID.
+func compareRanked(aConf, bConf float32, a, b SymbolSummary) int {
+	return cmp.Or(
+		cmp.Compare(bConf, aConf),
+		cmp.Compare(a.File, b.File),
+		cmp.Compare(a.StartLine, b.StartLine),
+		cmp.Compare(a.UID, b.UID),
+	)
+}
+
+// sortCallEdges orders get_callers and get_callees results.
+func sortCallEdges(items []CallEdgeSummary) {
+	slices.SortFunc(items, func(a, b CallEdgeSummary) int {
+		return cmp.Or(
+			compareRanked(a.Confidence, b.Confidence, a.Symbol, b.Symbol),
+			cmp.Compare(a.EdgeKind, b.EdgeKind), // one symbol can be linked twice
+		)
+	})
+}
+
+// sortImpactEntries orders get_impact results. BFS depth stays the primary key.
+func sortImpactEntries(items []ImpactEntry) {
+	slices.SortFunc(items, func(a, b ImpactEntry) int {
+		return cmp.Or(
+			cmp.Compare(a.Depth, b.Depth),
+			compareRanked(a.Confidence, b.Confidence, a.Symbol, b.Symbol),
+		)
+	})
+}
+
+const cursorVersion = "v1"
+
+// EncodeCursor returns an opaque, URL-safe cursor for a result offset. query is
+// any string that identifies the request, such as the tool name and filters; the
+// cursor only decodes against the same string.
+func EncodeCursor(query string, offset int) (string, error) {
+	if offset < 0 {
+		return "", fmt.Errorf("%w: negative cursor offset %d", ErrInvalidArgs, offset)
+	}
+	raw := cursorVersion + ":" + strconv.Itoa(offset) + ":" + queryDigest(query)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw)), nil
+}
+
+// DecodeCursor returns the offset held by cursor. An empty cursor means the
+// start. The query binding catches mix-ups; it is not a security check.
+func DecodeCursor(query, cursor string) (int, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	invalid := func(reason string) (int, error) {
+		return 0, fmt.Errorf("%w: invalid cursor: %s", ErrInvalidArgs, reason)
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(cursor)
+	if err != nil {
+		return invalid("not base64url")
+	}
+	version, rest, ok := strings.Cut(string(raw), ":")
+	if !ok {
+		return invalid("malformed")
+	}
+	if version != cursorVersion {
+		return invalid("unsupported version")
+	}
+	num, digest, ok := strings.Cut(rest, ":")
+	if !ok {
+		return invalid("malformed")
+	}
+	// Rejects signs and values that do not fit in an int.
+	offset, err := strconv.ParseUint(num, 10, strconv.IntSize-1)
+	if err != nil {
+		return invalid("bad offset")
+	}
+	if digest != queryDigest(query) {
+		return invalid("issued for a different query")
+	}
+	return int(offset), nil
+}
+
+func queryDigest(query string) string {
+	sum := sha256.Sum256([]byte(query))
+	return hex.EncodeToString(sum[:8])
 }
 
 func roundCoverage(v float64) float64 {

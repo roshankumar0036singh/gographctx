@@ -27,10 +27,12 @@ const DefaultHTTPAddr = "127.0.0.1:8765"
 
 const maxHTTPBodyBytes = 4 << 20 // 4 MiB
 
-// HTTPOptions configures the optional HTTP bearer authentication and remote-bind guard.
+// HTTPOptions configures the optional HTTP bearer authentication, remote-bind guard,
+// and CORS origin allowlist.
 type HTTPOptions struct {
 	AuthToken           string
 	AllowInsecureRemote bool
+	AllowedOrigins      []string // CORS origin allowlist; defaults to loopback origins (localhost/127.0.0.1/::1) when empty
 }
 
 // NormalizeHTTPListenAddr resolves shorthand addresses (e.g. ":8765" or "default")
@@ -92,7 +94,7 @@ func (s *Server) ServeHTTPWithOptions(ctx context.Context, addr string, options 
 
 	httpSrv := &http.Server{
 		Addr:              ln.Addr().String(),
-		Handler:           s.HTTPHandlerWithAuth(options.AuthToken),
+		Handler:           s.HTTPHandlerWithAuth(options.AuthToken, options.AllowedOrigins...),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -135,12 +137,17 @@ func (s *Server) HTTPHandler() http.Handler {
 }
 
 // HTTPHandlerWithAuth returns an HTTP handler protected by a bearer token when one is configured.
-func (s *Server) HTTPHandlerWithAuth(token string) http.Handler {
+// allowedOrigins is the CORS origin allowlist; when empty, only loopback origins are allowed.
+func (s *Server) HTTPHandlerWithAuth(token string, allowedOrigins ...string) http.Handler {
 	var (
 		sessMu   sync.RWMutex
 		sessions = make(map[string]struct{})
 	)
 	mux := http.NewServeMux()
+
+	originAllowed := func(origin string) bool {
+		return isAllowedOrigin(origin, allowedOrigins)
+	}
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -158,6 +165,11 @@ func (s *Server) HTTPHandlerWithAuth(token string) http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPBodyBytes)
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSONRPCErrorHTTP(w, http.StatusRequestEntityTooLarge, rpcErrInvalidRequest, "request body too large")
+				return
+			}
 			http.Error(w, fmt.Sprintf("read body: %v", err), http.StatusBadRequest)
 			return
 		}
@@ -255,7 +267,7 @@ func (s *Server) HTTPHandlerWithAuth(token string) http.Handler {
 	}
 
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
+		if !originAllowed(r.Header.Get("Origin")) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -277,7 +289,7 @@ func (s *Server) HTTPHandlerWithAuth(token string) http.Handler {
 	})
 
 	mux.HandleFunc("/sse", func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
+		if !originAllowed(r.Header.Get("Origin")) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -289,7 +301,7 @@ func (s *Server) HTTPHandlerWithAuth(token string) http.Handler {
 	})
 
 	mux.HandleFunc("/message", func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
+		if !originAllowed(r.Header.Get("Origin")) {
 			http.Error(w, "forbidden origin", http.StatusForbidden)
 			return
 		}
@@ -373,7 +385,7 @@ func wantsSSEOnly(accept string) bool {
 		!strings.Contains(lower, "*/*")
 }
 
-func isAllowedLocalOrigin(origin string) bool {
+func isAllowedOrigin(origin string, allowedOrigins []string) bool {
 	trimmed := strings.TrimSpace(origin)
 	if trimmed == "" {
 		return true
@@ -383,7 +395,39 @@ func isAllowedLocalOrigin(origin string) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	// Built-in safe defaults (loopback).
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	// User-specified CORS allowlist (--cors-origin).
+	for _, allowed := range allowedOrigins {
+		allowed = strings.TrimSpace(allowed)
+		if allowed == "" {
+			continue
+		}
+		// Exact origin match (scheme + host:port).
+		if strings.EqualFold(allowed, trimmed) {
+			return true
+		}
+		au, err := url.Parse(allowed)
+		if err != nil {
+			continue
+		}
+		if au.Scheme == "" {
+			// Bare hostname without a scheme: match hostname only.
+			if au2, perr := url.Parse("http://" + allowed); perr == nil {
+				if strings.ToLower(au2.Hostname()) == host {
+					return true
+				}
+			}
+			continue
+		}
+		// Origin with a scheme: match scheme + host:port exactly (no scheme/port downgrade).
+		if strings.EqualFold(au.Scheme, u.Scheme) && strings.EqualFold(au.Host, u.Host) {
+			return true
+		}
+	}
+	return false
 }
 
 func newHTTPSessionID() string {

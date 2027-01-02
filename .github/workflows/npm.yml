@@ -1,18 +1,14 @@
 name: Publish to npm & GitHub Packages
 
 on:
-  workflow_call:
-    inputs:
-      tag:
-        description: "Release tag to package and publish (e.g. v0.3.0)"
-        required: true
-        type: string
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to package and publish (e.g. v0.1.0)"
+        description: "Release tag to package and publish (e.g. v0.4.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.4.0"
 
 jobs:
   publish-github-packages:
@@ -39,7 +35,7 @@ jobs:
 
       - name: Build scoped npm package
         run: |
-          TAG="${{ inputs.tag || github.event.inputs.tag }}"
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
           python3 scripts/build_npm_packages.py \
             --version "$TAG" \
             --out-dir dist/npm-gh \
@@ -81,7 +77,7 @@ jobs:
 
       - name: Build npm package
         run: |
-          TAG="${{ inputs.tag || github.event.inputs.tag }}"
+          TAG="${{ github.event.inputs.tag || github.event.release.tag_name }}"
           python3 scripts/build_npm_packages.py \
             --version "$TAG" \
             --out-dir dist/npm-public \

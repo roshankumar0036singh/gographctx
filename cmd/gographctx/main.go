@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/roshankumar0036singh/gographctx/internal/config"
@@ -283,14 +284,17 @@ func runServe(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	var httpAddr string
+	var corsOrigins string
 	httpOptions := mcp.HTTPOptions{AuthToken: os.Getenv("GGCTX_HTTP_TOKEN")}
 	registerCommonFlags(fs, &cf, "json")
 	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
 	fs.StringVar(&httpOptions.AuthToken, "auth-token", httpOptions.AuthToken, "require this bearer token for HTTP requests (default: GGCTX_HTTP_TOKEN)")
 	fs.BoolVar(&httpOptions.AllowInsecureRemote, "allow-insecure-remote", false, "allow non-loopback HTTP binds without authentication")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true})); err != nil {
+	fs.StringVar(&corsOrigins, "cors-origin", "", "comma-separated allowed CORS origins (defaults to localhost/127.0.0.1/::1)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true, "cors-origin": true})); err != nil {
 		return 2
 	}
+	httpOptions.AllowedOrigins = parseCORSOrigins(corsOrigins)
 	if strings.TrimSpace(httpAddr) != "" {
 		if err := mcp.ValidateHTTPListenAddr(httpAddr, httpOptions); err != nil {
 			_, _ = fmt.Fprintf(errOut, "%v\n", err)
@@ -344,15 +348,18 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	var cf commonFlags
 	var noMCP bool
 	var httpAddr string
+	var corsOrigins string
 	httpOptions := mcp.HTTPOptions{AuthToken: os.Getenv("GGCTX_HTTP_TOKEN")}
 	registerCommonFlags(fs, &cf, "text")
 	fs.BoolVar(&noMCP, "no-mcp", false, "run file watcher only without stdio MCP server")
 	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
 	fs.StringVar(&httpOptions.AuthToken, "auth-token", httpOptions.AuthToken, "require this bearer token for HTTP requests (default: GGCTX_HTTP_TOKEN)")
 	fs.BoolVar(&httpOptions.AllowInsecureRemote, "allow-insecure-remote", false, "allow non-loopback HTTP binds without authentication")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true})); err != nil {
+	fs.StringVar(&corsOrigins, "cors-origin", "", "comma-separated allowed CORS origins (defaults to localhost/127.0.0.1/::1)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true, "cors-origin": true})); err != nil {
 		return 2
 	}
+	httpOptions.AllowedOrigins = parseCORSOrigins(corsOrigins)
 	if strings.TrimSpace(httpAddr) != "" {
 		if err := mcp.ValidateHTTPListenAddr(httpAddr, httpOptions); err != nil {
 			_, _ = fmt.Fprintf(errOut, "%v\n", err)
@@ -514,6 +521,8 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		_, _ = fmt.Fprintf(errOut, "resolve path: %v\n", err)
 		return 1
 	}
+	fileArg = queryPath(absRoot, fileArg)
+	targetArg = queryPath(absRoot, targetArg)
 	cfg, err := loadRepoConfig(absRoot, cf)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "load config: %v\n", err)
@@ -643,6 +652,7 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 	registerCommonFlags(fs, &cf, "text")
 	byTier := fs.Bool("by-tier", false, "include edge counts grouped by resolution tier")
 	byLanguage := fs.Bool("by-language", false, "include node counts grouped by language")
+	lang := fs.Bool("lang", false, "show files, functions, edges, and call status for each language")
 	audit := fs.Bool("audit", false, "show unresolved call patterns and call confidence counts")
 	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
 		return 2
@@ -708,6 +718,9 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 		if *byLanguage {
 			payload["by_language"] = repoStats.NodesByLanguage
 		}
+		if *lang {
+			payload["languages"] = g.LanguageBreakdown()
+		}
 		if *audit {
 			payload["audit"] = g.ResolutionAudit()
 		}
@@ -737,6 +750,9 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 			}
 			_, _ = fmt.Fprintf(out, "  Languages: %s\n", strings.Join(parts, ", "))
 		}
+	}
+	if *lang {
+		writeLanguageBreakdown(out, g.LanguageBreakdown())
 	}
 	if *audit {
 		writeResolutionAudit(out, g.ResolutionAudit())
@@ -772,6 +788,27 @@ func runStats(args []string, out io.Writer, errOut io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func writeLanguageBreakdown(out io.Writer, breakdown map[string]graph.LanguageStats) {
+	_, _ = fmt.Fprintln(out, "\nLanguages")
+	if len(breakdown) == 0 {
+		_, _ = fmt.Fprintln(out, "  (none)")
+		return
+	}
+	languages := make([]string, 0, len(breakdown))
+	for language := range breakdown {
+		languages = append(languages, language)
+	}
+	slices.Sort(languages)
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "  LANGUAGE\tFILES\tNODES\tFUNCTIONS\tEDGES\tRESOLVED\tEXTERNAL\tAMBIGUOUS\tUNRESOLVED")
+	for _, language := range languages {
+		s := breakdown[language]
+		_, _ = fmt.Fprintf(tw, "  %s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", language, s.Files, s.Nodes, s.Functions, s.Edges,
+			s.ResolvedCalls, s.ExternalCalls, s.AmbiguousCalls, s.UnresolvedCalls)
+	}
+	_ = tw.Flush()
 }
 
 func writeResolutionAudit(out io.Writer, audit graph.ResolutionAudit) {
@@ -816,18 +853,38 @@ func reorderFlagsBeforeArgs(args []string, valueFlags map[string]bool) []string 
 	return append(flags, positionals...)
 }
 
+// parseCORSOrigins splits a comma-separated --cors-origin value into a trimmed
+// allowlist of origins. Empty entries are ignored.
+func parseCORSOrigins(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func runExport(args []string, out io.Writer, errOut io.Writer) int {
 	var cf commonFlags
 	var outPath string
+	var includePrefix string
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	registerCommonFlags(fs, &cf, "text")
 	fs.StringVar(&outPath, "out", "", "destination bundle path (default <repo>.ggctx.tar.gz)")
+	fs.StringVar(&includePrefix, "include", "", "include only files matching this repository-relative path prefix")
 	reordered := reorderFlagsBeforeArgs(args, map[string]bool{
 		"config":  true,
 		"workers": true,
 		"format":  true,
 		"out":     true,
+		"include": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		return 2
@@ -860,7 +917,9 @@ func runExport(args []string, out io.Writer, errOut io.Writer) int {
 		_, _ = fmt.Fprintf(errOut, "resolve output path: %v\n", err)
 		return 1
 	}
-	meta, err := storage.ExportBundle(storeDir, filepath.Base(absRoot), absOut)
+	meta, err := storage.ExportBundleWithOptions(storeDir, filepath.Base(absRoot), absOut, storage.BundleExportOptions{
+		IncludePrefix: includePrefix,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "export bundle failed: %v\n", err)
 		return 1
@@ -957,8 +1016,8 @@ Commands:
   serve [path] [--http addr]   Start MCP JSON-RPC server over stdio or HTTP/SSE
   watch [path] [--http addr]   Watch repository changes and serve/update live graph
   query <tool> [args]          Run an MCP tool query against the indexed graph
-  stats <path> [--audit]       Display index statistics without tree-sitter overhead
-  export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
+  stats <path> [--lang] [--audit]  Display index statistics without tree-sitter overhead
+  export [path] [--out file] [--include prefix]   Export index + manifest to a portable .ggctx.tar.gz bundle
   import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
   clean [path]                 Remove index artifacts from the store directory
   doctor [path]                Validate config, ignore files, snapshot integrity, and print MCP snippet

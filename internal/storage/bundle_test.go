@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/roshankumar0036singh/gographctx/internal/graph"
@@ -62,6 +64,108 @@ func TestExportAndImportBundleRoundTrip(t *testing.T) {
 	}
 	if loaded.Stats().NodeCount != 2 {
 		t.Fatalf("expected 2 nodes in imported graph, got %+v", loaded.Stats())
+	}
+}
+
+func TestExportBundleWithIncludePrefix(t *testing.T) {
+	srcStore := filepath.Join(t.TempDir(), ".ggctx")
+	g := graph.New()
+	addNode := func(node graph.Node) graph.UID {
+		t.Helper()
+		uid, err := g.AddNode(node)
+		if err != nil {
+			t.Fatalf("AddNode failed: %v", err)
+		}
+		return uid
+	}
+	pkgFile := addNode(graph.Node{Kind: graph.KindFile, Name: "a.go", File: "pkg/a.go", StartLine: 1})
+	pkgFunc := addNode(graph.Node{Kind: graph.KindFunction, Name: "Alpha", QName: "pkg::Alpha", File: "pkg/a.go", StartLine: 3, EndLine: 6})
+	addNode(graph.Node{Kind: graph.KindFile, Name: "c.go", File: "pkgs/c.go", StartLine: 1})
+	siblingFunc := addNode(graph.Node{Kind: graph.KindFunction, Name: "Charlie", QName: "pkgs::Charlie", File: "pkgs/c.go", StartLine: 3, EndLine: 6})
+	if err := g.AddEdge(graph.Edge{Source: pkgFile, Target: pkgFunc, Kind: graph.EdgeContains, Tier: graph.TierStructural}); err != nil {
+		t.Fatalf("AddEdge in selected prefix: %v", err)
+	}
+	for _, site := range []graph.CallSite{
+		{Caller: pkgFunc, File: "pkg/a.go", Line: 4, CalleeExpr: "Missing", LookupKey: "Missing", Status: graph.CallStatusUnresolved, Tier: graph.TierUnresolved},
+		{Caller: siblingFunc, File: "pkgs/c.go", Line: 4, CalleeExpr: "Other", LookupKey: "Other", Status: graph.CallStatusUnresolved, Tier: graph.TierUnresolved},
+	} {
+		if err := g.AddCallSite(site); err != nil {
+			t.Fatalf("AddCallSite: %v", err)
+		}
+	}
+
+	store, err := OpenStore(srcStore, WriteOptions{Compress: true}, WALOptions{})
+	if err != nil {
+		t.Fatalf("OpenStore failed: %v", err)
+	}
+	if _, err := store.SaveSnapshot(g); err != nil {
+		t.Fatalf("SaveSnapshot failed: %v", err)
+	}
+	_ = store.Close()
+	manifest := `{"version":1,"files":{"pkg/a.go":{"size":10},"pkgs/c.go":{"size":20}}}`
+	if err := os.WriteFile(filepath.Join(srcStore, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("WriteFile manifest failed: %v", err)
+	}
+
+	bundlePath := filepath.Join(t.TempDir(), "scoped.ggctx.tar.gz")
+	meta, err := ExportBundleWithOptions(srcStore, "demo-repo", bundlePath, BundleExportOptions{IncludePrefix: "pkg"})
+	if err != nil {
+		t.Fatalf("ExportBundleWithOptions failed: %v", err)
+	}
+	if meta.IncludePrefix != "pkg" || meta.NodeCount != 2 || meta.EdgeCount != 1 || meta.CallSiteCount != 1 || !meta.HasManifest {
+		t.Fatalf("unexpected scoped export metadata: %+v", meta)
+	}
+
+	dstStore := filepath.Join(t.TempDir(), ".ggctx")
+	if _, err := ImportBundle(bundlePath, dstStore, false); err != nil {
+		t.Fatalf("ImportBundle scoped bundle failed: %v", err)
+	}
+	loaded, _, err := ReadSnapshot(filepath.Join(dstStore, SnapshotFileName))
+	if err != nil {
+		t.Fatalf("ReadSnapshot scoped bundle failed integrity validation: %v", err)
+	}
+	if stats := loaded.Stats(); stats.NodeCount != 2 || stats.EdgeCount != 1 || stats.CallSiteCount != 1 {
+		t.Fatalf("unexpected imported scoped graph stats: %+v", stats)
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(dstStore, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read imported manifest: %v", err)
+	}
+	var importedManifest struct {
+		Files map[string]json.RawMessage `json:"files"`
+	}
+	if err := json.Unmarshal(manifestBytes, &importedManifest); err != nil {
+		t.Fatalf("unmarshal imported manifest: %v", err)
+	}
+	if len(importedManifest.Files) != 1 || importedManifest.Files["pkg/a.go"] == nil {
+		t.Fatalf("scoped manifest contains out-of-prefix entries: %s", manifestBytes)
+	}
+}
+
+func TestExportBundleWithInvalidOrUnmatchedIncludePrefix(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), ".ggctx")
+	g := graph.New()
+	if _, err := g.AddNode(graph.Node{Kind: graph.KindFile, Name: "a.go", File: "pkg/a.go", StartLine: 1}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(storeDir, WriteOptions{}, WALOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveSnapshot(g); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+
+	for _, prefix := range []string{"/pkg", `C:\pkg`, "../pkg", "pkg/../other", "other"} {
+		t.Run(prefix, func(t *testing.T) {
+			_, err := ExportBundleWithOptions(storeDir, "repo", filepath.Join(t.TempDir(), "out.tar.gz"), BundleExportOptions{
+				IncludePrefix: prefix,
+			})
+			if err == nil {
+				t.Fatalf("expected include prefix %q to fail", prefix)
+			}
+		})
 	}
 }
 
@@ -178,5 +282,54 @@ func TestImportBundleAllowsRootDirAndSkipsUnknownEntries(t *testing.T) {
 	}
 	if meta.NodeCount != 1 {
 		t.Fatalf("expected 1 node, got %+v", meta)
+	}
+}
+
+func TestImportBundleRejectsDuplicateAndOversizedEntries(t *testing.T) {
+	entryCap, totalCap := maxBundleEntryBytes, maxBundleTotalBytes
+	maxBundleEntryBytes, maxBundleTotalBytes = 8, 12
+	t.Cleanup(func() { maxBundleEntryBytes, maxBundleTotalBytes = entryCap, totalCap })
+
+	cases := []struct {
+		name    string
+		entries []string
+		body    string
+		want    string
+	}{
+		{"entry over cap", []string{SnapshotFileName}, "123456789", "invalid entry size"},
+		{"total over cap", []string{"a.txt", "b.txt"}, "1234567", "uncompressed"},
+		{"duplicate snapshot", []string{SnapshotFileName, "./" + SnapshotFileName}, "1234", "duplicate"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			gz := gzip.NewWriter(&buf)
+			tw := tar.NewWriter(gz)
+			for _, name := range tc.entries {
+				hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(tc.body)), Typeflag: tar.TypeReg}
+				if err := tw.WriteHeader(hdr); err != nil {
+					t.Fatalf("WriteHeader: %v", err)
+				}
+				if _, err := tw.Write([]byte(tc.body)); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+			}
+			_ = tw.Close()
+			_ = gz.Close()
+			bundlePath := filepath.Join(t.TempDir(), "bad.ggctx.tar.gz")
+			if err := os.WriteFile(bundlePath, buf.Bytes(), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			dstStore := filepath.Join(t.TempDir(), ".ggctx")
+			_, err := ImportBundle(bundlePath, dstStore, true)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q error, got %v", tc.want, err)
+			}
+			if _, err := os.Stat(dstStore); !os.IsNotExist(err) {
+				t.Fatalf("rejected bundle must not create the store, stat: %v", err)
+			}
+		})
 	}
 }

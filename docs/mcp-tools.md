@@ -272,3 +272,60 @@ Example arguments:
   "max_lines": 80
 }
 ```
+
+---
+
+## Installation in Containers and Devcontainers
+
+GoGraphCtx is a single static binary. In a container or devcontainer you can install it in three ways.
+
+### npm (recommended for Node-based devcontainers)
+
+```bash
+npm install -g gographctx
+# or run without installing:
+npx gographctx version
+```
+
+The npm package downloads the matching release archive on first run and caches it under `$XDG_CACHE_HOME/gographctx` (Linux/macOS) or `%LOCALAPPDATA%\gographctx` (Windows). In a devcontainer, run the install from `postCreateCommand`:
+
+```json
+{
+  "postCreateCommand": "npm install -g gographctx"
+}
+```
+
+### go install
+
+```bash
+go install github.com/roshankumar0036singh/gographctx/cmd/gographctx@latest
+```
+
+Requires Go 1.25+. Make sure `$(go env GOPATH)/bin` (or `GOBIN`) is on `PATH`.
+
+### Release tarball
+
+Download the archive for your platform from [GitHub Releases](https://github.com/roshankumar0036singh/gographctx/releases), extract it, and place `gographctx` on `PATH`:
+
+```bash
+curl -fsSL https://github.com/roshankumar0036singh/gographctx/releases/latest/download/gographctx_<version>_linux_amd64.tar.gz | tar -xz
+sudo mv gographctx /usr/local/bin/
+```
+
+For Windows containers use the `.zip` archive and `gographctx.exe`.
+
+### Devcontainer tips
+
+- Index the repository using its in-container path (for example `/workspaces/<repo>`), not the host path.
+- Keep the `.ggctx/` directory on a persisted workspace volume so the index survives container rebuilds.
+- When the MCP client runs on the host but the server runs in the container, start the server with `gographctx serve --http 127.0.0.1:8765` and set `GGCTX_HTTP_TOKEN` (or `--auth-token`) so the client can connect securely.
+- If the client and server must share a filesystem, mount the repository into the container at a stable path and use that path in the MCP config.
+
+## Windows and WSL Path Troubleshooting
+
+- GoGraphCtx stores and returns repository-relative POSIX paths. On Windows, prefer forward slashes in config files or let the CLI normalize backslashes.
+- In JSON config files, escape backslashes (`C:\\path\\to\\repo`) or use forward slashes (`C:/path/to/repo`).
+- When running inside WSL, use the Linux path (`/home/user/repo` or `/mnt/c/...`) with the Linux binary. Do not point a Windows client at a `\\wsl$\...` path directly.
+- In a VS Code Remote (WSL) window, `${workspaceFolder}` resolves to the Linux path inside WSL and is the safest value to use.
+- If `gographctx` is not found, confirm that the directory containing the binary is on `PATH` for the same user and shell that launches the MCP client, then restart the client.
+- For multi-root workspaces, pass an explicit repository path instead of `${workspaceFolder}`.

@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "gographctx_version": "0.4.0",
+  "gographctx_tag": "v0.4.0",
+  "gographctx_commit": "0329a3fc52d52f194b1a4f788ee6a8b7b2f8d474",
+  "comparator": {
+    "name": "CodeGraphContext",
+    "cli": "cgc",
+    "version": "0.5.1",
+    "backend": "kuzudb"
+  },
+  "repositories": [
+    {
+      "id": "gin",
+      "language": "Go",
+      "repo": "gin-gonic/gin",
+      "url": "https://github.com/gin-gonic/gin.git",
+      "commit": "862fe25f18811e8f9aa81cc02e16dcc28647a9a0",
+      "scope": "full repository (102 Go files indexed by scip-go; 108 files total)",
+      "oracle": {
+        "tool": "scip-go",
+        "version": "v0.2.10",
+        "verification": "go/parser + go/ast CallExpr verification with enclosing named FuncDecl"
+      }
+    },
+    {
+      "id": "requests",
+      "language": "Python",
+      "repo": "psf/requests",
+      "url": "https://github.com/psf/requests.git",
+      "commit": "c184a0aa7339f34552864ca8adcd1b9b5191e9ea",
+      "scope": "src/requests library (19 of 37 repo files indexed by scip-python)",
+      "oracle": {
+        "tool": "scip-python",
+        "version": "0.6.8",
+        "verification": "Python stdlib ast.Call verification with enclosing FunctionDef/AsyncFunctionDef/<module>"
+      }
+    },
+    {
+      "id": "axios",
+      "language": "JavaScript",
+      "repo": "axios/axios",
+      "url": "https://github.com/axios/axios.git",
+      "commit": "5fbffd90be5d4bf87ca72e43652b7ad9582b78cd",
+      "scope": "repository JS files (263 JS/MJS/CJS files indexed via temporary checkJs tsconfig, node_modules/dist excluded)",
+      "oracle": {
+        "tool": "scip-typescript",
+        "version": "0.5.2",
+        "verification": "TypeScript 5.8 AST CallExpression/NewExpression verification with local symbol tracking"
+      }
+    },
+    {
+      "id": "zod",
+      "language": "TypeScript",
+      "repo": "colinhacks/zod",
+      "url": "https://github.com/colinhacks/zod.git",
+      "commit": "5a99d217c8632356dc8eebb9ba9cfc2259fcc936",
+      "scope": "monorepo workspace TS files (477 TS files indexed by scip-typescript)",
+      "oracle": {
+        "tool": "scip-typescript",
+        "version": "0.5.2",
+        "verification": "TypeScript 5.8 AST CallExpression/NewExpression verification with local symbol tracking"
+      }
+    },
+    {
+      "id": "http",
+      "language": "Rust",
+      "repo": "hyperium/http",
+      "url": "https://github.com/hyperium/http.git",
+      "commit": "c6381d593b8aeb05bb939c2a1911c8d887084429",
+      "scope": "full crate (25 Rust files across src/, tests/, benches/)",
+      "oracle": {
+        "tool": "rust-analyzer scip",
+        "version": "rustc 1.101.0 / rust-analyzer",
+        "verification": "EnclosingRange + source-verified call/macro/turbofish syntax check"
+      }
+    },
+    {
+      "id": "gson",
+      "language": "Java",
+      "repo": "google/gson",
+      "url": "https://github.com/google/gson.git",
+      "commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
+      "scope": "full Maven multi-module Java repository (271 Java files)",
+      "oracle": {
+        "tool": "structural-comparison",
+        "version": "n/a",
+        "verification": "Head-to-head GoGraphCtx vs CodeGraphContext throughput, storage, node/edge yield (no JDK SCIP oracle run on Windows host)"
+      }
+    },
+    {
+      "id": "csvhelper",
+      "language": "C#",
+      "repo": "JoshClose/CsvHelper",
+      "url": "https://github.com/JoshClose/CsvHelper.git",
+      "commit": "85f60c5ea6c117c9473788aeb79217231921a717",
+      "scope": "src/CsvHelper library project (57 C# files, 0 Roslyn compile errors)",
+      "oracle": {
+        "tool": "Roslyn MSBuildWorkspace",
+        "version": ".NET 10.0 SDK (net10.0 target)",
+        "verification": "SemanticModel invocation/creation extraction with net10.0 preprocessor symbols"
+      }
+    },
+    {
+      "id": "faraday",
+      "language": "Ruby",
+      "repo": "lostisland/faraday",
+      "url": "https://github.com/lostisland/faraday.git",
+      "commit": "37076766be77685a067568653fb8bb7a4e176850",
+      "scope": "lib/ directory (38 Ruby files)",
+      "oracle": {
+        "tool": "Ruby Runtime + Prism AST",
+        "version": "Ruby 4.1.0 + Prism",
+        "verification": "Live ObjectSpace MRO + source_location combined with Prism AST call traversal"
+      }
+    },
+    {
+      "id": "sinatra",
+      "language": "Ruby",
+      "repo": "sinatra/sinatra",
+      "url": "https://github.com/sinatra/sinatra.git",
+      "commit": "2e3f79139154b8bfdaad7ad516f35dcb0e70446a",
+      "scope": "lib/ directory (7 Ruby files)",
+      "oracle": {
+        "tool": "Ruby Runtime + Prism AST",
+        "version": "Ruby 4.1.0 + Prism",
+        "verification": "Live ObjectSpace MRO + source_location combined with Prism AST call traversal"
+      }
+    }
+  ]
+}

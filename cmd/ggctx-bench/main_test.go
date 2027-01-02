@@ -91,6 +91,19 @@ func TestResolveCLIBinaryPath(t *testing.T) {
 	}
 }
 
+func TestSerenaIndexComplete(t *testing.T) {
+	for out, want := range map[string]bool{
+		"Indexing...\nIndexed files per language: python=83\r\n":         true,
+		"Indexed files per language: python=0":                           false,
+		"Indexed files per language: python=82\nFailed to index 1 files": false,
+		"Indexing...": false,
+	} {
+		if serenaIndexComplete(out) != want {
+			t.Errorf("unexpected index status for %q", out)
+		}
+	}
+}
+
 func TestLoadBaselineReport(t *testing.T) {
 	tmpDir := t.TempDir()
 	validPath := filepath.Join(tmpDir, "baseline.json")
@@ -267,4 +280,95 @@ func TestCompareBaselineDeltaFormattingTable(t *testing.T) {
 			t.Fatalf("did not expect section 4 when baseline has no metrics:\n%s", md)
 		}
 	})
+}
+
+func TestSelectSCIPIndexerAndDominantLanguage(t *testing.T) {
+	cases := []struct {
+		name     string
+		corpus   string
+		files    []string
+		wantBin  string
+		wantArgs []string
+	}{
+		{
+			name:     "synthetic python keeps project version",
+			corpus:   "flask-synth",
+			wantBin:  "scip-python",
+			wantArgs: []string{"index", "--project-name", ".", "--project-version", "0.0.0-synthetic", "."},
+		},
+		{
+			name:     "custom ruby",
+			corpus:   "custom",
+			files:    []string{"lib/sinatra/base.rb", "lib/sinatra/show_exceptions.rb"},
+			wantBin:  "scip-ruby",
+			wantArgs: []string{},
+		},
+		{
+			name:     "custom csharp",
+			corpus:   "custom",
+			files:    []string{"src/CsvHelper/CsvReader.cs"},
+			wantBin:  "scip-dotnet",
+			wantArgs: []string{"index"},
+		},
+		{
+			name:     "custom javascript",
+			corpus:   "custom",
+			files:    []string{"lib/axios.js", "lib/core/Axios.mjs"},
+			wantBin:  "scip-typescript",
+			wantArgs: []string{"index"},
+		},
+		{
+			name:     "custom typescript",
+			corpus:   "custom",
+			files:    []string{"src/index.ts", "src/types.tsx"},
+			wantBin:  "scip-typescript",
+			wantArgs: []string{"index"},
+		},
+		{
+			name:     "custom rust",
+			corpus:   "custom",
+			files:    []string{"src/lib.rs"},
+			wantBin:  "rust-analyzer",
+			wantArgs: []string{"scip", "."},
+		},
+		{
+			name:     "custom java",
+			corpus:   "custom",
+			files:    []string{"gson/src/main/java/com/google/gson/Gson.java"},
+			wantBin:  "scip-java",
+			wantArgs: []string{"index"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, rel := range tc.files {
+				full := filepath.Join(dir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatalf("MkdirAll: %v", err)
+				}
+				if err := os.WriteFile(full, []byte("// stub\n"), 0o600); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+			}
+
+			gotBin, gotArgs := selectSCIPIndexer(dir, tc.corpus)
+			if gotBin != tc.wantBin {
+				t.Fatalf("selectSCIPIndexer bin = %q, want %q", gotBin, tc.wantBin)
+			}
+			wantArgs := append([]string(nil), tc.wantArgs...)
+			if tc.wantBin == "scip-python" {
+				wantArgs[2] = filepath.Base(dir)
+			}
+			if len(gotArgs) != len(wantArgs) {
+				t.Fatalf("selectSCIPIndexer args = %v, want %v", gotArgs, wantArgs)
+			}
+			for i := range wantArgs {
+				if gotArgs[i] != wantArgs[i] {
+					t.Fatalf("args[%d] = %q, want %q (all=%v)", i, gotArgs[i], wantArgs[i], gotArgs)
+				}
+			}
+		})
+	}
 }

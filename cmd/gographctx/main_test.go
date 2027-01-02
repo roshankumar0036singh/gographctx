@@ -413,6 +413,46 @@ func TestRunExportImportBundle(t *testing.T) {
 	}
 }
 
+func TestRunExportBundleWithIncludePrefix(t *testing.T) {
+	repo := createCLIFixtureRepo(t)
+	ctx := context.Background()
+	var out, errOut strings.Builder
+	if code := run(ctx, []string{"index", repo}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("index failed (%d): %s", code, errOut.String())
+	}
+
+	bundlePath := filepath.Join(t.TempDir(), "pkg.ggctx.tar.gz")
+	out.Reset()
+	errOut.Reset()
+	args := []string{"export", repo, "--include", "pkg", "--out", bundlePath, "--format", "json"}
+	if code := run(ctx, args, nil, &out, &errOut); code != 0 {
+		t.Fatalf("scoped export failed (%d): %s", code, errOut.String())
+	}
+	var response struct {
+		Metadata storage.BundleMetadata `json:"metadata"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &response); err != nil {
+		t.Fatalf("decode scoped export response: %v\n%s", err, out.String())
+	}
+	if response.Metadata.IncludePrefix != "pkg" || response.Metadata.NodeCount == 0 {
+		t.Fatalf("unexpected scoped export response: %+v", response.Metadata)
+	}
+
+	importedStore := filepath.Join(t.TempDir(), ".ggctx")
+	if _, err := storage.ImportBundle(bundlePath, importedStore, false); err != nil {
+		t.Fatalf("import scoped bundle: %v", err)
+	}
+	imported, _, err := storage.ReadSnapshot(filepath.Join(importedStore, storage.SnapshotFileName))
+	if err != nil {
+		t.Fatalf("verify imported scoped snapshot: %v", err)
+	}
+	for _, node := range imported.AllNodes() {
+		if node.File != "" && node.File != "pkg/repo.go" {
+			t.Fatalf("scoped bundle contains out-of-prefix node: %+v", node)
+		}
+	}
+}
+
 func TestRunClean(t *testing.T) {
 	ctx := context.Background()
 

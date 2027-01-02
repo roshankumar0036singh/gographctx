@@ -14,12 +14,14 @@ import (
 
 	"github.com/odvcencio/gotreesitter"
 	csharpgrammar "github.com/odvcencio/gotreesitter/grammars/c_sharp"
+	elixirgrammar "github.com/odvcencio/gotreesitter/grammars/elixir"
 	golanggrammar "github.com/odvcencio/gotreesitter/grammars/go"
 	javagrammar "github.com/odvcencio/gotreesitter/grammars/java"
 	jsgrammar "github.com/odvcencio/gotreesitter/grammars/javascript"
 	pythongrammar "github.com/odvcencio/gotreesitter/grammars/python"
 	rubygrammar "github.com/odvcencio/gotreesitter/grammars/ruby"
 	rustgrammar "github.com/odvcencio/gotreesitter/grammars/rust"
+	scalagrammar "github.com/odvcencio/gotreesitter/grammars/scala"
 	tsxgrammar "github.com/odvcencio/gotreesitter/grammars/tsx"
 	tsgrammar "github.com/odvcencio/gotreesitter/grammars/typescript"
 	"github.com/roshankumar0036singh/gographctx/internal/parser"
@@ -36,6 +38,8 @@ const (
 	LangRust       = "rust"
 	LangJava       = "java"
 	LangRuby       = "ruby"
+	LangElixir     = "elixir"
+	LangScala      = "scala"
 )
 
 var (
@@ -102,6 +106,16 @@ var builtinSpecs = []languageSpec{
 		name:       LangRuby,
 		extensions: []string{".rb"},
 		load:       rubygrammar.Language,
+	},
+	{
+		name:       LangElixir,
+		extensions: []string{".ex", ".exs"},
+		load:       elixirgrammar.Language,
+	},
+	{
+		name:       LangScala,
+		extensions: []string{".scala", ".sc"},
+		load:       scalagrammar.Language,
 	},
 }
 

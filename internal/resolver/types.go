@@ -37,10 +37,49 @@ func (tm *TypeMap) Set(scopeQName, varName string, info TypeInfo) {
 		bucket = make(map[string]TypeInfo)
 		tm.scopes[scopeQName] = bucket
 	}
-	if prev, exists := bucket[varName]; exists && prev.Confidence > info.Confidence {
-		return
+	if prev, exists := bucket[varName]; exists {
+		prevCallable := prev.CallableQName != "" || prev.AmbiguousCallable
+		nextCallable := info.CallableQName != "" || info.AmbiguousCallable
+		if prevCallable && nextCallable {
+			cands, count := mergeCallableCandidates(prev.CallableCandidates, prev.CallableQName, info.CallableCandidates, info.CallableQName)
+			if count > 1 {
+				info.AmbiguousCallable = true
+				info.CallableCandidates = cands
+				info.CallableQName = ""
+			} else if count == 1 {
+				info.CallableCandidates = cands
+			}
+		}
+		if prev.Confidence > info.Confidence && !info.AmbiguousCallable {
+			return
+		}
 	}
 	bucket[varName] = info
+}
+
+func mergeCallableCandidates(parts ...string) (string, int) {
+	var seen []string
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		for _, item := range strings.Split(p, "\n") {
+			if item == "" {
+				continue
+			}
+			dup := false
+			for _, ex := range seen {
+				if ex == item {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				seen = append(seen, item)
+			}
+		}
+	}
+	return strings.Join(seen, "\n"), len(seen)
 }
 
 // SetField records a known field/property type for classOrTypeName.
@@ -615,6 +654,9 @@ func resolveCallReturnType(
 		if ret, ok := fnReturnsByName[lv.InitReceiver+"::"+lv.InitCallee]; ok {
 			return ret, "", true
 		}
+		// Never fall back to bare unqualified method/function names when an explicit
+		// receiver (such as an external/stdlib module like `copy.copy`) failed to resolve.
+		return "", "", false
 	}
 
 	if ret, ok := fnReturnsByName[lv.InitCallee]; ok {

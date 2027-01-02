@@ -1,0 +1,360 @@
+[
+  {
+    "repo": "flask",
+    "commit": "2c1b30d0503cfb064f1cb252e6614a06915a362a",
+    "tool": "gographctx",
+    "index_ms": 1863.09,
+    "peak_mib": 116.65,
+    "calls": 1220,
+    "likely": 44,
+    "coverage": 0.5476422764227642,
+    "cases": [
+      {
+        "file": "src/flask/templating.py",
+        "caller": "render_template",
+        "expected": [
+          "src/flask/templating.py:_render"
+        ],
+        "actual": [
+          "src/flask/templating.py:_render"
+        ],
+        "ms": 84.41
+      },
+      {
+        "file": "src/flask/templating.py",
+        "caller": "render_template_string",
+        "expected": [
+          "src/flask/templating.py:_render"
+        ],
+        "actual": [
+          "src/flask/templating.py:_render"
+        ],
+        "ms": 83.87
+      },
+      {
+        "file": "src/flask/templating.py",
+        "caller": "stream_template",
+        "expected": [
+          "src/flask/templating.py:_stream"
+        ],
+        "actual": [
+          "src/flask/templating.py:_stream"
+        ],
+        "ms": 83.49
+      },
+      {
+        "file": "src/flask/templating.py",
+        "caller": "stream_template_string",
+        "expected": [
+          "src/flask/templating.py:_stream"
+        ],
+        "actual": [
+          "src/flask/templating.py:_stream"
+        ],
+        "ms": 86.38
+      }
+    ],
+    "tp": 4,
+    "fp": 0,
+    "fn": 0,
+    "median_ms": 84.14
+  },
+  {
+    "repo": "flask",
+    "commit": "2c1b30d0503cfb064f1cb252e6614a06915a362a",
+    "tool": "cgc",
+    "index_ms": 140015.98,
+    "peak_mib": 1163.7,
+    "calls": 1407,
+    "cases": [
+      {
+        "file": "src/flask/templating.py",
+        "caller": "render_template",
+        "expected": [
+          "src/flask/templating.py:_render"
+        ],
+        "actual": [
+          "src/flask/templating.py:_render"
+        ],
+        "ms": 4329.18
+      },
+      {
+        "file": "src/flask/templating.py",
+        "caller": "render_template_string",
+        "expected": [
+          "src/flask/templating.py:_render"
+        ],
+        "actual": [
+          "src/flask/templating.py:_render"
+        ],
+        "ms": 4287.52
+      },
+      {
+        "file": "src/flask/templating.py",
+        "caller": "stream_template",
+        "expected": [
+          "src/flask/templating.py:_stream"
+        ],
+        "actual": [
+          "src/flask/templating.py:_stream"
+        ],
+        "ms": 4333.59
+      },
+      {
+        "file": "src/flask/templating.py",
+        "caller": "stream_template_string",
+        "expected": [
+          "src/flask/templating.py:_stream"
+        ],
+        "actual": [
+          "src/flask/templating.py:_stream"
+        ],
+        "ms": 3957.99
+      }
+    ],
+    "tp": 4,
+    "fp": 0,
+    "fn": 0,
+    "median_ms": 4308.35
+  },
+  {
+    "repo": "gin",
+    "commit": "75ccf94d605a05fe24817fc2f166f6f2959d5cea",
+    "tool": "gographctx",
+    "index_ms": 2798.47,
+    "peak_mib": 360.62,
+    "calls": 1833,
+    "likely": 98,
+    "coverage": 0.8278569351555685,
+    "cases": [
+      {
+        "file": "routergroup.go",
+        "caller": "gin::RouterGroup::Group",
+        "expected": [
+          "routergroup.go:combineHandlers",
+          "routergroup.go:calculateAbsolutePath"
+        ],
+        "actual": [
+          "routergroup.go:calculateAbsolutePath",
+          "routergroup.go:combineHandlers"
+        ],
+        "ms": 95.23
+      },
+      {
+        "file": "routergroup.go",
+        "caller": "handle",
+        "expected": [
+          "routergroup.go:calculateAbsolutePath",
+          "routergroup.go:combineHandlers",
+          "gin.go:addRoute",
+          "routergroup.go:returnObj"
+        ],
+        "actual": [
+          "gin.go:addRoute",
+          "routergroup.go:calculateAbsolutePath",
+          "routergroup.go:combineHandlers",
+          "routergroup.go:returnObj"
+        ],
+        "ms": 99.07
+      },
+      {
+        "file": "context.go",
+        "caller": "AbortWithStatusJSON",
+        "expected": [
+          "context.go:Abort",
+          "context.go:JSON"
+        ],
+        "actual": [
+          "context.go:Abort",
+          "context.go:JSON"
+        ],
+        "ms": 102.5
+      },
+      {
+        "file": "context.go",
+        "caller": "BindJSON",
+        "expected": [
+          "context.go:MustBindWith"
+        ],
+        "actual": [
+          "context.go:MustBindWith"
+        ],
+        "ms": 95.73
+      }
+    ],
+    "tp": 9,
+    "fp": 0,
+    "fn": 0,
+    "median_ms": 97.4
+  },
+  {
+    "repo": "gin",
+    "commit": "75ccf94d605a05fe24817fc2f166f6f2959d5cea",
+    "tool": "cgc",
+    "index_ms": 47169.53,
+    "peak_mib": 861.25,
+    "calls": 1395,
+    "cases": [
+      {
+        "file": "routergroup.go",
+        "caller": "gin::RouterGroup::Group",
+        "expected": [
+          "routergroup.go:combineHandlers",
+          "routergroup.go:calculateAbsolutePath"
+        ],
+        "actual": [],
+        "ms": 3699.06
+      },
+      {
+        "file": "routergroup.go",
+        "caller": "handle",
+        "expected": [
+          "routergroup.go:calculateAbsolutePath",
+          "routergroup.go:combineHandlers",
+          "gin.go:addRoute",
+          "routergroup.go:returnObj"
+        ],
+        "actual": [],
+        "ms": 3826.57
+      },
+      {
+        "file": "context.go",
+        "caller": "AbortWithStatusJSON",
+        "expected": [
+          "context.go:Abort",
+          "context.go:JSON"
+        ],
+        "actual": [],
+        "ms": 4348.22
+      },
+      {
+        "file": "context.go",
+        "caller": "BindJSON",
+        "expected": [
+          "context.go:MustBindWith"
+        ],
+        "actual": [],
+        "ms": 4473.57
+      }
+    ],
+    "tp": 0,
+    "fp": 0,
+    "fn": 9,
+    "median_ms": 4087.3950000000004
+  },
+  {
+    "repo": "axios",
+    "commit": "b2cb45d5a533a5465c99559b16987e4d5fc08cbc",
+    "tool": "gographctx",
+    "index_ms": 2968.38,
+    "peak_mib": 144.9,
+    "calls": 355,
+    "likely": 9,
+    "coverage": 0.2985979537703676,
+    "cases": [
+      {
+        "file": "lib/core/buildFullPath.js",
+        "caller": "buildFullPath",
+        "expected": [
+          "lib/helpers/isAbsoluteURL.js:isAbsoluteURL",
+          "lib/helpers/combineURLs.js:combineURLs"
+        ],
+        "actual": [
+          "lib/helpers/combineURLs.js:combineURLs",
+          "lib/helpers/isAbsoluteURL.js:isAbsoluteURL"
+        ],
+        "ms": 109.95
+      },
+      {
+        "file": "lib/helpers/isAxiosError.js",
+        "caller": "isAxiosError",
+        "expected": [
+          "lib/utils.js:isObject"
+        ],
+        "actual": [],
+        "ms": 560.98
+      },
+      {
+        "file": "lib/utils.js",
+        "caller": "isStream",
+        "expected": [
+          "lib/utils.js:isObject",
+          "lib/utils.js:isFunction"
+        ],
+        "actual": [
+          "lib/utils.js:isObject"
+        ],
+        "ms": 149.66
+      },
+      {
+        "file": "lib/utils.js",
+        "caller": "isFormData",
+        "expected": [
+          "lib/utils.js:isFunction",
+          "lib/utils.js:kindOf"
+        ],
+        "actual": [],
+        "ms": 66.89
+      }
+    ],
+    "tp": 3,
+    "fp": 0,
+    "fn": 4,
+    "median_ms": 129.805
+  },
+  {
+    "repo": "axios",
+    "commit": "b2cb45d5a533a5465c99559b16987e4d5fc08cbc",
+    "tool": "cgc",
+    "index_ms": 65668.03,
+    "peak_mib": 894.5,
+    "calls": 238,
+    "cases": [
+      {
+        "file": "lib/core/buildFullPath.js",
+        "caller": "buildFullPath",
+        "expected": [
+          "lib/helpers/isAbsoluteURL.js:isAbsoluteURL",
+          "lib/helpers/combineURLs.js:combineURLs"
+        ],
+        "actual": [],
+        "ms": 3689.81
+      },
+      {
+        "file": "lib/helpers/isAxiosError.js",
+        "caller": "isAxiosError",
+        "expected": [
+          "lib/utils.js:isObject"
+        ],
+        "actual": [],
+        "ms": 4032.98
+      },
+      {
+        "file": "lib/utils.js",
+        "caller": "isStream",
+        "expected": [
+          "lib/utils.js:isObject",
+          "lib/utils.js:isFunction"
+        ],
+        "actual": [
+          "lib/utils.js:isObject"
+        ],
+        "ms": 4062.6
+      },
+      {
+        "file": "lib/utils.js",
+        "caller": "isFormData",
+        "expected": [
+          "lib/utils.js:isFunction",
+          "lib/utils.js:kindOf"
+        ],
+        "actual": [],
+        "ms": 3968.99
+      }
+    ],
+    "tp": 1,
+    "fp": 0,
+    "fn": 6,
+    "median_ms": 4000.9849999999997
+  }
+]

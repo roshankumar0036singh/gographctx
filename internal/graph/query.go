@@ -183,6 +183,19 @@ type RepoStats struct {
 	ResolutionCoverage float64                `json:"resolution_coverage"` // resolved calls / (resolved + unresolved/ambiguous calls) in [0, 1]
 }
 
+// LanguageStats holds the counts for one language. Edges and call sites belong to the language of the
+// calling (source) symbol. ResolvedCalls counts call occurrences, as in RepoStats.ResolutionCoverage.
+type LanguageStats struct {
+	Files           int `json:"files"`
+	Nodes           int `json:"nodes"`
+	Functions       int `json:"functions"`
+	Edges           int `json:"edges"`
+	ResolvedCalls   int `json:"resolved_calls"`
+	ExternalCalls   int `json:"external_calls"`
+	AmbiguousCalls  int `json:"ambiguous_calls"`
+	UnresolvedCalls int `json:"unresolved_calls"`
+}
+
 // AuditPattern is the frequency of a recorded unresolved reason or callee expression.
 type AuditPattern struct {
 	Pattern string `json:"pattern"`
@@ -283,11 +296,35 @@ func (g *Graph) SearchWithStats(q SearchQuery) SearchResult {
 	return g.searchLocked(q)
 }
 
+// CallSiteQuery filters recorded call sites. File is an exact indexed path,
+// Caller is an exact symbol UID, and Statuses selects one or more statuses.
+// Empty fields do not restrict the query; non-empty filters are combined with AND.
+type CallSiteQuery struct {
+	File     string
+	Caller   UID
+	Statuses []CallStatus
+}
+
+// FilterCallSites returns detached copies of matching call sites in the same
+// deterministic source order as GetCallSites.
+func (g *Graph) FilterCallSites(q CallSiteQuery) []CallSite {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.filterCallSitesLocked(q)
+}
+
 // Stats returns aggregate node, edge, language, call-site, and resolution coverage metrics.
 func (g *Graph) Stats() RepoStats {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return g.statsLocked()
+}
+
+// LanguageBreakdown returns file, node, edge, and call counts for each indexed language.
+func (g *Graph) LanguageBreakdown() map[string]LanguageStats {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.languageBreakdownLocked()
 }
 
 // ResolutionAudit computes call confidence counts and the most frequent outstanding call patterns.
@@ -326,6 +363,15 @@ func (v *ReadView) SearchWithStats(q SearchQuery) SearchResult { return v.g.sear
 func (v *ReadView) Stats() RepoStats                           { return v.g.statsLocked() }
 
 func (v *ReadView) ResolutionAudit() ResolutionAudit { return v.g.resolutionAuditLocked() }
+
+func (v *ReadView) LanguageBreakdown() map[string]LanguageStats {
+	return v.g.languageBreakdownLocked()
+}
+
+// FilterCallSites performs the filtered query under the existing ReadView lock.
+func (v *ReadView) FilterCallSites(q CallSiteQuery) []CallSite {
+	return v.g.filterCallSitesLocked(q)
+}
 
 // ---------- Internal Query Implementations (Lock Held) ----------
 
@@ -1101,6 +1147,28 @@ func (g *Graph) searchLocked(q SearchQuery) SearchResult {
 	return res
 }
 
+func (g *Graph) filterCallSitesLocked(q CallSiteQuery) []CallSite {
+	var sites []CallSite
+	if q.File != "" {
+		sites = g.getCallSitesByFileLocked(q.File)
+	} else if !q.Caller.IsZero() {
+		// Use the caller index for symbol-only queries instead of scanning
+		// every call site in the repository.
+		for _, idx := range g.callSitesByCaller[q.Caller] {
+			if idx < len(g.callSites) && !g.callSites[idx].Caller.IsZero() {
+				sites = append(sites, g.callSites[idx].Clone())
+			}
+		}
+		sortCallSites(sites)
+	} else {
+		sites = g.getCallSitesLocked()
+	}
+	return slices.DeleteFunc(sites, func(site CallSite) bool {
+		return (!q.Caller.IsZero() && site.Caller != q.Caller) ||
+			(len(q.Statuses) != 0 && !slices.Contains(q.Statuses, site.Status))
+	})
+}
+
 func (g *Graph) statsLocked() RepoStats {
 	stats := RepoStats{
 		NodesByKind:       make(map[NodeKind]int),
@@ -1164,6 +1232,75 @@ func (g *Graph) statsLocked() RepoStats {
 		stats.ResolutionCoverage = float64(resolvedCalls) / float64(denom)
 	}
 	return stats
+}
+
+func (g *Graph) languageBreakdownLocked() map[string]LanguageStats {
+	type fileLanguage struct{ file, language string }
+	files := make(map[fileLanguage]bool)
+	out := make(map[string]LanguageStats)
+	update := func(language string, change func(*LanguageStats)) {
+		if language == "" {
+			return // e.g. placeholder nodes for external packages
+		}
+		stats := out[language]
+		change(&stats)
+		out[language] = stats
+	}
+
+	for i := range g.nodes {
+		n := &g.nodes[i]
+		if !n.Kind.IsValid() {
+			continue
+		}
+		key := fileLanguage{n.File, n.Language}
+		newFile := n.File != "" && !files[key]
+		files[key] = true
+		update(n.Language, func(s *LanguageStats) {
+			s.Nodes++
+			if newFile {
+				s.Files++
+			}
+			if n.Kind == KindFunction {
+				s.Functions++
+			}
+		})
+	}
+	for i := range g.edges {
+		e := &g.edges[i]
+		if !e.alive() {
+			continue
+		}
+		update(g.nodes[e.source].Language, func(s *LanguageStats) {
+			s.Edges++
+			if e.kind.IsCall() {
+				s.ResolvedCalls++
+				if e.hasPrimary {
+					s.ResolvedCalls += len(e.extraSites)
+				}
+			}
+		})
+	}
+	for i := range g.callSites {
+		cs := &g.callSites[i]
+		if cs.Caller.IsZero() {
+			continue
+		}
+		caller, ok := g.uidToID[cs.Caller]
+		if !ok {
+			continue
+		}
+		update(g.nodes[caller].Language, func(s *LanguageStats) {
+			switch cs.Status {
+			case CallStatusExternal:
+				s.ExternalCalls++
+			case CallStatusAmbiguous:
+				s.AmbiguousCalls++
+			case CallStatusUnresolved:
+				s.UnresolvedCalls++
+			}
+		})
+	}
+	return out
 }
 
 func (g *Graph) resolutionAuditLocked() ResolutionAudit {

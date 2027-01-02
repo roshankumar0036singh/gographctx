@@ -122,6 +122,17 @@ impl Greeter {
 			source:   `namespace Demo { public class Greeter { public string Hello(string name) => "Hello " + name; } }`,
 		},
 		{
+			lang:     LangScala,
+			filePath: "src/Greeter.scala",
+			rootType: "compilation_unit",
+			source: `package com.example
+
+case class Greeter(name: String) {
+  def hello(target: String): String = s"hello $target from $name"
+}
+`,
+		},
+		{
 			lang:     LangJava,
 			filePath: "src/Greeter.java",
 			rootType: "program",
@@ -178,7 +189,7 @@ public class Greeter {
 }
 
 func TestLanguageAndExtensionDiscovery(t *testing.T) {
-	wantLangs := []string{LangCSharp, LangGo, LangJava, LangJavaScript, LangPython, LangRuby, LangRust, LangTSX, LangTypeScript}
+	wantLangs := []string{LangCSharp, LangElixir, LangGo, LangJava, LangJavaScript, LangPython, LangRuby, LangRust, LangScala, LangTSX, LangTypeScript}
 	if got := SupportedLanguages(); !slices.Equal(got, wantLangs) {
 		t.Fatalf("SupportedLanguages() = %v, want %v", got, wantLangs)
 	}
@@ -199,6 +210,10 @@ func TestLanguageAndExtensionDiscovery(t *testing.T) {
 		"Greeter.CS":       LangCSharp,
 		"Application.JAVA": LangJava,
 		"lib.rb":           LangRuby,
+		"app.ex":           LangElixir,
+		"mix.exs":          LangElixir,
+		"Main.scala":       LangScala,
+		"build.sc":         LangScala,
 	}
 	for path, want := range cases {
 		got, ok := DetectLanguage(path)

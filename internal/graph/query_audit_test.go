@@ -71,3 +71,78 @@ func TestTopAuditPatternsLimitAndOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterCallSites(t *testing.T) {
+	var empty Graph
+	if got := empty.FilterCallSites(CallSiteQuery{}); len(got) != 0 {
+		t.Fatalf("empty graph returned %v", got)
+	}
+
+	g := New()
+	callerA, callerB := UID{1}, UID{2}
+	candidate := UID{3}
+	// Deliberately insert out of source order, with another caller in the
+	// same file and all three valid statuses. Dynamic sites retain the
+	// unresolved status and their original reason.
+	sites := []CallSite{
+		{Caller: callerB, File: "b.go", Line: 1, Status: CallStatusUnresolved},
+		{Caller: callerA, File: "a.go", Line: 30, Status: CallStatusExternal},
+		{Caller: callerB, File: "a.go", Line: 20, Status: CallStatusAmbiguous, Candidates: []UID{candidate}},
+		{Caller: callerA, File: "a.go", Line: 10, Status: CallStatusUnresolved, Reason: "dynamic dispatch"},
+		{Caller: callerA, File: "a.go.bak", Line: 1, Status: CallStatusUnresolved},
+	}
+	for i := range sites {
+		sites[i].LookupKey = "call"
+		sites[i].Tier = TierUnresolved
+		if err := g.AddCallSite(sites[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		name  string
+		query CallSiteQuery
+		want  []CallSite
+	}{
+		{"all", CallSiteQuery{}, []CallSite{sites[3], sites[2], sites[1], sites[4], sites[0]}},
+		{"file", CallSiteQuery{File: "a.go"}, []CallSite{sites[3], sites[2], sites[1]}},
+		{"caller", CallSiteQuery{Caller: callerB}, []CallSite{sites[2], sites[0]}},
+		{"unresolved", CallSiteQuery{Statuses: []CallStatus{CallStatusUnresolved}}, []CallSite{sites[3], sites[4], sites[0]}},
+		{"external", CallSiteQuery{Statuses: []CallStatus{CallStatusExternal}}, []CallSite{sites[1]}},
+		{"file and statuses", CallSiteQuery{File: "a.go", Statuses: []CallStatus{CallStatusUnresolved, CallStatusAmbiguous}}, []CallSite{sites[3], sites[2]}},
+		{"all filters", CallSiteQuery{File: "a.go", Caller: callerB, Statuses: []CallStatus{CallStatusAmbiguous}}, []CallSite{sites[2]}},
+		{"mismatched filters", CallSiteQuery{File: "a.go", Caller: callerA, Statuses: []CallStatus{CallStatusAmbiguous}}, nil},
+		{"missing file", CallSiteQuery{File: "missing.go"}, nil},
+		{"missing caller", CallSiteQuery{Caller: UID{9}}, nil},
+		{"unknown status", CallSiteQuery{Statuses: []CallStatus{CallStatusUnknown}}, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(got []CallSite) {
+				t.Helper()
+				if !slices.EqualFunc(got, tc.want, func(a, b CallSite) bool { return reflect.DeepEqual(a, b) }) {
+					t.Fatalf("filtered sites = %+v, want %+v", got, tc.want)
+				}
+			}
+			check(g.FilterCallSites(tc.query))
+			g.View(func(v *ReadView) {
+				check(v.FilterCallSites(tc.query))
+			})
+		})
+	}
+
+	matches := g.FilterCallSites(CallSiteQuery{Statuses: []CallStatus{CallStatusAmbiguous}})
+	matches[0].Candidates[0] = UID{9}
+	matches[0].Reason = "modified"
+	if got := g.FilterCallSites(CallSiteQuery{Statuses: []CallStatus{CallStatusAmbiguous}}); !reflect.DeepEqual(got, []CallSite{sites[2]}) {
+		t.Fatalf("mutating results changed stored site: %+v", got)
+	}
+
+	g.RemoveFile("a.go")
+	if got := g.FilterCallSites(CallSiteQuery{File: "a.go"}); len(got) != 0 {
+		t.Fatalf("removed file still has sites: %+v", got)
+	}
+	if got := g.FilterCallSites(CallSiteQuery{Caller: callerB}); !reflect.DeepEqual(got, []CallSite{sites[0]}) {
+		t.Fatalf("removing file affected another file: %+v", got)
+	}
+}

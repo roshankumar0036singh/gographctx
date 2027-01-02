@@ -419,3 +419,106 @@ func TestRubyResolverReopenedNamespacesSingletonDisambiguationAndBareIdents(t *t
 		}
 	}
 }
+
+func TestRubyResolverTrackAClassNewAliasesAndTierNarrowing(t *testing.T) {
+	assertEdge := func(t *testing.T, result *resolver.FileResolution, target string, kind graph.EdgeKind, tier graph.ResolutionTier) {
+		t.Helper()
+		for _, call := range result.Resolved {
+			if call.TargetQName == target && call.EdgeKind == kind && call.Tier == tier {
+				return
+			}
+		}
+		t.Fatalf("missing %s to %s at tier %s; resolved=%+v unresolved=%+v", kind, target, tier, result.Resolved, result.Unresolved)
+	}
+
+	files := []*parser.ParsedFile{
+		{
+			Path:     "app/models.rb",
+			Package:  "app",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				{Name: "Session", QName: "app::Session", Kind: graph.KindClass, StartLine: 1},
+				{Name: "Client", QName: "app::Client", Kind: graph.KindClass, StartLine: 6},
+				{Name: "AltClient", QName: "app::AltClient", Kind: graph.KindClass, StartLine: 14},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "send_req", QName: "app::Session::send_req", Kind: graph.KindFunction, ReceiverType: "Session", IsMethod: true, StartLine: 2},
+				{Name: "open_session", QName: "app::Client::open_session", Kind: graph.KindFunction, ReceiverType: "Client", ReturnType: "Session", IsMethod: true, StartLine: 7},
+				{Name: "ping", QName: "app::Client::ping", Kind: graph.KindFunction, ReceiverType: "Client", IsMethod: true, StartLine: 10},
+				{Name: "ping", QName: "app::AltClient::ping", Kind: graph.KindFunction, ReceiverType: "AltClient", IsMethod: true, StartLine: 15},
+			},
+		},
+		{
+			Path:     "app/service.rb",
+			Package:  "app",
+			Language: "ruby",
+			Classes: []parser.ParsedClass{
+				{Name: "Service", QName: "app::Service", Kind: graph.KindClass, StartLine: 1},
+			},
+			Functions: []parser.ParsedFunction{
+				{Name: "build", QName: "app::Service::build", Kind: graph.KindFunction, Receiver: "self", ReceiverType: "Service", IsMethod: true, Decorators: []string{"ruby:singleton"}, StartLine: 2},
+				{Name: "run", QName: "app::Service::run", Kind: graph.KindFunction, ReceiverType: "Service", IsMethod: true, StartLine: 6},
+				{Name: "initialize", QName: "app::Service::initialize", Kind: graph.KindFunction, ReceiverType: "Service", IsMethod: true, IsConstructor: true, StartLine: 16},
+				{Name: "swap", QName: "app::Service::swap", Kind: graph.KindFunction, ReceiverType: "Service", IsMethod: true, StartLine: 21},
+			},
+			LocalVars: []parser.ParsedLocalVar{
+				// self.new inside class method resolves directly to enclosing class Service (CALLS / TierReceiverType).
+				{ScopeQName: "app::Service::build", Name: "svc", InitReceiver: "self", InitCallee: "new", IsConstructor: true, Line: 3},
+				// @client = Client.new in initialize (below run!) aliased by c = @client inside run (LIKELY_CALLS / TierTypeNarrowed).
+				{ScopeQName: "app::Service::initialize", Name: "@client", InitReceiver: "Client", InitCallee: "new", IsConstructor: true, Line: 17},
+				{ScopeQName: "app::Service::run", Name: "c", InitAlias: "@client", Line: 7},
+				// Chained return-type inference from aliased @client and Class.new.method (LIKELY_CALLS / TierTypeNarrowed).
+				{ScopeQName: "app::Service::run", Name: "sess", InitReceiver: "@client", InitCallee: "open_session", Line: 8},
+				{ScopeQName: "app::Service::run", Name: "direct_sess", InitReceiver: "Client.new", InitCallee: "open_session", Line: 9},
+				// Polymorphic @alt_client assigned two distinct classes downgrades to LIKELY_CALLS (TierTypeNarrowed).
+				{ScopeQName: "app::Service::initialize", Name: "@alt_client", InitReceiver: "Client", InitCallee: "new", IsConstructor: true, Line: 18},
+				{ScopeQName: "app::Service::swap", Name: "@alt_client", InitReceiver: "AltClient", InitCallee: "new", IsConstructor: true, Line: 22},
+				// Dynamic / unknown constructor receiver must stay unresolved.
+				{ScopeQName: "app::Service::run", Name: "dyn", InitReceiver: "unknown_klass", InitCallee: "new", IsConstructor: true, Line: 10},
+			},
+			Calls: []parser.ParsedCall{
+				{CallerQName: "app::Service::build", CalleeName: "run", ReceiverName: "svc", IsMethodCall: true, Line: 4},
+				{CallerQName: "app::Service::run", CalleeName: "ping", ReceiverName: "c", IsMethodCall: true, Line: 11},
+				{CallerQName: "app::Service::run", CalleeName: "send_req", ReceiverName: "sess", IsMethodCall: true, Line: 12},
+				{CallerQName: "app::Service::run", CalleeName: "send_req", ReceiverName: "direct_sess", IsMethodCall: true, Line: 13},
+				{CallerQName: "app::Service::run", CalleeName: "ping", ReceiverName: "@alt_client", IsMethodCall: true, Line: 14},
+				// Negative cases: unknown constructor and dynamic send/public_send remain unresolved.
+				{CallerQName: "app::Service::run", CalleeName: "ping", ReceiverName: "dyn", IsMethodCall: true, Line: 15},
+				{CallerQName: "app::Service::run", CalleeName: "send", ReceiverName: "c", IsMethodCall: true, IsDynamic: true, Line: 16},
+				{CallerQName: "app::Service::run", CalleeName: "public_send", ReceiverName: "@client", IsMethodCall: true, IsDynamic: true, Line: 17},
+			},
+		},
+	}
+
+	res := resolveRubyFiles(t, files...)["app/service.rb"]
+	// Statically known self.new -> CALLS at TierReceiverType.
+	assertEdge(t, res, "app::Service::run", graph.EdgeCalls, resolver.TierReceiverType)
+	// Inferred alias, chained return types, and polymorphic @field -> LIKELY_CALLS at TierTypeNarrowed.
+	assertEdge(t, res, "app::Client::ping", graph.EdgeLikelyCalls, resolver.TierTypeNarrowed)
+	assertEdge(t, res, "app::Session::send_req", graph.EdgeLikelyCalls, resolver.TierTypeNarrowed)
+	sessCalls := 0
+	for _, c := range res.Resolved {
+		if c.TargetQName == "app::Session::send_req" && c.EdgeKind == graph.EdgeLikelyCalls && c.Tier == resolver.TierTypeNarrowed {
+			sessCalls++
+		}
+	}
+	if sessCalls != 2 {
+		t.Fatalf("expected 2 LIKELY_CALLS to Session::send_req (sess and direct_sess), got %d: %+v", sessCalls, res.Resolved)
+	}
+	// Ensure @alt_client.ping did NOT get promoted to certain CALLS.
+	for _, c := range res.Resolved {
+		if c.Line == 14 && c.EdgeKind != graph.EdgeLikelyCalls {
+			t.Fatalf("polymorphic @alt_client.ping must emit LIKELY_CALLS, got %+v", c)
+		}
+	}
+	// Ensure unknown_klass.new and dynamic dispatch stay unresolved.
+	unresLines := make(map[uint32]bool)
+	for _, uc := range res.Unresolved {
+		unresLines[uc.Line] = true
+	}
+	for _, line := range []uint32{15, 16, 17} {
+		if !unresLines[line] {
+			t.Fatalf("expected line %d to remain unresolved; resolved=%+v unresolved=%+v", line, res.Resolved, res.Unresolved)
+		}
+	}
+}

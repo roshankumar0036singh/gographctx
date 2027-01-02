@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 )
 
@@ -448,61 +447,117 @@ func TestAtomicReplaceFileAndNegativeDependencies(t *testing.T) {
 
 func TestViewConsistencyAgainstConcurrentReplaceFile(t *testing.T) {
 	g := New()
-	fileA := Node{Kind: KindFile, Name: "a.go", File: "a.go", StartLine: 1}
-	fn1 := Node{Kind: KindFunction, Name: "V1", QName: "pkg::V1", File: "a.go", StartLine: 5}
-	fn2 := Node{Kind: KindFunction, Name: "V2", QName: "pkg::V2", File: "a.go", StartLine: 20}
+	const file = "a.go"
+	fileA := Node{Kind: KindFile, Name: file, File: file, StartLine: 1}
+	versions := []Node{
+		{Kind: KindFunction, Name: "V1", QName: "pkg::V1", File: file, StartLine: 5},
+		{Kind: KindFunction, Name: "V2", QName: "pkg::V2", File: file, StartLine: 20},
+	}
 	uFileA := ComputeNodeUID(fileA)
-	uFn1 := ComputeNodeUID(fn1)
-	uFn2 := ComputeNodeUID(fn2)
-
-	_, err := g.ReplaceFile("a.go", []Node{fileA, fn1}, []Edge{
-		{Source: uFileA, Target: uFn1, Kind: EdgeContains, Tier: TierStructural},
-	}, nil)
-	if err != nil {
-		t.Fatalf("initial ReplaceFile failed: %v", err)
+	for i := range versions {
+		versions[i].UID = ComputeNodeUID(versions[i])
 	}
 
-	var stop atomic.Bool
-	var writerWG sync.WaitGroup
-	writerWG.Add(1)
-	go func() {
-		defer writerWG.Done()
-		for i := 0; i < 1500; i++ {
-			if i%2 == 0 {
-				_, _ = g.ReplaceFile("a.go", []Node{fileA, fn2}, []Edge{
-					{Source: uFileA, Target: uFn2, Kind: EdgeContains, Tier: TierStructural},
-				}, nil)
-			} else {
-				_, _ = g.ReplaceFile("a.go", []Node{fileA, fn1}, []Edge{
-					{Source: uFileA, Target: uFn1, Kind: EdgeContains, Tier: TierStructural},
-				}, nil)
-			}
-		}
-		stop.Store(true)
-	}()
+	replace := func(version int) error {
+		fn := versions[version]
+		_, err := g.ReplaceFile(file, []Node{fileA, fn}, []Edge{
+			{Source: uFileA, Target: fn.UID, Kind: EdgeContains, Tier: TierStructural},
+		}, []CallSite{
+			{Caller: fn.UID, File: file, Line: fn.StartLine + 1, LookupKey: fn.QName + "::Missing", Status: CallStatusUnresolved, Tier: TierUnresolved},
+		})
+		return err
+	}
+	if err := replace(0); err != nil {
+		t.Fatalf("initial ReplaceFile: %v", err)
+	}
 
-	var tornReads atomic.Int64
-	var readerWG sync.WaitGroup
-	for r := 0; r < 4; r++ {
-		readerWG.Add(1)
+	// Check identities as well as counts: both versions have the same
+	// cardinalities, so counts alone could miss inconsistent indexes.
+	checkView := func(v *ReadView) error {
+		nodes := v.GetByFile(file)
+		children := v.GetContains(uFileA)
+		if len(nodes) != 2 || len(children) != 1 || v.NodeCount() != 2 || v.EdgeCount() != 1 || v.CallSiteCount() != 1 {
+			return fmt.Errorf("unexpected counts: nodes=%d children=%d total=%d edges=%d sites=%d",
+				len(nodes), len(children), v.NodeCount(), v.EdgeCount(), v.CallSiteCount())
+		}
+
+		active, inactive := versions[0], versions[1]
+		if children[0].UID == inactive.UID {
+			active, inactive = inactive, active
+		}
+		if children[0].UID != active.UID {
+			return fmt.Errorf("unexpected child UID: %s", children[0].UID)
+		}
+		if !slices.ContainsFunc(nodes, func(n Node) bool { return n.UID == active.UID }) ||
+			!slices.ContainsFunc(nodes, func(n Node) bool { return n.UID == uFileA }) {
+			return fmt.Errorf("file index does not contain active child and file")
+		}
+		byName, byQName := v.GetByName(active.Name), v.GetByQName(active.QName)
+		if n, ok := v.GetNode(active.UID); !ok || n.Name != active.Name ||
+			len(byName) != 1 || byName[0].UID != active.UID ||
+			len(byQName) != 1 || byQName[0].UID != active.UID ||
+			v.HasNode(inactive.UID) || len(v.GetByName(inactive.Name)) != 0 || len(v.GetByQName(inactive.QName)) != 0 {
+			return fmt.Errorf("node indexes disagree with active child %s", active.Name)
+		}
+		edges := v.GetOutgoingEdges(uFileA, EdgeContains)
+		incoming := v.GetIncomingEdges(active.UID, EdgeContains)
+		if len(edges) != 1 || edges[0].Target != active.UID ||
+			len(incoming) != 1 || incoming[0].Source != uFileA ||
+			!v.HasEdge(uFileA, active.UID, EdgeContains) || v.HasEdge(uFileA, inactive.UID, EdgeContains) {
+			return fmt.Errorf("edge indexes disagree with active child %s", active.Name)
+		}
+		sites := v.GetCallSitesByFile(file)
+		key := active.QName + "::Missing"
+		lookup := v.GetCallSitesByLookupKey(key)
+		if len(sites) != 1 || sites[0].Caller != active.UID || sites[0].LookupKey != key ||
+			len(lookup) != 1 || lookup[0].Caller != active.UID ||
+			v.HasCallSiteForLookup(inactive.QName+"::Missing") {
+			return fmt.Errorf("call-site indexes disagree with active child %s", active.Name)
+		}
+		return nil
+	}
+
+	// Every reader completes a fixed number of views, even if the
+	// writer runs first. Restart all contenders together each round
+	// to repeatedly exercise concurrent reads and writes without sleeps.
+	const rounds, readers, readsPerRound = 128, 4, 8
+	for round := 0; round < rounds; round++ {
+		start := make(chan struct{})
+		var ready, workers sync.WaitGroup
+		ready.Add(readers + 1)
+		workers.Add(readers + 1)
 		go func() {
-			defer readerWG.Done()
-			for !stop.Load() {
-				g.View(func(v *ReadView) {
-					nodes := v.GetByFile("a.go")
-					children := v.GetContains(uFileA)
-					if len(nodes) != 2 || len(children) != 1 || v.NodeCount() != 2 || v.EdgeCount() != 1 {
-						tornReads.Add(1)
-					}
-				})
+			defer workers.Done()
+			ready.Done()
+			<-start
+			for i := 1; i <= 3; i++ {
+				if err := replace((round + i) % 2); err != nil {
+					t.Errorf("round %d replacement %d: %v", round, i, err)
+					return
+				}
 			}
 		}()
-	}
-
-	writerWG.Wait()
-	readerWG.Wait()
-	if torn := tornReads.Load(); torn != 0 {
-		t.Fatalf("observed %d torn reads during View()", torn)
+		for reader := 0; reader < readers; reader++ {
+			go func() {
+				defer workers.Done()
+				ready.Done()
+				<-start
+				for i := 0; i < readsPerRound; i++ {
+					var err error
+					g.View(func(v *ReadView) { err = checkView(v) })
+					if err != nil {
+						t.Errorf("round %d reader %d view %d: %v", round, reader, i, err)
+						return
+					}
+				}
+			}()
+		}
+		ready.Wait()
+		close(start)
+		workers.Wait()
+		if t.Failed() {
+			t.FailNow()
+		}
 	}
 	mustAssertConsistent(t, g)
 }

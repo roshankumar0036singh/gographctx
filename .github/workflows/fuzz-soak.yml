@@ -48,6 +48,12 @@ jobs:
       - name: Fuzz ignore matcher globs (45s)
         run: go test -run=^$ -fuzz=FuzzIgnoreMatcher -fuzztime=45s ./internal/config
 
+      - name: Fuzz C#, Ruby, and Rust parsers (10s each)
+        run: |
+          go test -run=^$ -fuzz=FuzzParseCSharp -fuzztime=10s ./internal/parser/lang
+          go test -run=^$ -fuzz=FuzzParseRuby -fuzztime=10s ./internal/parser/lang
+          go test -run=^$ -fuzz=FuzzParseRust -fuzztime=10s ./internal/parser/lang
+
       - name: Race detector stress soak (5x)
         env:
           CGO_ENABLED: "1"

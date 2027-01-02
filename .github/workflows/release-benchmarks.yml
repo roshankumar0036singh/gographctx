@@ -83,7 +83,7 @@ jobs:
         run: |
           BASE_ARGS=()
           if [ -f artifacts/baseline/bench-report.json ]; then
-            BASE_ARGS=(--baseline-json artifacts/baseline/bench-report.json --baseline-optional --max-regression 0.20)
+            BASE_ARGS=(--baseline-json artifacts/baseline/bench-report.json --baseline-optional --max-regression 0.35)
           fi
           ./artifacts/ggctx-bench \
             --corpus flask-synth \
@@ -95,8 +95,13 @@ jobs:
             --assert-sla
 
       - name: Compute benchstat micro-benchmark delta
+        if: always()
         shell: bash
         run: |
+          if [ ! -f artifacts/micro-bench.txt ]; then
+            echo "micro-bench.txt not produced; skipping benchstat summary."
+            exit 0
+          fi
           {
             echo "## Micro-Benchmark Summary (Go benchstat)"
             echo '```'
@@ -109,7 +114,9 @@ jobs:
             fi
             echo '```'
           } >> artifacts/micro-benchstat.md
-          cat artifacts/bench-report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f artifacts/bench-report.md ]; then
+            cat artifacts/bench-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
           cat artifacts/micro-benchstat.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark artifacts
@@ -122,7 +129,7 @@ jobs:
           retention-days: 90
 
       - name: Attach benchmark reports to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+        if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

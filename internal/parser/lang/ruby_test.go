@@ -340,3 +340,50 @@ end
 		t.Errorf("shadowed block param or local var emitted as bare call in %+v", pf.Calls)
 	}
 }
+
+func FuzzParseRuby(f *testing.F) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		f.Fatalf("NewManager failed: %v", err)
+	}
+	f.Cleanup(func() { _ = mgr.Close() })
+
+	rp, err := NewRubyParser(mgr)
+	if err != nil {
+		f.Fatalf("NewRubyParser failed: %v", err)
+	}
+
+	f.Add([]byte{})
+	f.Add([]byte(`module Billing
+  class Invoice
+    class << self
+      #: (String id) -> Invoice
+      def load(id)
+        find(id)
+      end
+    end
+
+    #: (Symbol k, untyped v) -> void
+    def assign(k, v)
+      self[k] = v
+      self[k]
+    end
+
+    def template
+      <<~HEREDOC
+        hello #{self[:name]}
+      HEREDOC
+    end
+  end
+end
+`))
+	f.Add([]byte("class << self\n  def f(x)\n    <<-SQL\n      SELECT * FROM #{x}\n    SQL\n  end\nend\n"))
+	f.Add([]byte("#: (Integer) -> String\nself[k] = v\n<<~EOF\nunterminated"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64*1024 {
+			return
+		}
+		_, _ = rp.Parse(context.Background(), "fuzz.rb", data)
+	})
+}
