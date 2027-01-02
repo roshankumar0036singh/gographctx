@@ -29,7 +29,7 @@
   <img src="https://img.shields.io/badge/Binary-21.9%20MB%20Static-22c55e" alt="21.9 MB Static Binary">
   <img src="https://img.shields.io/badge/Database-Zero%20External%20DB-0ea5e9" alt="Zero External DB">
   <img src="https://img.shields.io/badge/Languages-8%20Built--In-f59e0b" alt="8 Languages Built-In">
-  <img src="https://img.shields.io/badge/MCP-13%20Focused%20Tools-8b5cf6" alt="13 MCP Tools">
+  <img src="https://img.shields.io/badge/MCP-14%20Focused%20Tools-8b5cf6" alt="14 MCP Tools">
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-Welcome-brightgreen.svg" alt="PRs Welcome"></a>
 </p>
 
@@ -68,7 +68,7 @@ AI coding agents struggle on real codebases for three reasons:
 - **Pure-Go AST & Resolution Engine (8 Languages):** Compiled-in `gotreesitter` parsers (`CGO_ENABLED=0`) for **Go, Python, TypeScript/TSX, JavaScript/JSX, Rust, Java, C#, and Ruby**.
 - **8-Tier Confidence Model:** Every edge carries explicit confidence (`certain` vs `LIKELY_CALLS` vs `CallSite` evidence). Speculative guesses are never misrepresented as verified facts.
 - **Zero External Graph Database:** Builds an indexed in-memory graph and persists an atomic, zstd-compressed binary snapshot + CRC32C Write-Ahead Log (`.ggctx/index.ggctx`, ~35 KB to 1.3 MB even on multi-hundred-file repos).
-- **13 Token-Budgeted MCP Tools:** Designed around strict LLM context budgets (`default: 4000` tokens) with binary-search shrinking, repo-relative paths, and confidence summaries instead of 30 to 50 noisy overlapping tools.
+- **14 Token-Budgeted MCP Tools:** Designed around strict LLM context budgets (`default: 4000` tokens) with binary-search shrinking, repo-relative paths, and confidence summaries instead of 30 to 50 noisy overlapping tools.
 - **Real-Time Incremental Watcher (`11.6 ms` p50):** `fsnotify` re-indexes changed files and affected reverse-dependents in milliseconds alongside live MCP serving.
 
 ---
@@ -205,6 +205,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for full per-language tables, file-
 | `find_dead_code` | Potentially unused symbols with zero incoming edges | `file_pattern`, `kinds`, `exclude_exported`, `include_entrypoints`, `limit` |
 | `get_dependencies` | File/package import graph & circular import detection | `target`, `direction`, `include_external`, `detect_cycles`, `limit` |
 | `get_symbol_source` | Token-efficient `[start_line, end_line]` source reader | `symbol`, `file`, `context_lines`, `max_lines` |
+| `get_unresolved_sites` | Call sites with no resolved edge, grouped by reason | `file`, `status`, `limit` |
 
 Full JSON schemas and envelope examples are documented in [docs/mcp-tools.md](docs/mcp-tools.md).
 
