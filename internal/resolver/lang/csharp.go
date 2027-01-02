@@ -289,7 +289,25 @@ func (*CSharpResolver) InferTypes(ctx context.Context, f *parser.ParsedFile, rc 
 		if lv.Name == "" || lv.ExplicitType != "" {
 			continue
 		}
-		if _, has := resolver.LookupFlat(flat, lv.ScopeQName, lv.Name); has {
+		if prev, has := resolver.LookupFlat(flat, lv.ScopeQName, lv.Name); has {
+			// The generic pass may already type `var u = await M()` with M's
+			// declared Task<T> return type. Unwrap that awaited result to T.
+			if lv.DestructuredProp == "await" && lv.ExplicitType == "" {
+				declared := prev.Name
+				if lv.InitCallee != "" {
+					recvClass := idx.enclosingClass(lv.ScopeQName)
+					if lv.InitReceiver != "" && lv.InitReceiver != "this" {
+						recvClass = csResolveExprClass(f, lv.ScopeQName, lv.InitReceiver, flat, idx)
+					}
+					if rt := idx.methodReturnType(recvClass, lv.InitCallee); rt != "" {
+						declared = rt
+					}
+				}
+				if rt := csAwaitedLocalType(f, lv, declared, flat, idx); rt != "" && rt != prev.Name {
+					tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{Name: rt, Origin: resolver.OriginReturnType, Confidence: 0.90})
+					flat = tm.ToFlatMap()
+				}
+			}
 			continue
 		}
 		if strings.HasPrefix(lv.DestructuredProp, "lambda:") && lv.InitCallee != "" {
@@ -305,8 +323,21 @@ func (*CSharpResolver) InferTypes(ctx context.Context, f *parser.ParsedFile, rc 
 			} else {
 				recvClass = csResolveExprClass(f, lv.ScopeQName, lv.InitReceiver, flat, idx)
 			}
+			if recvClass == "" && lv.DestructuredProp == "await" && lv.InitCallee == "ConfigureAwait" {
+				// The receiver is a Task<T> value, which is not an indexed class.
+				if rt := csAwaitedLocalType(f, lv, "", flat, idx); rt != "" {
+					tm.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{Name: rt, Origin: resolver.OriginReturnType, Confidence: 0.90})
+					flat = tm.ToFlatMap()
+				}
+			}
 			if recvClass != "" {
 				if rt := idx.methodReturnType(recvClass, lv.InitCallee); rt != "" {
+					if lv.DestructuredProp == "await" {
+						rt = csAwaitedLocalType(f, lv, rt, flat, idx)
+					}
+					if rt == "" {
+						continue
+					}
 					info := resolver.TypeInfo{Name: rt, Origin: resolver.OriginReturnType, Confidence: 0.90}
 					tm.Set(lv.ScopeQName, lv.Name, info)
 					flat = tm.ToFlatMap()
@@ -547,6 +578,9 @@ func csResolveExprRawType(f *parser.ParsedFile, callerQName, expr string, types 
 	if castType := csExtractCastType(expr); castType != "" {
 		return castType
 	}
+	if inner, ok := csAwaitOperand(expr); ok {
+		return idx.csUnwrapAwaitedType(f, callerQName, csResolveExprRawType(f, callerQName, inner, types, idx))
+	}
 	enclosing := idx.enclosingClass(callerQName)
 	if expr == "this" {
 		return strings.ReplaceAll(enclosing, "::", ".")
@@ -582,6 +616,20 @@ func csResolveExprRawType(f *parser.ParsedFile, callerQName, expr string, types 
 	var curRaw string
 	var curClass string
 	head := csUnwrapOuterParens(parts[0])
+	if inner, ok := csAwaitOperand(head); ok {
+		curRaw = idx.csUnwrapAwaitedType(f, callerQName, csResolveExprRawType(f, callerQName, inner, types, idx))
+		if curRaw == "" {
+			return ""
+		}
+		curClass = idx.csTypeInScope(f, callerQName, curRaw)
+		for _, step := range parts[1:] {
+			curRaw, curClass = idx.csStep(f, callerQName, curClass, step)
+			if curRaw == "" {
+				return ""
+			}
+		}
+		return curRaw
+	}
 	switch {
 	case head == "this":
 		curClass = enclosing
@@ -696,6 +744,135 @@ func csResolveExprRawType(f *parser.ParsedFile, callerQName, expr string, types 
 		curClass = idx.csTypeInScope(f, callerQName, curRaw)
 	}
 	return curRaw
+}
+
+// csAwaitOperand reports whether expr is "await <operand>" and returns the operand.
+func csAwaitOperand(expr string) (string, bool) {
+	expr = csUnwrapOuterParens(expr)
+	rest, ok := strings.CutPrefix(expr, "await ")
+	if !ok {
+		if rest, ok = strings.CutPrefix(expr, "await("); ok {
+			rest = "(" + rest
+		}
+	}
+	if !ok {
+		return "", false
+	}
+	rest = csUnwrapOuterParens(rest)
+	if rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
+// csIsUserDeclaredTaskLookAlike reports whether a task-like type name resolves
+// to a type declared in the indexed repository.
+func (idx *csIndex) csIsUserDeclaredTaskLookAlike(f *parser.ParsedFile, callerQName, outer string) bool {
+	if f == nil || outer == "" {
+		return false
+	}
+	if q := idx.csTypeInScope(f, callerQName, outer); q != "" {
+		return true
+	}
+	short := outer
+	if dot := strings.LastIndexByte(short, '.'); dot >= 0 {
+		short = short[dot+1:]
+	}
+	enclosing := idx.enclosingClass(callerQName)
+	ns := ""
+	if i := strings.LastIndex(enclosing, "::"); i >= 0 {
+		ns = strings.ReplaceAll(enclosing[:i], "::", ".")
+	}
+	for ns != "" {
+		if idx.types[ns+"."+short] != "" {
+			return true
+		}
+		i := strings.LastIndexByte(ns, '.')
+		if i < 0 {
+			break
+		}
+		ns = ns[:i]
+	}
+	return idx.types[short] != ""
+}
+
+// csUnwrapAwaitedType maps the static type of an awaited expression to the type
+// the await expression produces: Task<T>, ValueTask<T> and
+// ConfiguredTaskAwaitable<T> (including Task<T>.ConfiguredTaskAwaitable) yield T.
+// Non-generic Task and ValueTask produce no value, and other generic types are
+// not unwrapped, so an unknown awaitable never produces a guessed receiver.
+func (idx *csIndex) csUnwrapAwaitedType(f *parser.ParsedFile, callerQName, t string) string {
+	t = strings.TrimSuffix(strings.TrimSpace(t), "?")
+	if t == "" {
+		return ""
+	}
+	outer, inner, generic := strings.Cut(t, "<")
+	name := strings.TrimSpace(outer)
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+		name = name[dot+1:]
+	}
+	switch name {
+	case "Task", "ValueTask", "ConfiguredTaskAwaitable", "ConfiguredValueTaskAwaitable":
+		// A user-declared type with the same short name (for example a
+		// repository's own Task<T>) is not the BCL task and is not unwrapped.
+		if idx.csIsUserDeclaredTaskLookAlike(f, callerQName, strings.TrimSpace(outer)) {
+			return t
+		}
+		if !generic || !strings.HasSuffix(inner, ">") {
+			return ""
+		}
+		return strings.TrimSpace(strings.TrimSuffix(inner, ">"))
+	}
+	if generic {
+		return ""
+	}
+	return t
+}
+
+// csAwaitedLocalType computes the type of "var x = await ...". rt is the declared
+// return type of the awaited invocation. For
+// "await GetUserAsync().ConfigureAwait(false)" the awaited type is the
+// receiver's task type rather than ConfigureAwait's own return type.
+func csAwaitedLocalType(f *parser.ParsedFile, lv parser.ParsedLocalVar, rt string, types map[string]resolver.TypeInfo, idx *csIndex) string {
+	if lv.InitCallee == "ConfigureAwait" && lv.InitReceiver != "" {
+		recvRaw := csResolveExprRawType(f, lv.ScopeQName, lv.InitReceiver, types, idx)
+		if recvRaw == "" {
+			return ""
+		}
+		return idx.csUnwrapAwaitedType(f, lv.ScopeQName, recvRaw)
+	}
+	return idx.csUnwrapAwaitedType(f, lv.ScopeQName, rt)
+}
+
+// csStep advances dotted-expression type resolution by one member or call step.
+func (idx *csIndex) csStep(f *parser.ParsedFile, callerQName, curClass, step string) (string, string) {
+	step = strings.TrimSuffix(strings.TrimSpace(step), "!")
+	if step == "" {
+		return "", ""
+	}
+	if strings.HasSuffix(step, ")") {
+		mName, _, ok := strings.Cut(step, "(")
+		if !ok || curClass == "" {
+			return "", ""
+		}
+		mName = stripCSTypeArgs(mName)
+		nextRaw := idx.methodReturnType(curClass, mName)
+		if nextRaw == "" {
+			return "", ""
+		}
+		return nextRaw, idx.csTypeInScope(f, callerQName, nextRaw)
+	}
+	if curClass == "" {
+		return "", ""
+	}
+	ft := idx.fieldType(curClass, step)
+	if ft == "" {
+		ft = idx.methodReturnType(curClass, "get_"+step)
+	}
+	if ft == "" {
+		return "", ""
+	}
+	return ft, idx.csTypeInScope(f, callerQName, ft)
 }
 
 func csResolveExprClass(f *parser.ParsedFile, callerQName, expr string, types map[string]resolver.TypeInfo, idx *csIndex) string {
