@@ -133,6 +133,17 @@ case class Greeter(name: String) {
 `,
 		},
 		{
+			lang:     LangDart,
+			filePath: "lib/greeter.dart",
+			rootType: "program",
+			source: `class Greeter {
+  Greeter(this.name);
+  final String name;
+  String hello(String target) => 'hello $target from $name';
+}
+`,
+		},
+		{
 			lang:     LangJava,
 			filePath: "src/Greeter.java",
 			rootType: "program",
@@ -189,7 +200,7 @@ public class Greeter {
 }
 
 func TestLanguageAndExtensionDiscovery(t *testing.T) {
-	wantLangs := []string{LangCSharp, LangElixir, LangGo, LangJava, LangJavaScript, LangPython, LangRuby, LangRust, LangScala, LangTSX, LangTypeScript}
+	wantLangs := []string{LangCSharp, LangDart, LangElixir, LangGo, LangJava, LangJavaScript, LangPython, LangRuby, LangRust, LangScala, LangTSX, LangTypeScript}
 	if got := SupportedLanguages(); !slices.Equal(got, wantLangs) {
 		t.Fatalf("SupportedLanguages() = %v, want %v", got, wantLangs)
 	}
@@ -214,6 +225,7 @@ func TestLanguageAndExtensionDiscovery(t *testing.T) {
 		"mix.exs":          LangElixir,
 		"Main.scala":       LangScala,
 		"build.sc":         LangScala,
+		"lib/main.dart":    LangDart,
 	}
 	for path, want := range cases {
 		got, ok := DetectLanguage(path)

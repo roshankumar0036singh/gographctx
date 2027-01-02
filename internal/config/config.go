@@ -37,7 +37,7 @@ const (
 var ErrInvalidConfig = errors.New("config: invalid configuration")
 
 // DefaultLanguages lists the core languages supported by GoGraphCtx.
-var DefaultLanguages = []string{"go", "python", "typescript", "javascript", "rust", "java", "ruby", "csharp", "elixir"}
+var DefaultLanguages = []string{"go", "python", "typescript", "javascript", "rust", "java", "ruby", "csharp", "elixir", "dart"}
 
 // Config holds runtime settings for indexing, persistence, file watching, and MCP output.
 type Config struct {

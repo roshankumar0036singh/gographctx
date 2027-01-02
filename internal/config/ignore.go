@@ -23,6 +23,8 @@ var DefaultIgnorePatterns = []string{
 	// Skip fetched Elixir dependencies without hiding other languages under deps.
 	"**/deps/**/*.ex",
 	"**/deps/**/*.exs",
+	// Dart tool output and fetched package metadata.
+	".dart_tool/",
 	"__pycache__/",
 	".pytest_cache/",
 	".mypy_cache/",
