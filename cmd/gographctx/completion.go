@@ -24,7 +24,7 @@ var completionCommandTable = []completionCommand{
 	{"serve", withCommonFlags("--allow-insecure-remote", "--auth-token", "--cors-origin", "--http")},
 	{"watch", withCommonFlags("--allow-insecure-remote", "--auth-token", "--cors-origin", "--http", "--no-mcp")},
 	{"query", withCommonFlags("--args", "--depth", "--file", "--from", "--limit", "--path", "--symbol", "--target", "--to")},
-	{"stats", withCommonFlags("--audit", "--by-language", "--by-tier")},
+	{"stats", withCommonFlags("--audit", "--by-language", "--by-tier", "--lang")},
 	{"export", withCommonFlags("--out")},
 	{"import", commonCompletionFlags},
 	{"clean", commonCompletionFlags},
