@@ -76,7 +76,8 @@ receive `403 Forbidden`, and POST bodies larger than 4 MiB receive
 ### Shell completion
 
 Generate a script for your shell. Completion suggests commands, MCP tool names
-after `query`, and supported shell names after `completion`.
+after `query`, and supported shell names after `completion`. Type `-` to get the flags of
+the current command.
 
 - **Bash:** `source <(gographctx completion bash)`
 - **Zsh:** run `autoload -Uz compinit && compinit`, then `source <(gographctx completion zsh)`
