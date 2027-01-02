@@ -1312,8 +1312,17 @@ func (e *csExtractor) walk(n *gotreesitter.Node, ns string, owner int, caller st
 						local.ExplicitType = ""
 						if v.NamedChildCount() > 1 {
 							rhs := v.NamedChild(v.NamedChildCount() - 1)
-							for rhs != nil && (rhs.Type(lang) == "parenthesized_expression" || rhs.Type(lang) == "postfix_unary_expression") && rhs.NamedChildCount() > 0 {
-								rhs = rhs.NamedChild(0)
+							awaited := false
+							for rhs != nil && rhs.NamedChildCount() > 0 && (rhs.Type(lang) == "parenthesized_expression" || rhs.Type(lang) == "postfix_unary_expression" || rhs.Type(lang) == "await_expression") {
+								if rhs.Type(lang) == "await_expression" {
+									awaited = true
+								}
+								rhs = rhs.NamedChild(rhs.NamedChildCount() - 1)
+							}
+							if awaited {
+								// Mark an awaited initializer so the resolver can unwrap
+								// Task<T>/ValueTask<T> to T (#144 Track A).
+								local.DestructuredProp = "await"
 							}
 							if rhs != nil {
 								switch rhs.Type(lang) {
