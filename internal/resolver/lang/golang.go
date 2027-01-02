@@ -1226,21 +1226,6 @@ func isExternalGoPkg(pkg string, impByAlias map[string]resolver.ResolvedImport) 
 	return false
 }
 
-func (r *GoResolver) resolveGoReceiverMethod(
-	ctx context.Context,
-	rc *resolver.ResolutionContext,
-	file *parser.ParsedFile,
-	fileScope string,
-	pkgScope string,
-	typeName string,
-	methodName string,
-	localClassByName map[string]parser.ParsedClass,
-	impByAlias map[string]resolver.ResolvedImport,
-) (node graph.Node, viaEmbed string, ok bool) {
-	node, viaEmbed, ok, _ = r.resolveGoReceiverMethodStatus(ctx, rc, file, fileScope, pkgScope, typeName, methodName, localClassByName, impByAlias)
-	return node, viaEmbed, ok
-}
-
 // resolveGoReceiverMethodStatus looks up methodName on typeName and on the
 // members it promotes through embedded structs, level by level.
 //
