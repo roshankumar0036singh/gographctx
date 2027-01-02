@@ -60,6 +60,15 @@ gographctx <command> [flags] [args]
 | `gographctx import <bundle.ggctx.tar.gz> [path]` | Import a bundle into the target repository's index store |
 | `gographctx version` | Print `gographctx` CLI version and binary format version |
 | `gographctx completion <shell>` | Generate shell tab-completion scripts |
+| `gographctx doctor [path]` | Validate config, ignore files and snapshot, report parse errors and MCP config drift |
+
+### Doctor Warnings
+
+`doctor` parses the repository's source files (without writing to the index) and
+lists up to 10 with the most syntax errors. It also checks `gographctx` entries
+in `.mcp.json`, `.cursor/mcp.json` and `.vscode/mcp.json` for a binary that
+cannot be found and for a `serve`/`watch` path that is not this repository. Both
+checks are warnings: they do not change the `healthy` field or the exit code.
 
 When using `serve --http` or `watch --http`, set `--auth-token <token>` or
 `GGCTX_HTTP_TOKEN` to require an `Authorization: Bearer <token>` header. HTTP

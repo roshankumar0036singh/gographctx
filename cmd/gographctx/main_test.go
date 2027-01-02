@@ -981,3 +981,97 @@ func Start(w pkg.Worker) { w.Run() }
 		t.Fatalf("strict query should retain only the concrete caller: %+v", strict)
 	}
 }
+
+func TestDoctorParseErrorsAndMCPDrift(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	repo := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		path := filepath.Join(repo, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	// A copy of the test binary named gographctx stands in for an installed CLI.
+	bin, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatalf("read test binary: %v", err)
+	}
+	name := "gographctx"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	installed := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(installed, bin, 0o700); err != nil {
+		t.Fatalf("write binary: %v", err)
+	}
+	config := func(key, command string, args ...string) string {
+		raw, err := json.Marshal(map[string]any{key: map[string]any{
+			"gographctx": map[string]any{"command": command, "args": args},
+			"unrelated":  map[string]any{"command": "/no/such/tool", "args": []string{"serve", "/elsewhere"}},
+		}})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return string(raw)
+	}
+	doctor := func() doctorReport {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := run(context.Background(), []string{"doctor", repo, "--format", "json"}, nil, &out, &errOut); code != 0 {
+			t.Fatalf("doctor failed (%d): %s%s", code, out.String(), errOut.String())
+		}
+		var rep doctorReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return rep
+	}
+
+	write("ok.go", "package main\n\nfunc ok() {}\n")
+	write(".mcp.json", config("mcpServers", installed, "watch", "."))
+	write(".vscode/mcp.json", config("servers", installed, "serve", "--http", "127.0.0.1:0", "${workspaceFolder}"))
+	rep := doctor()
+	if rep.ParseErrors.FilesChecked != 1 || rep.ParseErrors.FilesWithErrors != 0 {
+		t.Fatalf("healthy parse status = %+v", rep.ParseErrors)
+	}
+	if len(rep.MCPDrift.Checked) != 2 || len(rep.MCPDrift.Drift) != 0 {
+		t.Fatalf("healthy MCP status = %+v", rep.MCPDrift)
+	}
+
+	write("broken.go", "package main\n\nfunc broken( {\n")
+	write(".mcp.json", config("mcpServers", filepath.Join(repo, "gone", name), "watch", "."))
+	write(".cursor/mcp.json", config("mcpServers", "npx", "-y", "gographctx", "serve", filepath.Join(repo, "old-checkout")))
+	write(".vscode/mcp.json", "{not json")
+	rep = doctor()
+	if !rep.Healthy {
+		t.Fatal("warnings must not mark the report unhealthy")
+	}
+	if rep.ParseErrors.FilesWithErrors != 1 || len(rep.ParseErrors.Hotspots) != 1 || rep.ParseErrors.Hotspots[0].File != "broken.go" {
+		t.Fatalf("drifted parse status = %+v", rep.ParseErrors)
+	}
+	var got []string
+	for _, d := range rep.MCPDrift.Drift {
+		got = append(got, d.Path+" "+d.Server)
+	}
+	want := []string{".mcp.json gographctx", ".cursor/mcp.json gographctx", ".vscode/mcp.json "}
+	if !slices.Equal(got, want) {
+		t.Fatalf("drift = %+v, want entries %q", rep.MCPDrift.Drift, want)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"doctor", repo}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("doctor text failed (%d): %s", code, errOut.String())
+	}
+	for _, wantText := range []string{"Parse errors : 1 of 2 files", "broken.go", "MCP drift    : 3 issue(s)"} {
+		if !strings.Contains(out.String(), wantText) {
+			t.Errorf("text output missing %q:\n%s", wantText, out.String())
+		}
+	}
+}

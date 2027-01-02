@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -63,6 +64,9 @@ type doctorReport struct {
 	Ignore       doctorIgnoreStatus   `json:"ignore"`
 	Snapshot     doctorSnapshotStatus `json:"snapshot"`
 	MCPConfig    map[string]any       `json:"mcp_config"`
+	// ParseErrors and MCPDrift are warnings and do not affect Healthy.
+	ParseErrors doctorParseStatus `json:"parse_errors"`
+	MCPDrift    doctorMCPStatus   `json:"mcp_drift"`
 }
 
 var cleanArtifactNames = map[string]bool{
@@ -276,7 +280,7 @@ func writeCleanReport(out io.Writer, format string, quiet bool, report cleanRepo
 	return 0
 }
 
-func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
+func runDoctor(ctx context.Context, args []string, out io.Writer, errOut io.Writer) int {
 	cf, normFmt, absRoot, code := parseRepoCommandFlags("doctor", args, errOut)
 	if code != 0 {
 		return code
@@ -401,6 +405,9 @@ func runDoctor(args []string, out io.Writer, errOut io.Writer) int {
 		report.Snapshot.Valid = true
 	}
 
+	report.ParseErrors = checkParseErrors(ctx, absRoot, cfg)
+	report.MCPDrift = checkMCPDrift(absRoot)
+
 	if normFmt == "json" {
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
@@ -456,6 +463,8 @@ func writeDoctorText(out io.Writer, r doctorReport) {
 			r.Snapshot.Path, r.Snapshot.FormatVersion, r.Snapshot.NodeCount, r.Snapshot.EdgeCount, r.Snapshot.WALFramesApplied)
 	}
 	_, _ = fmt.Fprintf(out, "  Snapshot     : %s\n", snapState)
+
+	writeDoctorWarnings(out, r)
 
 	mcpBytes, _ := json.MarshalIndent(r.MCPConfig, "", "  ")
 	_, _ = fmt.Fprintf(out, "\nMCP Config Snippet:\n%s\n", mcpBytes)

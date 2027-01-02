@@ -80,7 +80,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer, errOut
 	case "clean":
 		return runClean(rest, out, errOut)
 	case "doctor":
-		return runDoctor(rest, out, errOut)
+		return runDoctor(ctx, rest, out, errOut)
 	case "completion":
 		return runCompletion(rest, out, errOut)
 	default:
@@ -1015,7 +1015,7 @@ Commands:
   export [path] [--out file]   Export index + manifest to a portable .ggctx.tar.gz bundle
   import <bundle> [path]       Import a portable bundle into .ggctx/index.ggctx
   clean [path]                 Remove index artifacts from the store directory
-  doctor [path]                Validate config, ignore files, snapshot integrity, and print MCP snippet
+  doctor [path]                Validate config and snapshot, report parse errors and MCP drift
   version                      Print gographctx and index format version
   completion <shell>           Generate shell completion script
 
