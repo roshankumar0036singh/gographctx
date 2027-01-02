@@ -89,6 +89,7 @@ type CallEdgeSummary struct {
 	ConfidenceLabel string              `json:"confidence_label"`
 	Reason          string              `json:"reason,omitempty"`
 	Sites           []graph.CallSiteRef `json:"sites,omitempty"`
+	tier            graph.ResolutionTier
 }
 
 // ImpactEntry describes one symbol affected by changes to a target symbol.
@@ -100,6 +101,7 @@ type ImpactEntry struct {
 	ConfidenceLabel string        `json:"confidence_label"`
 	Certain         bool          `json:"certain"`
 	Via             []string      `json:"via,omitempty"`
+	tier            graph.ResolutionTier
 }
 
 // UnresolvedSiteSample summarizes one unresolved or ambiguous call site that might target the queried symbol.
@@ -332,8 +334,13 @@ func (h *Handler) handleCallNeighbor(v *graph.ReadView, rawArgs json.RawMessage,
 			ConfidenceLabel: e.ConfidenceLabel(),
 			Reason:          e.Label,
 			Sites:           slices.Clone(e.Sites),
+			tier:            e.Tier,
 		})
-		tiers = append(tiers, e.Tier)
+	}
+	// Sort before the limit is applied so it keeps a stable set.
+	sortCallEdges(all)
+	for _, item := range all {
+		tiers = append(tiers, item.tier)
 	}
 
 	total := len(all)
@@ -445,8 +452,12 @@ func (h *Handler) handleGetImpact(v *graph.ReadView, rawArgs json.RawMessage) (T
 			ConfidenceLabel: imp.EffectiveTier.Label(),
 			Certain:         imp.Certain,
 			Via:             viaPath,
+			tier:            imp.EffectiveTier,
 		})
-		tiers = append(tiers, imp.EffectiveTier)
+	}
+	sortImpactEntries(items)
+	for _, item := range items {
+		tiers = append(tiers, item.tier)
 	}
 
 	affectedFiles := make([]string, len(impact.AffectedFiles))
