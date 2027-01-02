@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -979,5 +980,45 @@ func Start(w pkg.Worker) { w.Run() }
 	strict := query(`{"symbol":"pkg::Worker::Run","include_likely":false}`)
 	if len(strict) != 1 || strict["cmd/app::Start"].Symbol.UID != direct.Symbol.UID {
 		t.Fatalf("strict query should retain only the concrete caller: %+v", strict)
+	}
+}
+
+func TestQueryFileOutlineHierarchy(t *testing.T) {
+	repo := t.TempDir()
+	for name, src := range map[string]string{
+		"store.go": "package pkg\n\nfunc (s *Store) Early() {}\n\ntype Store struct{ ID int }\n\nfunc (s *Store) Late() {}\n",
+		// Ruby can open a class twice; each part keeps its own methods.
+		"foo.rb": "class Foo\n  def one; end\nend\n\nclass Foo\n  def two; end\nend\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type node struct {
+		Name     string `json:"name"`
+		Children []node `json:"children"`
+	}
+	for file, want := range map[string]string{
+		"store.go": "[{Store [{Early []} {ID []} {Late []}]}]",
+		"foo.rb":   "[{Foo [{one []}]} {Foo [{two []}]}]",
+	} {
+		t.Run(file, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			args := []string{"query", "file_outline", "--file", file, "--path", repo, "--format", "json"}
+			if code := run(context.Background(), args, nil, &out, &errOut); code != 0 {
+				t.Fatalf("query failed (%d): %s", code, errOut.String())
+			}
+			var resp struct {
+				Data struct {
+					Hierarchy []node `json:"hierarchy"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal: %v\n%s", err, out.String())
+			}
+			if got := fmt.Sprint(resp.Data.Hierarchy); got != want {
+				t.Fatalf("got  %s\nwant %s", got, want)
+			}
+		})
 	}
 }

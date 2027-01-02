@@ -196,7 +196,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for full per-language tables, file-
 | `get_callers` | Direct callers with confidence tier & call sites | `symbol`, `file`, `include_likely`, `limit` |
 | `get_callees` | Direct callees with confidence tier & call sites | `symbol`, `file`, `include_likely`, `limit` |
 | `get_impact` | Transitive reverse-dependency blast radius | `symbol`, `file`, `max_depth`, `limit` |
-| `file_outline` | Structured imports, classes, functions, fields, vars | `file`, `include_private` |
+| `file_outline` | Structured imports, classes, functions, fields, vars, nested by enclosing type | `file`, `include_private`, `include_hierarchy` |
 | `search_code` | Multi-filter query with cyclomatic complexity | `name_pattern`, `qname_pattern`, `kinds`, `min_complexity`, `max_complexity` |
 | `repo_overview` | Repo metrics, language mix & coverage summary | `include_top_complex`, `limit` |
 | `get_hierarchy` | Type inheritance/interface & method override hierarchy | `symbol`, `file`, `direction`, `max_depth`, `limit` |

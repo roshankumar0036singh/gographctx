@@ -80,6 +80,17 @@ type SymbolSummary struct {
 	Decorators []string `json:"decorators,omitempty"`
 }
 
+// OutlineNode is one symbol in the file_outline hierarchy. It is short because the
+// symbols array holds the details; name, kind and start_line match an entry there.
+type OutlineNode struct {
+	Name      string `json:"name"`
+	Kind      string `json:"kind"`
+	StartLine uint32 `json:"start_line,omitempty"`
+	// Receiver names the owning type when that type is not the parent in the tree.
+	Receiver string         `json:"receiver,omitempty"`
+	Children []*OutlineNode `json:"children,omitempty"`
+}
+
 // CallEdgeSummary describes one direct caller or callee relationship with tier metadata.
 type CallEdgeSummary struct {
 	Symbol          SymbolSummary       `json:"symbol"`
@@ -562,8 +573,9 @@ func callSiteMatchesTargetName(lookupKey, calleeExpr, targetName string) bool {
 
 func (h *Handler) handleFileOutline(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
 	var args struct {
-		File           string `json:"file"`
-		IncludePrivate *bool  `json:"include_private"`
+		File             string `json:"file"`
+		IncludePrivate   *bool  `json:"include_private"`
+		IncludeHierarchy *bool  `json:"include_hierarchy"`
 	}
 	if err := decodeToolArgs(rawArgs, &args); err != nil {
 		return ToolPayload{}, err
@@ -576,6 +588,7 @@ func (h *Handler) handleFileOutline(v *graph.ReadView, rawArgs json.RawMessage) 
 	if args.IncludePrivate != nil {
 		includePrivate = *args.IncludePrivate
 	}
+	includeHierarchy := args.IncludeHierarchy == nil || *args.IncludeHierarchy
 
 	nodes := v.FileNodes(relPath)
 	if len(nodes) == 0 {
@@ -592,8 +605,9 @@ func (h *Handler) handleFileOutline(v *graph.ReadView, rawArgs json.RawMessage) 
 	var fileLang, moduleName string
 	var fileUID graph.UID
 	var symbols []SymbolSummary
+	var shown []int // index in nodes of each symbol
 
-	for _, n := range nodes {
+	for i, n := range nodes {
 		switch n.Kind {
 		case graph.KindFile:
 			fileUID = n.UID
@@ -612,7 +626,12 @@ func (h *Handler) handleFileOutline(v *graph.ReadView, rawArgs json.RawMessage) 
 				fileLang = n.Language
 			}
 			symbols = append(symbols, h.toSymbolSummary(n))
+			shown = append(shown, i)
 		}
+	}
+	var parents []int
+	if includeHierarchy {
+		parents = graph.EnclosingSymbols(nodes)
 	}
 
 	var imports []string
@@ -633,7 +652,7 @@ func (h *Handler) handleFileOutline(v *graph.ReadView, rawArgs json.RawMessage) 
 		MaxItems: len(symbols),
 		BuildEnvelope: func(n int) (int, any) {
 			n = min(n, len(symbols))
-			return n, map[string]any{
+			data := map[string]any{
 				"found":    true,
 				"file":     relPath,
 				"language": fileLang,
@@ -641,8 +660,39 @@ func (h *Handler) handleFileOutline(v *graph.ReadView, rawArgs json.RawMessage) 
 				"imports":  imports,
 				"symbols":  symbols[:n],
 			}
+			if includeHierarchy {
+				data["hierarchy"] = buildOutline(nodes, parents, shown[:n])
+			}
+			return n, data
 		},
 	}, nil
+}
+
+// buildOutline nests the shown symbols under their enclosing symbols, keeping their
+// order. If the parent is private or was cut by the token budget, the symbol moves
+// up to the next one that is shown, and its receiver tells where it belongs.
+func buildOutline(nodes []graph.Node, parents, shown []int) []*OutlineNode {
+	entries := make(map[int]*OutlineNode, len(shown))
+	for _, i := range shown {
+		n := nodes[i]
+		entries[i] = &OutlineNode{Name: n.Name, Kind: n.Kind.String(), StartLine: n.StartLine}
+	}
+	roots := []*OutlineNode{}
+	for _, i := range shown {
+		entry, p := entries[i], parents[i]
+		if p < 0 || entries[p] == nil {
+			entry.Receiver = nodes[i].Receiver
+		}
+		for p >= 0 && entries[p] == nil {
+			p = parents[p]
+		}
+		if p < 0 {
+			roots = append(roots, entry)
+		} else {
+			entries[p].Children = append(entries[p].Children, entry)
+		}
+	}
+	return roots
 }
 
 func (h *Handler) handleSearchCode(v *graph.ReadView, rawArgs json.RawMessage) (ToolPayload, error) {
