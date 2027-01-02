@@ -143,6 +143,9 @@ func DefaultParserRegistry(mgr *treesitter.Manager) (*parser.Registry, error) {
 	if _, err := parserlang.RegisterElixir(reg, mgr); err != nil {
 		return nil, err
 	}
+	if _, err := parserlang.RegisterScala(reg, mgr); err != nil {
+		return nil, err
+	}
 	return reg, nil
 }
 
@@ -160,6 +163,7 @@ func DefaultResolverRegistry() (*resolver.Registry, error) {
 		resolverlang.NewCSharpResolver(),
 		resolverlang.NewRubyResolver(),
 		resolverlang.NewElixirResolver(),
+		resolverlang.NewScalaResolver(),
 	} {
 		if err := reg.Register(lr); err != nil {
 			return nil, err
