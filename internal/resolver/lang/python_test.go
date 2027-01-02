@@ -2,6 +2,7 @@ package lang_test
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -252,6 +253,129 @@ class OrderHandler(BaseHandler):
 	if totalInternal == 0 || float64(strongInternal)/float64(totalInternal) < 0.85 {
 		t.Fatalf("expected >=85%% internal call resolution rate, got %d/%d", strongInternal, totalInternal)
 	}
+}
+
+// A requests-style package: names reach the caller through __init__.py,
+// an alias, a two-hop star chain and a star cycle.
+func TestPythonResolverPackageReexportFixture(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython failed: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator failed: %v", err)
+	}
+
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{Path: "pkg/__init__.py", Source: []byte(`from .api import get, post
+from .models import *
+from .sessions import Session as HTTPSession
+
+__all__ = ["get", "post", "HTTPSession", "Response", "build_response"]
+`)},
+		{Path: "pkg/api.py", Source: []byte(`def get(url):
+    return url
+
+def post(url):
+    return url
+`)},
+		{Path: "pkg/models/__init__.py", Source: []byte(`from .response import *
+`)},
+		// The star import back to pkg closes a cycle.
+		{Path: "pkg/models/response.py", Source: []byte(`from pkg import *
+
+class Response:
+    def __init__(self):
+        self.status = 200
+
+def build_response():
+    return Response()
+`)},
+		{Path: "pkg/sessions.py", Source: []byte(`class Session:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+`)},
+		{Path: "named.py", Source: []byte(`from pkg import get, post as send, HTTPSession
+
+def run():
+    get("a")
+    send("b")
+    session = HTTPSession()
+    session.close()
+`)},
+		{Path: "star.py", Source: []byte(`from pkg import *
+
+def run():
+    build_response()
+    Response()
+    missing()
+`)},
+		{Path: "qualified.py", Source: []byte(`import pkg
+
+def run():
+    pkg.get("a")
+    pkg.build_response()
+`)},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles failed: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph(%q) failed: %v", pf.Path, err)
+		}
+	}
+
+	resReg := resolver.NewRegistry()
+	resReg.MustRegister(resolverlang.NewPythonResolver())
+
+	g.View(func(view *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: view, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+
+		// Wanted targets are sorted.
+		for path, want := range map[string][]string{
+			"named.py": {
+				"pkg.api::get",
+				"pkg.api::post",
+				"pkg.sessions::Session::__init__",
+				"pkg.sessions::Session::close",
+			},
+			"star.py": {
+				"pkg.models.response::Response::__init__",
+				"pkg.models.response::build_response",
+			},
+			"qualified.py": {
+				"pkg.api::get",
+				"pkg.models.response::build_response",
+			},
+		} {
+			fr, err := resReg.ResolveFile(context.Background(), rc.LookupFile(path), rc)
+			if err != nil {
+				t.Fatalf("ResolveFile(%q) failed: %v", path, err)
+			}
+			got := make([]string, 0, len(fr.Resolved))
+			for _, call := range fr.Resolved {
+				got = append(got, call.TargetQName)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Errorf("%s resolved targets = %v, want %v; unresolved=%+v", path, got, want, fr.Unresolved)
+			}
+		}
+	})
 }
 
 func TestPythonResolverScopeAndClsGuards(t *testing.T) {
