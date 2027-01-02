@@ -250,6 +250,261 @@ def emit_metric(val: str) -> str:
 	}
 }
 
+func TestIncrementalPythonAll(t *testing.T) {
+	for _, mode := range []string{"warm", "cold"} {
+		t.Run(mode, func(t *testing.T) {
+			root := createIncrementalRepoFixture(t)
+			cfg := config.DefaultConfig()
+			ctx := context.Background()
+			write := func(names string) {
+				t.Helper()
+				src := "__all__ = [" + names + "]\ndef clean(raw): return raw.strip()\ndef emit_metric(val): return val\n"
+				if err := os.WriteFile(filepath.Join(root, "pkg", "helpers.py"), []byte(src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			open := func() *watcher.IncrementalEngine {
+				t.Helper()
+				eng, err := watcher.NewIncrementalEngine(ctx, root, cfg, pipeline.IndexOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return eng
+			}
+			write("'clean'")
+			eng := open()
+			if mode == "cold" {
+				if err := eng.Close(); err != nil {
+					t.Fatal(err)
+				}
+				eng = open()
+			} else if _, err := eng.UpdateFile(ctx, "pkg/helpers.py"); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = eng.Close() }()
+			for _, names := range []string{"'clean', 'emit_metric'", "'clean'"} {
+				write(names)
+				if _, err := eng.UpdateFile(ctx, "pkg/helpers.py"); err != nil {
+					t.Fatal(err)
+				}
+				compareWithForcedIndex(t, root, cfg, eng.Graph())
+			}
+		})
+	}
+}
+
+func TestIncrementalPythonAllTransitions(t *testing.T) {
+	const clean = "['clean']"
+	const dynamic = "list(('clean', 'emit_metric'))"
+	for _, tc := range []struct {
+		name, before, after string
+	}{
+		{"static to dynamic", clean, dynamic},
+		{"dynamic to static", dynamic, clean},
+		{"dynamic to empty", dynamic, "[]"},
+		{"empty to dynamic", "[]", dynamic},
+	} {
+		for _, mode := range []string{"warm", "cold"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				root := createIncrementalRepoFixture(t)
+				ctx := context.Background()
+				cfg := config.DefaultConfig()
+				const path = "pkg/helpers.py"
+				const functions = "def clean(raw): return raw.strip()\ndef emit_metric(val): return val\n"
+				write := func(exports string) {
+					t.Helper()
+					src := "__all__ = " + exports + "\n" + functions
+					if err := os.WriteFile(filepath.Join(root, path), []byte(src), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				write(tc.before)
+				open := func() *watcher.IncrementalEngine {
+					t.Helper()
+					eng, err := watcher.NewIncrementalEngine(ctx, root, cfg, pipeline.IndexOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return eng
+				}
+				eng := open()
+				if mode == "cold" {
+					if err := eng.Close(); err != nil {
+						t.Fatal(err)
+					}
+					eng = open()
+				} else if _, err := eng.UpdateFile(ctx, path); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = eng.Close() }()
+				t.Run("before", func(t *testing.T) { compareWithForcedIndex(t, root, cfg, eng.Graph()) })
+				write(tc.after)
+				if _, err := eng.UpdateFile(ctx, path); err != nil {
+					t.Fatal(err)
+				}
+				t.Run("after", func(t *testing.T) { compareWithForcedIndex(t, root, cfg, eng.Graph()) })
+			})
+		}
+	}
+}
+
+func TestIncrementalPythonAllReexports(t *testing.T) {
+	const shown = "['shown']"
+	const both = "['shown', 'hidden']"
+	for _, chain := range []string{"package", "cycle"} {
+		for _, mode := range []string{"warm", "cold"} {
+			t.Run(chain+"/"+mode, func(t *testing.T) {
+				root := t.TempDir()
+				ctx := context.Background()
+				cfg := config.DefaultConfig()
+				write := func(path, src string) {
+					t.Helper()
+					full := filepath.Join(root, path)
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(src), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				pkg, importer, prefix := "app", "app", ""
+				steps := []string{both, shown}
+				if chain == "cycle" {
+					pkg, importer, prefix = "a", "b", "from u import *\n"
+					write("b.py", "from a import *\n")
+					steps = append(steps, "list(('shown', 'hidden'))")
+				}
+				path := pkg + "/m.py"
+				writeModule := func(exports string) {
+					t.Helper()
+					write(path, prefix+"__all__ = "+exports+"\ndef shown(): pass\ndef hidden(): pass\n")
+				}
+				writeModule(shown)
+				write(pkg+"/__init__.py", "from .m import *\n")
+				write("u.py", "from "+importer+" import *\ndef run():\n    hidden()\n")
+				open := func() *watcher.IncrementalEngine {
+					t.Helper()
+					eng, err := watcher.NewIncrementalEngine(ctx, root, cfg, pipeline.IndexOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return eng
+				}
+				eng := open()
+				if mode == "cold" {
+					if err := eng.Close(); err != nil {
+						t.Fatal(err)
+					}
+					eng = open()
+				}
+				defer func() { _ = eng.Close() }()
+				if mode == "warm" {
+					if _, err := eng.UpdateFile(ctx, path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, exports := range steps {
+					t.Run(exports, func(t *testing.T) {
+						writeModule(exports)
+						if _, err := eng.UpdateFile(ctx, path); err != nil {
+							t.Fatal(err)
+						}
+						compareWithForcedIndex(t, root, cfg, eng.Graph())
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestIncrementalPythonAllRemoval(t *testing.T) {
+	for _, mode := range []string{"warm", "cold"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			ctx := context.Background()
+			cfg := config.DefaultConfig()
+			if err := os.Mkdir(filepath.Join(root, "app"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			write := func(path, src string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(root, path), []byte(src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const path = "app/m.py"
+			const exports = "__all__ = ['shown']\n"
+			const functions = "def shown(): pass\ndef hidden(): pass\n"
+			write(path, exports+functions)
+			write("app/__init__.py", "from .m import *\n")
+			write("u.py", "from app import *\ndef run():\n    hidden()\n")
+			open := func() *watcher.IncrementalEngine {
+				t.Helper()
+				eng, err := watcher.NewIncrementalEngine(ctx, root, cfg, pipeline.IndexOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return eng
+			}
+			eng := open()
+			defer func() { _ = eng.Close() }()
+			if mode == "warm" {
+				if _, err := eng.UpdateFile(ctx, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, step := range []struct{ name, src string }{
+				{"remove", functions},
+				{"add", exports + functions},
+			} {
+				t.Run(step.name, func(t *testing.T) {
+					if mode == "cold" {
+						if err := eng.Close(); err != nil {
+							t.Fatal(err)
+						}
+						eng = open()
+					}
+					write(path, step.src)
+					if _, err := eng.UpdateFile(ctx, path); err != nil {
+						t.Fatal(err)
+					}
+					compareWithForcedIndex(t, root, cfg, eng.Graph())
+				})
+			}
+		})
+	}
+}
+
+func TestIncrementalPythonAllBodyOnly(t *testing.T) {
+	root := createIncrementalRepoFixture(t)
+	ctx := context.Background()
+	const path = "pkg/helpers.py"
+	write := func(body string) {
+		t.Helper()
+		src := "__all__ = ['clean']\ndef clean(raw):\n    return " + body + "\n"
+		if err := os.WriteFile(filepath.Join(root, path), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("raw.strip()")
+	eng, err := watcher.NewIncrementalEngine(ctx, root, config.DefaultConfig(), pipeline.IndexOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	if _, err := eng.UpdateFile(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	write("raw.lower()")
+	cs, err := eng.UpdateFile(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cs.BodyOnly || cs.DependentsUpdated != 0 {
+		t.Fatalf("expected a body-only edit with no dependent updates, got %+v", cs)
+	}
+}
+
 func TestDepTrackerReverseClosureAndEdgeCases(t *testing.T) {
 	mustAddFile := func(g *graph.Graph, file string) graph.UID {
 		t.Helper()

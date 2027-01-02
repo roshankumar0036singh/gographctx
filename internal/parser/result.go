@@ -10,6 +10,8 @@ import (
 // by a LanguageParser before graph node/edge materialization and cross-file
 // call resolution.
 type ParsedFile struct {
+	// PythonAll is nil for absent or unknown __all__. An empty list exports nothing.
+	PythonAll       *[]string         `json:"python_all,omitempty"`
 	Path            string            `json:"path"`
 	Language        string            `json:"language"`
 	Package         string            `json:"package,omitempty"`
@@ -234,6 +236,10 @@ func (p *ParsedFile) Clone() *ParsedFile {
 		return nil
 	}
 	cp := *p
+	if p.PythonAll != nil {
+		names := slices.Clone(*p.PythonAll)
+		cp.PythonAll = &names
+	}
 	cp.ParseErrors = slices.Clone(p.ParseErrors)
 	cp.Calls = slices.Clone(p.Calls)
 	cp.Variables = slices.Clone(p.Variables)

@@ -2,6 +2,7 @@ package lang
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -350,5 +351,123 @@ func TestPythonParserMixedDocstringsAwaitAndLambda(t *testing.T) {
 	}
 	if !hasCall("", "normalize") || !hasCall("", "fn") || !hasCall("client", "send") {
 		t.Fatalf("expected lambda and await calls recorded under worker::fetch, got %+v", pf.Calls)
+	}
+}
+
+func TestPythonAll(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	pp, err := NewPythonParser(mgr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"list", "__all__ = ['a']", []string{"a"}},
+		{"tuple", "__all__ = ('a',)", []string{"a"}},
+		{"empty", "__all__ = []", []string{}},
+		{"comments", "__all__ = [ # first\n'a', # end\n]", []string{"a"}},
+		{"annotated", "__all__: list[str] = ['a']", []string{"a"}},
+		{"replace", "__all__ = ['b']\n__all__ = ['a']", []string{"a"}},
+		{"add", "__all__ = []\n__all__ += ['a']", []string{"a"}},
+		{"addTuple", "__all__ = ()\n__all__ += ('a',)", []string{"a"}},
+		{"nested", "__all__ = ['a']\nclass C:\n __all__ = []\ndef __dir__():\n return __all__\ndef f():\n __all__.append('x')", []string{"a"}},
+		{"absent", "x=1", nil},
+		{"empty tuple", "__all__ = ()", []string{}},
+		{"accumulate", "__all__ = ['a']\n__all__ += ['b']\n__all__ += ('c',)", []string{"a", "b", "c"}},
+		{"default mutation", "__all__ = ['a']\ndef f(x=__all__.append('b')): pass", nil},
+		{"decorator", "__all__ = ['a']\n@register(__all__)\ndef f(): pass", nil},
+		{"decorated default", "__all__ = ['a']\n@register\ndef f(x=__all__): pass\n__all__ = []", nil},
+		{"annotation", "__all__ = ['a']\ndef f(x: __all__): pass", nil},
+		{"return type", "__all__ = ['a']\ndef f() -> __all__: pass", nil},
+		{"decorated class", "__all__ = ['a']\n@register\nclass C(__all__): pass", nil},
+		{"decorated bodies", "__all__ = ['a']\n@register\nclass C:\n __all__ = []\n@register\ndef f(): return __all__", []string{"a"}},
+		{"base mutation", "__all__ = ['a']\nclass C(__all__.append('b') or object): pass", nil},
+		{"no base", "__all__ += ['x']", nil},
+		{"format", "__all__ = [f'a']\n__all__ = []", nil},
+		{"raw", "__all__ = [r'a']\n__all__ = []", nil},
+		{"concat", "__all__ = ['a' 'b']\n__all__ = []", nil},
+		{"escape", "__all__ = ['\\n']\n__all__ = []", nil},
+		{"splat", "__all__ = [*x]\n__all__ = []", nil},
+		{"number", "__all__ = [1]\n__all__ = []", nil},
+		{"binary", "__all__ = other.__all__ + ['a']\n__all__ = []", nil},
+		{"chain", "__all__ = x = []\n__all__ = []", nil},
+		{"reverse", "__all__ = ['a']\nx = __all__ = []\n__all__ = []", nil},
+		{"sub", "__all__ = ['a']\n__all__[0]='b'\n__all__ = []", nil},
+		{"del", "__all__ = ['a']\ndel __all__\n__all__ = []", nil},
+		{"import", "__all__ = ['a']\nfrom x import __all__\n__all__ = []", nil},
+		{"append", "__all__ = ['a']\n__all__.append('x')\n__all__ = []", nil},
+		{"extend", "__all__ = ['a']\n__all__.extend(x)\n__all__ = []", nil},
+		{"remove", "__all__ = ['a']\n__all__.remove('x')\n__all__ = []", nil},
+		{"multiply", "__all__ = ['a']\n__all__ *= 2\n__all__ = []", nil},
+		{"if", "__all__ = ['a']\nif x:\n __all__=[]\n__all__ = []", nil},
+		{"try", "__all__ = ['a']\ntry:\n __all__=[]\nexcept:\n pass\n__all__ = []", nil},
+		{"for", "__all__ = ['a']\nfor x in xs:\n __all__=[]\n__all__ = []", nil},
+		{"with", "__all__ = ['a']\nwith x:\n __all__=[]\n__all__ = []", nil},
+		{"while", "__all__ = ['a']\nwhile x:\n __all__=[]\n__all__ = []", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pf, err := pp.Parse(context.Background(), "m.py", []byte(tc.src+"\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pf.HasSyntaxErrors {
+				t.Fatal(pf.ParseErrors)
+			}
+			for _, got := range []*[]string{pf.PythonAll, pf.Clone().PythonAll} {
+				if got == nil {
+					if tc.want != nil {
+						t.Fatalf("unknown, want %v", tc.want)
+					}
+					continue
+				}
+				if tc.want == nil || !slices.Equal(*got, tc.want) {
+					t.Fatalf("got %#v, want %#v", *got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestPythonAllJSONAndClone(t *testing.T) {
+	for _, names := range [][]string{nil, {}, {"a"}} {
+		pf := &parser.ParsedFile{}
+		if names != nil {
+			pf.PythonAll = &names
+		}
+		data, err := json.Marshal(pf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := fields["python_all"]
+		if names == nil {
+			if ok {
+				t.Fatalf("unknown exports should be omitted: %s", data)
+			}
+			continue
+		}
+		want, err := json.Marshal(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(want) {
+			t.Fatalf("got %s, want %s", got, want)
+		}
+		if len(names) > 0 {
+			clone := pf.Clone()
+			(*clone.PythonAll)[0] = "changed"
+			if names[0] != "a" {
+				t.Fatal("clone shares export list with original")
+			}
+		}
 	}
 }

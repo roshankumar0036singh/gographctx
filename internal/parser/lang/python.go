@@ -1,6 +1,7 @@
 package lang
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"path/filepath"
@@ -37,7 +38,7 @@ func (p *PythonParser) Extensions() []string {
 	return treesitter.ExtensionsForLanguage(treesitter.LangPython)
 }
 
-// Parse parses a Python source file in a single AST pass and returns a ParsedFile.
+// Parse parses a Python source file from the syntax tree and returns a ParsedFile.
 func (p *PythonParser) Parse(ctx context.Context, path string, source []byte) (*parser.ParsedFile, error) {
 	if p == nil || p.mgr == nil {
 		return nil, ErrNilTreeSitterManager
@@ -89,6 +90,9 @@ func (p *PythonParser) Parse(ctx context.Context, path string, source []byte) (*
 		out:          out,
 	}
 	ext.walkModule(root)
+	if !out.HasSyntaxErrors && bytes.Contains(source, []byte("__all__")) {
+		out.PythonAll = ext.staticPythonAll(root)
+	}
 
 	return out, nil
 }
@@ -1588,4 +1592,76 @@ func RegisterPython(reg *parser.Registry, mgr *treesitter.Manager) (*PythonParse
 		return nil, err
 	}
 	return pp, nil
+}
+
+func (e *pythonExtractor) staticPythonAll(root *gotreesitter.Node) *[]string {
+	var names []string
+	for i := 0; i < root.NamedChildCount(); i++ {
+		stmt := unwrapPythonStatement(root.NamedChild(i), e.lang)
+		kind := stmt.Type(e.lang)
+		if kind != "assignment" && kind != "augmented_assignment" {
+			if e.mentionsPythonAll(stmt) {
+				return nil
+			}
+			continue
+		}
+		left := stmt.ChildByFieldName("left", e.lang)
+		if left == nil || left.Type(e.lang) != "identifier" || left.Text(e.src) != "__all__" {
+			if e.mentionsPythonAll(stmt) {
+				return nil
+			}
+			continue
+		}
+		right := stmt.ChildByFieldName("right", e.lang)
+		if right == nil || (right.Type(e.lang) != "list" && right.Type(e.lang) != "tuple") {
+			return nil
+		}
+		if kind == "assignment" {
+			names = []string{}
+		} else {
+			op := stmt.ChildByFieldName("operator", e.lang)
+			if names == nil || op == nil || op.Text(e.src) != "+=" {
+				return nil
+			}
+		}
+		for j := 0; j < right.NamedChildCount(); j++ {
+			item := right.NamedChild(j)
+			if item.Type(e.lang) == "comment" {
+				continue
+			}
+			if item.Type(e.lang) != "string" {
+				return nil
+			}
+			s := item.Text(e.src)
+			// Accept only simple quoted strings, without prefixes or escapes.
+			if len(s) < 2 || (s[0] != '\'' && s[0] != '"') || s[len(s)-1] != s[0] || strings.ContainsAny(s[1:len(s)-1], "\\"+s[:1]) {
+				return nil
+			}
+			names = append(names, s[1:len(s)-1])
+		}
+	}
+	if names == nil {
+		return nil
+	}
+	return &names
+}
+
+// Outside supported assignments, conservatively treat a module-level
+// reference as a possible mutation, including inside control flow.
+func (e *pythonExtractor) mentionsPythonAll(n *gotreesitter.Node) bool {
+	var body *gotreesitter.Node
+	switch n.Type(e.lang) {
+	case "function_definition", "class_definition":
+		// Inspect the header and skip only the nested scope.
+		body = n.ChildByFieldName("body", e.lang)
+	case "identifier":
+		return n.Text(e.src) == "__all__"
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		child := n.NamedChild(i)
+		if child != body && e.mentionsPythonAll(child) {
+			return true
+		}
+	}
+	return false
 }

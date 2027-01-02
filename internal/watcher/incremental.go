@@ -236,8 +236,20 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 		ModifiedSymbols: diff.modifiedNames,
 	}
 
+	// Without a cached old file, a module that has __all__ may have changed it.
+	allChanged := false
+	if oldPF != nil {
+		before, after := oldPF.PythonAll, newPF.PythonAll
+		allChanged = (before == nil) != (after == nil) ||
+			(before != nil && after != nil && !slices.Equal(*before, *after))
+	} else if newPF.Language == "python" {
+		isAll := func(n graph.Node) bool { return n.Name == "__all__" }
+		allChanged = slices.ContainsFunc(oldNodes, isAll) || slices.ContainsFunc(newSymFrag.Nodes, isAll)
+	}
+
 	bodyOnly := !isNewFile &&
 		!importsChanged &&
+		!allChanged &&
 		len(diff.addedNames) == 0 &&
 		len(diff.removedNames) == 0 &&
 		len(diff.modifiedNames) == 0
@@ -249,9 +261,19 @@ func (e *IncrementalEngine) UpdateFile(ctx context.Context, pathArg string) (Cha
 		for _, dep := range e.depTracker.DependentsWithinHops(relPath, maxReverseDepHops) {
 			depSet[dep] = struct{}{}
 		}
-		if len(diff.addedSimpleNames) > 0 {
+		newNames := diff.addedSimpleNames
+		if allChanged {
+			// __all__ can expose names that already existed, so retry calls to them.
+			for _, n := range newSymFrag.Nodes {
+				newNames = append(newNames, n.Name)
+			}
+			if newPF.PythonAll != nil {
+				newNames = append(newNames, *newPF.PythonAll...)
+			}
+		}
+		if len(newNames) > 0 {
 			e.g.View(func(v *graph.ReadView) {
-				for _, f := range e.depTracker.CallSiteDependents(v, relPath, diff.addedSimpleNames) {
+				for _, f := range e.depTracker.CallSiteDependents(v, relPath, newNames) {
 					depSet[f] = struct{}{}
 				}
 			})

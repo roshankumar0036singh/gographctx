@@ -810,6 +810,97 @@ def run(service: Service):
 	})
 }
 
+func TestPythonAllImports(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatal(err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := resolver.NewRegistry()
+	res.MustRegister(resolverlang.NewPythonResolver())
+	const listed = "__all__ = ['shown', '_private']"
+	const star = "from .m import *"
+	for _, tc := range []struct {
+		name, all, init, imports, call, want, stub string
+		missingStub                                bool
+	}{
+		{"listed", listed, "", star, "shown", "shown", "", false},
+		{"hidden", listed, "", star, "hidden", "", "", false},
+		{"explicit", listed, "", "from .m import hidden", "hidden", "hidden", "", false},
+		{"qualified", listed, "", "import app.m as m", "m.hidden", "hidden", "", false},
+		{"inner", listed, star, "from app import hidden", "hidden", "", "", false},
+		{"outer", "", star + "\n" + listed, "from app import *", "hidden", "", "", false},
+		{"empty", "__all__ = []", "", star, "shown", "", "", false},
+		{"absent", "", "", star, "hidden", "hidden", "", false},
+		{"dynamic", "__all__ = names", "", star, "hidden", "hidden", "", false},
+		{"underscore", listed, "", star, "_private", "_private", "", false},
+		{"both exclude", listed, "", star, "hidden", "", listed, false},
+		{"stub includes", listed, "", star, "hidden", "hidden", "__all__ = ['hidden']", false},
+		{"source includes", "__all__ = ['hidden']", "", star, "hidden", "hidden", listed, false},
+		{"stub absent exports", listed, "", star, "hidden", "hidden", "x: int", false},
+		{"stub dynamic", listed, "", star, "hidden", "hidden", "__all__ = names", false},
+		{"both empty", "__all__ = []", "", star, "hidden", "", "__all__ = []", false},
+		{"stub unavailable", listed, "", star, "hidden", "hidden", listed, true},
+		{"explicit via package", "", star + "\n" + listed, "from app import hidden", "hidden", "hidden", "", false},
+		{"underscore absent", "", "", star, "_private", "_private", "", false},
+		{"second wildcard", listed, "from .m import hidden", star + "\nfrom app import *", "hidden", "hidden", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			inputs := []parser.FileInput{
+				{Path: "app/m.py", Source: []byte(tc.all + "\ndef shown(): pass\ndef hidden(): pass\ndef _private(): pass\n")},
+				{Path: "app/__init__.py", Source: []byte(tc.init + "\n")},
+				{Path: "app/u.py", Source: []byte(tc.imports + "\ndef run():\n    " + tc.call + "()\n")},
+			}
+			if tc.stub != "" {
+				inputs = append(inputs, parser.FileInput{Path: "app/m.pyi", Source: []byte(tc.stub + "\n")})
+			}
+			batch, err := coord.ParseFiles(ctx, inputs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(batch.Errors) > 0 {
+				t.Fatal(batch.Errors)
+			}
+			g := graph.New()
+			for _, pf := range batch.Files {
+				if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			g.View(func(view *graph.ReadView) {
+				rc := &resolver.ResolutionContext{View: view, NameIndex: batch.NameIndex}
+				rc.IndexFiles(batch.Files)
+				if tc.stub != "" && len(batch.NameIndex.FilesForPackage("app.m")) != 2 {
+					t.Fatal("expected both source and stub in module index")
+				}
+				if tc.missingStub {
+					delete(rc.Files, "app/m.pyi")
+				}
+				fr, err := res.ResolveFile(ctx, rc.LookupFile("app/u.py"), rc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.want == "" {
+					if len(fr.Unresolved) != 1 || len(fr.Resolved) != 0 {
+						t.Fatalf("expected unresolved, got %+v", fr.Resolved)
+					}
+				} else if len(fr.Resolved) != 1 || fr.Resolved[0].TargetQName != "app.m::"+tc.want {
+					t.Fatalf("expected %s, got %+v", tc.want, fr)
+				}
+			})
+		})
+	}
+}
+
 func TestPythonConditionalBindingsAndExternalReceiverGuards(t *testing.T) {
 	mgr, err := treesitter.NewManager()
 	if err != nil {
