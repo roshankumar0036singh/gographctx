@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -220,6 +221,8 @@ func (h *Handler) handleFindSymbol(v *graph.ReadView, rawArgs json.RawMessage) (
 		Name         string `json:"name"`
 		Kind         string `json:"kind"`
 		File         string `json:"file"`
+		Regex        string `json:"regex"`
+		Directory    string `json:"directory"`
 		Language     string `json:"language"`
 		ExportedOnly bool   `json:"exported_only"`
 		Limit        int    `json:"limit"`
@@ -242,8 +245,19 @@ func (h *Handler) handleFindSymbol(v *graph.ReadView, rawArgs json.RawMessage) (
 		langs = []string{parser.NormalizeLanguage(args.Language)}
 	}
 
+	var nameRegexp *regexp.Regexp
+	if args.Regex != "" {
+		re, err := regexp.Compile(args.Regex)
+		if err != nil {
+			return ToolPayload{}, fmt.Errorf("%w: invalid regex %q: %v", ErrInvalidArgs, args.Regex, err)
+		}
+		nameRegexp = re
+	}
+
 	sr := v.SearchWithStats(graph.SearchQuery{
 		NamePattern:  args.Name,
+		NameRegexp:   nameRegexp,
+		Directory:    h.formatter.StripRepoPath(args.Directory),
 		Kinds:        kinds,
 		Languages:    langs,
 		FilePattern:  h.formatter.StripRepoPath(args.File),

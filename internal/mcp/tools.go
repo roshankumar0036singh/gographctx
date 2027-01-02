@@ -97,6 +97,14 @@ func AllToolDefinitions() []ToolDefinition {
 						"type":        "string",
 						"description": "Optional repo-relative file path or glob pattern.",
 					},
+					"regex": map[string]any{
+						"type":        "string",
+						"description": "Optional Go (RE2) regular expression matched against the symbol name; case-sensitive unless prefixed with (?i).",
+					},
+					"directory": map[string]any{
+						"type":        "string",
+						"description": "Optional repo-relative directory; only symbols in files under it are returned.",
+					},
 					"language": map[string]any{
 						"type":        "string",
 						"description": "Optional canonical language filter (go, python, typescript, tsx, javascript, rust, java).",

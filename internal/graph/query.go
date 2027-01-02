@@ -2,6 +2,7 @@ package graph
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -159,6 +160,9 @@ type SearchQuery struct {
 	MaxComplexity uint16 // 0 means no upper limit
 	Offset        int
 	Limit         int // <= 0 means no limit
+
+	NameRegexp *regexp.Regexp // Matched against Name; nil matches all
+	Directory  string         // Only files under this repo-relative directory; empty matches all
 }
 
 // SearchResult holds matching symbols along with pagination and truncation metadata.
@@ -1060,6 +1064,12 @@ func (g *Graph) searchLocked(q SearchQuery) SearchResult {
 	namePat := strings.TrimSpace(q.NamePattern)
 	qnamePat := strings.TrimSpace(q.QNamePattern)
 	filePat := strings.TrimSpace(q.FilePattern)
+	dirPrefix := strings.Trim(strings.TrimSpace(q.Directory), "/")
+	if dirPrefix == "." {
+		dirPrefix = ""
+	} else if dirPrefix != "" {
+		dirPrefix += "/"
+	}
 
 	type scoredMatch struct {
 		idx   int
@@ -1095,6 +1105,12 @@ func (g *Graph) searchLocked(q SearchQuery) SearchResult {
 			continue
 		}
 		if qnamePat != "" && !matchPattern(qnamePat, n.QName, false) {
+			continue
+		}
+		if dirPrefix != "" && !strings.HasPrefix(n.File, dirPrefix) {
+			continue
+		}
+		if q.NameRegexp != nil && !q.NameRegexp.MatchString(n.Name) {
 			continue
 		}
 
