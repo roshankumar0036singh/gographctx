@@ -253,3 +253,44 @@ public sealed class Widget {
 		t.Fatalf("expected constraint=%v params=%v condRecv=%v outMerged=%v", sawConstraint, sawArgType, sawCondRecv, sawOutMerged)
 	}
 }
+
+func FuzzParseCSharp(f *testing.F) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(func() { _ = mgr.Close() })
+
+	p, err := lang.NewCSharpParser(mgr)
+	if err != nil {
+		f.Fatal(err)
+	}
+
+	f.Add([]byte{})
+	f.Add([]byte(`namespace Acme.App;
+public class Greeter {
+	public string Format(string name, int count) {
+#if DEBUG
+		return $"hello {$"{name}:{count}"}";
+#elif TRACE
+		return $@"trace {name}
+line2";
+#else
+		return $"hi {name}";
+#endif
+	}
+}`))
+	f.Add([]byte(`#if FOO
+class A { void M() { Log($"x {1 + 2} \"y\""); } }
+#else
+class B { int this[int i] => i; }
+#endif`))
+	f.Add([]byte("#if UNCLOSED\nclass Broken { string s = $\"unterminated {a + ;"))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64*1024 {
+			return
+		}
+		_, _ = p.Parse(context.Background(), "Fuzz.cs", data)
+	})
+}

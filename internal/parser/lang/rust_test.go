@@ -385,3 +385,49 @@ impl<T: Worker> MyBuf {
 		t.Fatalf("expected qualified trait call partial_cmp on [u8], got %+v", pf.Calls)
 	}
 }
+
+func FuzzParseRust(f *testing.F) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		f.Fatalf("NewManager failed: %v", err)
+	}
+	f.Cleanup(func() { _ = mgr.Close() })
+
+	rp, err := NewRustParser(mgr)
+	if err != nil {
+		f.Fatalf("NewRustParser failed: %v", err)
+	}
+
+	f.Add([]byte{})
+	f.Add([]byte(`use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub struct Cache<'a, T: Clone> {
+    items: HashMap<&'a str, T>,
+}
+
+pub trait Store {
+    fn get(&self, key: &str) -> Option<&str>;
+}
+
+impl<'a, T: Clone> Cache<'a, T> {
+    pub fn new() -> Self {
+        Self { items: HashMap::new() }
+    }
+}
+`))
+	f.Add([]byte(`mod inner {
+    pub async fn run<U: Send>(val: U) -> &'static str {
+        let _ = r#"raw "string" here"#;
+        "ok"
+    }
+}`))
+	f.Add([]byte("impl<T> Foo<T> where T: Bar { fn broken(x: &mut [u8]) { let (a, b) ="))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64*1024 {
+			return
+		}
+		_, _ = rp.Parse(context.Background(), "src/fuzz.rs", data)
+	})
+}
