@@ -1033,6 +1033,11 @@ func (r *TypeScriptResolver) resolveOneCall(
 		}
 	}
 
+	// `Menu.Item` where Menu.Item was assigned a component declared elsewhere.
+	if target, hitMod, ok := resolveTSMemberAlias(rc, file, call.CallerQName, bindings, recv, call.CalleeName, fileBindingsCache); ok {
+		return makeTSResolvedCall(callerUID, call, target, resolver.TierQualifiedImport, "member alias: "+target.QName, hitMod), nil
+	}
+
 	// Tier 3: Namespace / exported namespace / static class / imported var chain (`z.string()`, `z.coerce.string()`, `util.assertEqual()`, `ZodType.init()`).
 	// Check lexical local bindings first so local variables shadowing a namespace import resolve accurately.
 	if target, hitMod, extPath, okNS := resolveTSStaticOrNamespaceTarget(rc, file, call.CallerQName, bindings, modScope, recv, call.CalleeName, types, fileBindingsCache); okNS {
@@ -1443,6 +1448,9 @@ func resolveTSSymbolOrReexport(rc *resolver.ResolutionContext, targetPkg, target
 			}
 		}
 		if !varNode.UID.IsZero() {
+			if n, hitPkg, ok := resolveTSAliasImport(rc, targetPkg, targetFile, sym, visited, depth); ok {
+				return n, hitPkg, true
+			}
 			if varNode.Type != "" {
 				return varNode, targetPkg, true
 			}
@@ -2939,7 +2947,8 @@ func (r *TypeScriptResolver) ResolveReferences(
 			return nil, err
 		}
 	}
-	return ResolveFileReferences(file, rc, imports, types), nil
+	out := ResolveFileReferences(file, rc, imports, types)
+	return append(out, resolveTSMemberReferences(rc, file, imports, out)...), nil
 }
 
 func lookupTSFileByPathOrPkg(rc *resolver.ResolutionContext, targetPkg, targetFile string) *parser.ParsedFile {
