@@ -880,4 +880,90 @@ public class Runner {
 		}
 		assertRecallAccuracy(t, "java-realworld", dir, truth, 0.975, 0.90)
 	})
+
+	t.Run("CSharp_CsvHelperStyle_Interfaces_Extensions_Constructors", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"src/CsvHelper/IReader.cs": `namespace CsvHelper {
+    public interface IReader {
+        void Read();
+    }
+    public record CsvRow(int Index) {
+        public void Validate() {}
+    }
+    public class CsvParser {
+        public CsvParser(string path) {}
+        public void Next() {}
+    }
+}
+`,
+			"src/CsvHelper/Extensions.cs": `namespace CsvHelper {
+    public static class RowExtensions {
+        public static void Normalize(this CsvRow row) {}
+    }
+}
+`,
+			"src/CsvHelper/Runner.cs": `using CsvHelper;
+namespace App {
+    public class Runner {
+        private readonly IReader reader;
+        public Runner(IReader r) { this.reader = r; }
+        public void Run(CsvRow row) {
+            this.reader.Read();
+            row.Validate();
+            row.Normalize();
+            var p = new CsvParser("data.csv");
+            p.Next();
+        }
+    }
+}
+`,
+		})
+		truth := []CallEdgeTruth{
+			{CallerFile: "src/CsvHelper/Runner.cs", CallerName: "Run", CalleeFile: "src/CsvHelper/IReader.cs", CalleeName: "Read", Category: "var_or_module"},
+			{CallerFile: "src/CsvHelper/Runner.cs", CallerName: "Run", CalleeFile: "src/CsvHelper/IReader.cs", CalleeName: "Validate", Category: "var_or_module"},
+			{CallerFile: "src/CsvHelper/Runner.cs", CallerName: "Run", CalleeFile: "src/CsvHelper/Extensions.cs", CalleeName: "Normalize", Category: "var_or_module"},
+			{CallerFile: "src/CsvHelper/Runner.cs", CallerName: "Run", CalleeFile: "src/CsvHelper/IReader.cs", CalleeName: "CsvParser", Category: "constructor"},
+			{CallerFile: "src/CsvHelper/Runner.cs", CallerName: "Run", CalleeFile: "src/CsvHelper/IReader.cs", CalleeName: "Next", Category: "var_or_module"},
+		}
+		assertRecallAccuracy(t, "csharp-csvhelper", dir, truth, 0.975, 0.90)
+	})
+
+	t.Run("Ruby_SinatraStyle_Inheritance_Mixins_And_SelfCalls", func(t *testing.T) {
+		dir := t.TempDir()
+		writeRecallFixtureFiles(t, dir, map[string]string{
+			"app/helpers.rb": `module Helpers
+  def format_status(code)
+    "status:#{code}"
+  end
+end
+`,
+			"app/app.rb": `require_relative "helpers"
+
+class Base
+  include Helpers
+
+  def dispatch
+    handle()
+  end
+
+  def handle
+    format_status(200)
+  end
+end
+
+class App < Base
+  def run
+    dispatch()
+  end
+end
+`,
+		})
+		truth := []CallEdgeTruth{
+			{CallerFile: "app/app.rb", CallerName: "dispatch", CalleeFile: "app/app.rb", CalleeName: "handle", Category: "plain"},
+			{CallerFile: "app/app.rb", CallerName: "handle", CalleeFile: "app/helpers.rb", CalleeName: "format_status", Category: "mixin"},
+			{CallerFile: "app/app.rb", CallerName: "run", CalleeFile: "app/app.rb", CalleeName: "dispatch", Category: "inheritance"},
+		}
+		assertRecallAccuracy(t, "ruby-sinatra", dir, truth, 0.975, 0.90)
+	})
 }

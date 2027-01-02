@@ -21,6 +21,7 @@ import (
 	pythongrammar "github.com/odvcencio/gotreesitter/grammars/python"
 	rubygrammar "github.com/odvcencio/gotreesitter/grammars/ruby"
 	rustgrammar "github.com/odvcencio/gotreesitter/grammars/rust"
+	scalagrammar "github.com/odvcencio/gotreesitter/grammars/scala"
 	tsxgrammar "github.com/odvcencio/gotreesitter/grammars/tsx"
 	tsgrammar "github.com/odvcencio/gotreesitter/grammars/typescript"
 	"github.com/roshankumar0036singh/gographctx/internal/parser"
@@ -38,6 +39,7 @@ const (
 	LangJava       = "java"
 	LangRuby       = "ruby"
 	LangElixir     = "elixir"
+	LangScala      = "scala"
 )
 
 var (
@@ -109,6 +111,11 @@ var builtinSpecs = []languageSpec{
 		name:       LangElixir,
 		extensions: []string{".ex", ".exs"},
 		load:       elixirgrammar.Language,
+	},
+	{
+		name:       LangScala,
+		extensions: []string{".scala", ".sc"},
+		load:       scalagrammar.Language,
 	},
 }
 

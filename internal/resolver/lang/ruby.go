@@ -98,7 +98,68 @@ func (r *RubyResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, 
 			}
 		}
 	}
+	fieldSeenTypes := make(map[string]map[string]bool)
+	type promotedFieldEntry struct {
+		classScope string
+		fieldName  string
+		info       resolver.TypeInfo
+	}
+	promotedFields := make(map[string]promotedFieldEntry)
+	recordPromotedField := func(scopeQName, fieldName string, info resolver.TypeInfo) {
+		if !strings.HasPrefix(fieldName, "@") || strings.HasPrefix(fieldName, "@@") || info.Name == "" {
+			return
+		}
+		classScope := findRubyEnclosingClass(scopeQName, localClasses, rc).QName
+		if classScope == "" {
+			idx := strings.LastIndex(scopeQName, "::")
+			if idx <= 0 {
+				return
+			}
+			classScope = scopeQName[:idx]
+		}
+		key := classScope + "::" + fieldName
+		seen := fieldSeenTypes[key]
+		if seen == nil {
+			seen = make(map[string]bool)
+			fieldSeenTypes[key] = seen
+		}
+		seen[info.Name] = true
+		if len(seen) > 1 {
+			info.Origin = resolver.OriginAssignment
+			if info.Confidence > resolver.TierTypeNarrowed.Confidence() {
+				info.Confidence = resolver.TierTypeNarrowed.Confidence()
+			}
+		} else if existing, ok := promotedFields[key]; ok {
+			info = existing.info
+		}
+		promotedFields[key] = promotedFieldEntry{
+			classScope: classScope,
+			fieldName:  fieldName,
+			info:       info,
+		}
+	}
+	flushPromotedFields := func() {
+		for _, entry := range promotedFields {
+			types.Set(entry.classScope, entry.fieldName, entry.info)
+			types.SetField(entry.classScope, entry.fieldName, entry.info)
+		}
+	}
+
 	for _, lv := range file.LocalVars {
+		enclosingClass := findRubyEnclosingClass(lv.ScopeQName, localClasses, rc)
+		// Resolve self.new / self.class.new inside class definitions to the enclosing class.
+		if lv.IsConstructor && lv.InitCallee == "new" && (lv.InitReceiver == "self" || lv.InitReceiver == "self.class") && enclosingClass.QName != "" {
+			if existing, exists := types.Lookup(lv.ScopeQName, lv.Name); !exists || existing.Name == "self" || existing.Name == "self.class" {
+				types.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
+					Name:       enclosingClass.Name,
+					QName:      enclosingClass.QName,
+					Package:    file.Package,
+					Origin:     resolver.OriginConstructor,
+					Confidence: 0.93,
+					Line:       lv.Line,
+				})
+			}
+		}
 		if lv.ScopeQName != "" && lv.Name != "" && lv.ExplicitType != "" {
 			if _, exists := types.Lookup(lv.ScopeQName, lv.Name); !exists {
 				types.Set(lv.ScopeQName, lv.Name, resolver.TypeInfo{
@@ -111,7 +172,6 @@ func (r *RubyResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, 
 		// Propagate return types from explicit Ruby factory/method calls (e.g. Env.from(env), default_connection).
 		if lv.ScopeQName != "" && lv.Name != "" && lv.InitCallee != "" {
 			if _, exists := types.Lookup(lv.ScopeQName, lv.Name); !exists {
-				enclosingClass := findRubyEnclosingClass(lv.ScopeQName, localClasses, rc)
 				var targetFn graph.Node
 				if lv.InitReceiver == "" || lv.InitReceiver == "self" || lv.InitReceiver == "self.class" {
 					targetFn, _ = resolveRubyMethod(rc, file, localClasses, enclosingClass, lv.InitCallee, imports, make(map[string]bool))
@@ -127,20 +187,83 @@ func (r *RubyResolver) InferTypes(ctx context.Context, file *parser.ParsedFile, 
 				}
 			}
 		}
-		if !strings.HasPrefix(lv.Name, "@") || strings.HasPrefix(lv.Name, "@@") {
-			continue
-		}
-		info, ok := types.Lookup(lv.ScopeQName, lv.Name)
-		if !ok {
-			continue
-		}
-		if idx := strings.LastIndex(lv.ScopeQName, "::"); idx > 0 {
-			classScope := lv.ScopeQName[:idx]
-			types.Set(classScope, lv.Name, info)
-			types.SetField(classScope, lv.Name, info)
+		if info, ok := types.Lookup(lv.ScopeQName, lv.Name); ok {
+			recordPromotedField(lv.ScopeQName, lv.Name, info)
 		}
 	}
-	return types.ToFlatMap(), nil
+	flushPromotedFields()
+
+	// Second pass (bounded): propagate promoted @field aliases (e.g. c = @client)
+	// and return types from instance/local/Class.new chained calls (e.g. s = @client.open_session).
+	for pass := 0; pass < 2; pass++ {
+		progressed := false
+		flat := types.ToFlatMap()
+		for key, entry := range promotedFields {
+			if len(fieldSeenTypes[key]) > 1 {
+				flat[key] = entry.info
+			}
+		}
+		for _, lv := range file.LocalVars {
+			if lv.ScopeQName == "" || lv.Name == "" {
+				continue
+			}
+			if _, exists := types.Lookup(lv.ScopeQName, lv.Name); exists {
+				continue
+			}
+			enclosingClass := findRubyEnclosingClass(lv.ScopeQName, localClasses, rc)
+			if lv.InitAlias != "" {
+				aliased, ok := types.Lookup(lv.ScopeQName, lv.InitAlias)
+				if !ok && strings.HasPrefix(lv.InitAlias, "@") && !strings.HasPrefix(lv.InitAlias, "@@") && enclosingClass.QName != "" {
+					aliased, ok = types.Lookup(enclosingClass.QName, lv.InitAlias)
+					if !ok {
+						aliased, ok = types.LookupField(enclosingClass.QName, lv.InitAlias)
+					}
+				}
+				if ok && aliased.Name != "" {
+					aliased.Origin = resolver.OriginAssignment
+					if aliased.Confidence > 0.82 {
+						aliased.Confidence = 0.82
+					}
+					aliased.Line = lv.Line
+					types.Set(lv.ScopeQName, lv.Name, aliased)
+					recordPromotedField(lv.ScopeQName, lv.Name, aliased)
+					progressed = true
+					continue
+				}
+			}
+			if lv.InitCallee != "" && lv.InitReceiver != "" && lv.InitReceiver != "self" && lv.InitReceiver != "self.class" && !isRubyConstantPath(lv.InitReceiver) {
+				call := parser.ParsedCall{
+					CallerQName:  lv.ScopeQName,
+					CalleeName:   lv.InitCallee,
+					ReceiverName: lv.InitReceiver,
+					Line:         lv.Line,
+				}
+				if targetFn, _ := resolveRubyInstanceCall(rc, file, localClasses, enclosingClass, scope, lv.InitReceiver, call, imports, flat); !targetFn.UID.IsZero() && targetFn.ReturnType != "" {
+					info := resolver.TypeInfo{
+						Name:       targetFn.ReturnType,
+						Origin:     resolver.OriginReturnType,
+						Confidence: resolver.TierTypeNarrowed.Confidence(),
+						Line:       lv.Line,
+					}
+					types.Set(lv.ScopeQName, lv.Name, info)
+					recordPromotedField(lv.ScopeQName, lv.Name, info)
+					progressed = true
+				}
+			}
+		}
+		if !progressed {
+			break
+		}
+		flushPromotedFields()
+	}
+
+	out := types.ToFlatMap()
+	for key, entry := range promotedFields {
+		if len(fieldSeenTypes[key]) > 1 {
+			out[key] = entry.info
+		}
+	}
+	return out, nil
 }
 
 // ResolveCalls resolves local, namespace-qualified, self, and super calls.

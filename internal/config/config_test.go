@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -234,5 +235,72 @@ func TestLoadFromFileRejectsInvalidOverride(t *testing.T) {
 				t.Fatalf("GGCTX_WORKERS=%q: got %v, want invalid workers error", value, err)
 			}
 		})
+	}
+}
+
+func TestMalformedConfigErrorsNameFieldAndLine(t *testing.T) {
+	tests := []struct {
+		name string
+		rc   string
+		line int // 0 when the error is not tied to a line
+		want []string
+	}{
+		{"unknown key", "{\n  \"token_budegt\": 5000\n}", 2,
+			[]string{`unknown config key "token_budegt"`, `did you mean "token_budget"?`}},
+		{"unknown key after blank lines", "\n\n{\n  \"workers\": 2,\n  \"worker\": 2\n}", 5,
+			[]string{`unknown config key "worker"`, `did you mean "workers"?`}},
+		{"unrelated key", "{\"colour\": 1}", 1,
+			[]string{`unknown config key "colour"`, "valid keys: workers, token_budget,", "languages"}},
+		{"wrong type", "{\n  \"workers\": 2,\n  \"token_budget\": \"big\"\n}", 3,
+			[]string{`field "token_budget"`}},
+		{"wrong element type", "{\n  \"languages\": [\"go\", 1]\n}", 2,
+			[]string{`field "languages"`}},
+		{"wrong type, other case", "{\n  \"Sync_Writes\": 1\n}", 2,
+			[]string{`field "sync_writes"`}},
+		{"syntax", "{\n  \"workers\": 2,\n  \"token_budget\" 5000\n}", 3, nil},
+		{"truncated", "{\n  \"workers\": 2,\n", 2, nil},
+		{"trailing value", "{\"workers\": 2}\n{}", 2, []string{"trailing JSON value"}},
+		{"trailing garbage", "{\"workers\": 2}\n\noops", 3, []string{"trailing content"}},
+		{"key=value unknown key", "\n\nmax_search_result = 5", 3,
+			[]string{`unknown config key "max_search_result"`, `did you mean "max_search_results"?`}},
+		{"negative workers", "{\"workers\": -1}", 0, []string{"workers must be >= 1, got -1"}},
+		{"NUL in data_dir", "{\"data_dir\": \"a\\u0000b\"}", 0, []string{"data_dir"}},
+		{"NUL in ignore_file", "{\"ignore_file\": \"a\\u0000b\"}", 0, []string{"ignore_file"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), DefaultRCFileName)
+			if err := os.WriteFile(path, []byte(tc.rc), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadFromFile(path)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("got %v, want ErrInvalidConfig", err)
+			}
+			want := tc.want
+			if tc.line > 0 {
+				want = append(want, fmt.Sprintf("%s:%d", path, tc.line))
+			}
+			for _, w := range want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadJSONKeysIgnoreCase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultRCFileName)
+	rc := `{"Workers": 3, "TOKEN_BUDGET": 500, "Languages": ["Go"], "debounce_ms": null}`
+	if err := os.WriteFile(path, []byte(rc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Workers != 3 || cfg.TokenBudget != 500 || !slices.Equal(cfg.Languages, []string{"go"}) || cfg.DebounceMs != DefaultDebounceMs {
+		t.Fatalf("unexpected config: %+v", cfg)
 	}
 }

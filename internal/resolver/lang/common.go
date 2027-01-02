@@ -654,7 +654,7 @@ func ResolveCallableAlias(
 		return graph.Node{}, false
 	}
 	info, ok := resolver.LookupFlat(types, callerQName, calleeName)
-	if !ok || info.CallableQName == "" {
+	if !ok || info.AmbiguousCallable || info.CallableQName == "" {
 		return graph.Node{}, false
 	}
 	if rc != nil && rc.View != nil {
@@ -663,6 +663,39 @@ func ResolveCallableAlias(
 		}
 	}
 	return graph.Node{}, false
+}
+
+// ResolveAmbiguousCallableCandidates returns candidate function UIDs when a local
+// variable was conditionally bound to multiple distinct callable targets.
+func ResolveAmbiguousCallableCandidates(
+	rc *resolver.ResolutionContext,
+	callerQName, calleeName string,
+	types map[string]resolver.TypeInfo,
+) ([]graph.UID, bool) {
+	if calleeName == "" {
+		return nil, false
+	}
+	info, ok := resolver.LookupFlat(types, callerQName, calleeName)
+	if !ok || !info.AmbiguousCallable {
+		return nil, false
+	}
+	if rc == nil || rc.View == nil {
+		return nil, true
+	}
+	var cands []graph.UID
+	seen := make(map[graph.UID]struct{})
+	for _, qn := range strings.Split(info.CallableCandidates, "\n") {
+		if qn == "" {
+			continue
+		}
+		if n, unique, _ := FilterUniqueFunctionMatches(rc.View.GetByQName(qn), false, nil); unique && !n.UID.IsZero() {
+			if _, dup := seen[n.UID]; !dup {
+				seen[n.UID] = struct{}{}
+				cands = append(cands, n.UID)
+			}
+		}
+	}
+	return cands, true
 }
 
 // InferUnannotatedReturnType infers a unanimous return type from an unannotated function's

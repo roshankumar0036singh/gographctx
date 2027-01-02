@@ -50,14 +50,16 @@ func (o TypeOrigin) String() string {
 // TypeInfo captures an inferred type binding for a local variable, parameter,
 // callable alias, or expression within a parsed file.
 type TypeInfo struct {
-	Name          string     `json:"name"`
-	QName         string     `json:"qualified_name,omitempty"`
-	CallableQName string     `json:"callable_qname,omitempty"`
-	ElementType   string     `json:"element_type,omitempty"`
-	Package       string     `json:"package,omitempty"`
-	Origin        TypeOrigin `json:"origin"`
-	Confidence    float32    `json:"confidence"`
-	Line          uint32     `json:"line,omitempty"`
+	Name               string     `json:"name"`
+	QName              string     `json:"qualified_name,omitempty"`
+	CallableQName      string     `json:"callable_qname,omitempty"`
+	AmbiguousCallable  bool       `json:"ambiguous_callable,omitempty"`
+	CallableCandidates string     `json:"callable_candidates,omitempty"`
+	ElementType        string     `json:"element_type,omitempty"`
+	Package            string     `json:"package,omitempty"`
+	Origin             TypeOrigin `json:"origin"`
+	Confidence         float32    `json:"confidence"`
+	Line               uint32     `json:"line,omitempty"`
 }
 
 // ResolvedImport represents an import edge resolved against workspace modules/files.

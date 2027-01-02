@@ -2,6 +2,7 @@ package watcher
 
 import (
 	"cmp"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -10,7 +11,7 @@ import (
 )
 
 // DepTracker maintains a thread-safe reverse file dependency index derived from
-// graph edges (IMPORTS, CALLS, LIKELY_CALLS, INHERITS, IMPLEMENTS, DECORATED_BY).
+// graph edges (IMPORTS, CALLS, LIKELY_CALLS, INHERITS, IMPLEMENTS, DECORATED_BY, REFERENCES).
 type DepTracker struct {
 	mu           sync.RWMutex
 	depsByTarget map[string]map[string]struct{} // targetFile -> set(dependentFile)
@@ -42,21 +43,31 @@ func (dt *DepTracker) RefreshFromView(view *graph.ReadView) {
 		}
 		srcNode, okSrc := view.GetNode(e.Source)
 		tgtNode, okTgt := view.GetNode(e.Target)
-		if !okSrc || !okTgt || srcNode.File == "" || tgtNode.File == "" || srcNode.File == tgtNode.File {
+		if !okSrc || !okTgt {
 			continue
 		}
-		dt.addPairLocked(tgtNode.File, srcNode.File)
+		srcFile := normalizeDepFile(srcNode.File)
+		tgtFile := normalizeDepFile(tgtNode.File)
+		if srcFile == "" || tgtFile == "" || srcFile == tgtFile {
+			continue
+		}
+		dt.addPairLocked(tgtFile, srcFile)
 	}
 }
 
 // UpdateFileOutgoing replaces all tracked outgoing dependencies originating from
 // depFile using current edges in view.
 func (dt *DepTracker) UpdateFileOutgoing(depFile string, view *graph.ReadView) {
+	depFile = normalizeDepFile(depFile)
+	if depFile == "" {
+		return
+	}
+
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
 
 	dt.clearDepOutgoingLocked(depFile)
-	if view == nil || depFile == "" {
+	if view == nil {
 		return
 	}
 
@@ -66,16 +77,25 @@ func (dt *DepTracker) UpdateFileOutgoing(depFile string, view *graph.ReadView) {
 				continue
 			}
 			tgtNode, ok := view.GetNode(e.Target)
-			if !ok || tgtNode.File == "" || tgtNode.File == depFile {
+			if !ok {
 				continue
 			}
-			dt.addPairLocked(tgtNode.File, depFile)
+			tgtFile := normalizeDepFile(tgtNode.File)
+			if tgtFile == "" || tgtFile == depFile {
+				continue
+			}
+			dt.addPairLocked(tgtFile, depFile)
 		}
 	}
 }
 
 // RemoveFile removes all dependency entries associated with file (both as source and target).
 func (dt *DepTracker) RemoveFile(file string) {
+	file = normalizeDepFile(file)
+	if file == "" {
+		return
+	}
+
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
 
@@ -94,20 +114,61 @@ func (dt *DepTracker) RemoveFile(file string) {
 }
 
 // Dependents returns a deterministically sorted slice of repository-relative file
-// paths that depend on symbols or imports in targetFile.
+// paths that directly depend on symbols or imports in targetFile (1 hop).
 func (dt *DepTracker) Dependents(targetFile string) []string {
+	return dt.DependentsWithinHops(targetFile, 1)
+}
+
+// DependentsWithinHops returns a deterministically sorted slice of
+// repository-relative file paths that depend on targetFile within maxHops
+// reverse-dependency edges (1 = direct dependents only, 2 = up to 2 hops).
+// Cycles are handled safely and targetFile itself is never included.
+func (dt *DepTracker) DependentsWithinHops(targetFile string, maxHops int) []string {
+	targetFile = normalizeDepFile(targetFile)
+	if targetFile == "" || maxHops <= 0 {
+		return nil
+	}
+
 	dt.mu.RLock()
 	defer dt.mu.RUnlock()
 
-	deps := dt.depsByTarget[targetFile]
-	if len(deps) == 0 {
+	if len(dt.depsByTarget[targetFile]) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(deps))
-	for dep := range deps {
-		if dep != "" && dep != targetFile {
-			out = append(out, dep)
+
+	type queueItem struct {
+		file  string
+		depth int
+	}
+	visited := map[string]struct{}{
+		targetFile: {},
+	}
+	queue := []queueItem{{file: targetFile, depth: 0}}
+	var out []string
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur.depth >= maxHops {
+			continue
 		}
+		for dep := range dt.depsByTarget[cur.file] {
+			if dep == "" {
+				continue
+			}
+			if _, seen := visited[dep]; seen {
+				continue
+			}
+			visited[dep] = struct{}{}
+			out = append(out, dep)
+			if cur.depth+1 < maxHops {
+				queue = append(queue, queueItem{file: dep, depth: cur.depth + 1})
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		return nil
 	}
 	slices.SortFunc(out, cmp.Compare[string])
 	return out
@@ -119,6 +180,7 @@ func (dt *DepTracker) CallSiteDependents(view *graph.ReadView, excludeFile strin
 	if view == nil || len(symbolNames) == 0 {
 		return nil
 	}
+	excludeFile = normalizeDepFile(excludeFile)
 	wanted := make(map[string]struct{}, len(symbolNames))
 	for _, s := range symbolNames {
 		if s != "" {
@@ -131,11 +193,12 @@ func (dt *DepTracker) CallSiteDependents(view *graph.ReadView, excludeFile strin
 
 	seenFiles := make(map[string]struct{})
 	for _, cs := range view.GetCallSites() {
-		if cs.File == "" || cs.File == excludeFile {
+		csFile := normalizeDepFile(cs.File)
+		if csFile == "" || csFile == excludeFile {
 			continue
 		}
 		if callSiteMatchesAnySymbol(cs, wanted) {
-			seenFiles[cs.File] = struct{}{}
+			seenFiles[csFile] = struct{}{}
 		}
 	}
 
@@ -151,25 +214,41 @@ func (dt *DepTracker) CallSiteDependents(view *graph.ReadView, excludeFile strin
 }
 
 func callSiteMatchesAnySymbol(cs graph.CallSite, wanted map[string]struct{}) bool {
-	if _, ok := wanted[cs.CalleeExpr]; ok {
+	return exprMatchesAnySymbol(cs.CalleeExpr, wanted) ||
+		exprMatchesAnySymbol(cs.LookupKey, wanted)
+}
+
+func exprMatchesAnySymbol(expr string, wanted map[string]struct{}) bool {
+	if expr == "" {
+		return false
+	}
+	if _, ok := wanted[expr]; ok {
 		return true
 	}
-	if idx := strings.LastIndexByte(cs.CalleeExpr, '.'); idx >= 0 {
-		if _, ok := wanted[cs.CalleeExpr[idx+1:]]; ok {
+	if idx := strings.LastIndexByte(expr, '.'); idx >= 0 {
+		if _, ok := wanted[expr[idx+1:]]; ok {
 			return true
 		}
 	}
-	if idx := strings.LastIndex(cs.CalleeExpr, "::"); idx >= 0 {
-		if _, ok := wanted[cs.CalleeExpr[idx+2:]]; ok {
-			return true
-		}
-	}
-	if idx := strings.LastIndex(cs.LookupKey, "::"); idx >= 0 {
-		if _, ok := wanted[cs.LookupKey[idx+2:]]; ok {
+	if idx := strings.LastIndex(expr, "::"); idx >= 0 {
+		if _, ok := wanted[expr[idx+2:]]; ok {
 			return true
 		}
 	}
 	return false
+}
+
+func normalizeDepFile(file string) string {
+	trimmed := strings.TrimSpace(file)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "." || cleaned == "" {
+		return ""
+	}
+	return cleaned
 }
 
 func (dt *DepTracker) addPairLocked(targetFile, depFile string) {

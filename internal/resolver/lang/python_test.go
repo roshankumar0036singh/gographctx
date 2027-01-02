@@ -900,3 +900,342 @@ func TestPythonAllImports(t *testing.T) {
 		})
 	}
 }
+
+func TestPythonConditionalBindingsAndExternalReceiverGuards(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("treesitter.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{
+			Path: "cookies.py",
+			Source: []byte(`import copy
+
+class RequestsCookieJar:
+    def copy(self) -> "RequestsCookieJar":
+        return RequestsCookieJar()
+
+    def set_cookie(self, cookie):
+        pass
+
+def _copy_cookie_jar(jar):
+    new_jar = copy.copy(jar)
+    for cookie in jar:
+        new_jar.set_cookie(copy.copy(cookie))
+    return new_jar
+`),
+		},
+		{
+			Path: "auth.py",
+			Source: []byte(`def build_digest_header(algo: str):
+    hash_utf8 = None
+    if algo == "MD5":
+        def md5_utf8(x: str) -> str:
+            return x
+        hash_utf8 = md5_utf8
+    elif algo == "SHA-512":
+        def sha512_utf8(x: str) -> str:
+            return x
+        hash_utf8 = sha512_utf8
+
+    def KD(s: str) -> str:
+        return hash_utf8(s)
+
+    return hash_utf8("payload")
+`),
+		},
+		{
+			Path: "adapters.py",
+			Source: []byte(`try:
+    from urllib3.contrib.socks import SOCKSProxyManager
+except ImportError:
+    def SOCKSProxyManager(*args, **kwargs):
+        return None
+
+def proxy_manager_for():
+    return SOCKSProxyManager()
+`),
+		},
+		{
+			Path: "compat.py",
+			Source: []byte(`from urllib.request import proxy_bypass
+`),
+		},
+		{
+			Path: "utils.py",
+			Source: []byte(`import sys
+from .compat import proxy_bypass
+
+if sys.platform == "win32":
+    def proxy_bypass(host: str) -> bool:
+        return False
+
+def should_bypass_proxies(host: str) -> bool:
+    return proxy_bypass(host)
+`),
+		},
+		{
+			Path: "exceptions.py",
+			Source: []byte(`class RequestException(Exception):
+    def __init__(self, msg: str):
+        self.msg = msg
+
+class InvalidURL(RequestException):
+    pass
+`),
+		},
+		{
+			Path: "urls.py",
+			Source: []byte(`from .exceptions import InvalidURL
+
+def validate(url: str):
+    if not url:
+        raise InvalidURL("empty")
+`),
+		},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph(%q): %v", pf.Path, err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewPythonResolver())
+
+	resByFile := make(map[string]*resolver.FileResolution, len(batch.Files))
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatalf("ResolveFile(%q): %v", pf.Path, err)
+			}
+			resByFile[pf.Path] = fr
+		}
+	})
+
+	for _, c := range resByFile["cookies.py"].Resolved {
+		if c.CallerQName == "cookies::_copy_cookie_jar" {
+			t.Fatalf("copy.copy(jar) in _copy_cookie_jar must not hijack RequestsCookieJar.set_cookie: %+v", c)
+		}
+	}
+	for _, c := range resByFile["auth.py"].Resolved {
+		if strings.HasSuffix(c.TargetQName, "sha512_utf8") || strings.HasSuffix(c.TargetQName, "md5_utf8") {
+			t.Fatalf("multi-branch conditional callable hash_utf8 must not resolve to a single branch: %+v", c)
+		}
+	}
+	ambAuth := 0
+	for _, u := range resByFile["auth.py"].Unresolved {
+		if u.CalleeExpr == "hash_utf8" && u.Status == graph.CallStatusAmbiguous && len(u.Candidates) == 2 {
+			ambAuth++
+		}
+	}
+	if ambAuth != 2 {
+		t.Fatalf("expected 2 ambiguous hash_utf8 call sites with 2 candidates each, got %d (unresolved=%+v)", ambAuth, resByFile["auth.py"].Unresolved)
+	}
+	if len(resByFile["adapters.py"].Resolved) != 0 {
+		t.Fatalf("except ImportError fallback SOCKSProxyManager must not resolve over try import: %+v", resByFile["adapters.py"].Resolved)
+	}
+	if len(resByFile["utils.py"].Resolved) != 0 {
+		t.Fatalf("conditional platform proxy_bypass competing with import must not emit CALLS: %+v", resByFile["utils.py"].Resolved)
+	}
+	var gotInvalidURL bool
+	for _, c := range resByFile["urls.py"].Resolved {
+		if c.TargetQName == "exceptions::RequestException::__init__" {
+			t.Fatalf("InvalidURL() subclass without own __init__ must not collapse onto RequestException::__init__: %+v", c)
+		}
+		if c.TargetQName == "exceptions::InvalidURL" && c.Tier == resolver.TierQualifiedImport {
+			gotInvalidURL = true
+		}
+	}
+	if !gotInvalidURL {
+		t.Fatalf("expected InvalidURL() to resolve to subclass node exceptions::InvalidURL; resolved=%+v", resByFile["urls.py"].Resolved)
+	}
+}
+
+func TestPythonDynamicReceiverAndFrameworkCallGuards(t *testing.T) {
+	mgr, err := treesitter.NewManager()
+	if err != nil {
+		t.Fatalf("treesitter.NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	reg := parser.NewRegistry()
+	if _, err := parserlang.RegisterPython(reg, mgr); err != nil {
+		t.Fatalf("RegisterPython: %v", err)
+	}
+	coord, err := parser.NewCoordinator(reg, parser.CoordinatorConfig{DeterministicSort: true})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+	batch, err := coord.ParseFiles(context.Background(), []parser.FileInput{
+		{
+			Path: "models.py",
+			Source: []byte(`class Body:
+    def read(self):
+        return ""
+
+class Request:
+    def __init__(self):
+        self.body = Body()
+
+class Adapter:
+    def send(self):
+        pass
+
+class Session:
+    def get_adapter(self) -> Adapter:
+        return Adapter()
+
+class Base:
+    def commit(self):
+        pass
+
+class Child(Base):
+    pass
+
+class Other:
+    def read(self):
+        pass
+
+class EmptyRequest:
+    def __init__(self):
+        self.body = None
+`),
+		},
+		{
+			Path: "caller.py",
+			Source: []byte(`from models import Child, EmptyRequest, Request, Session
+
+def run():
+    prep = Request()
+    prep.body.read()
+    session = Session()
+    session.get_adapter().send()
+    child = Child()
+    child.commit()
+    empty = EmptyRequest()
+    empty.body.read()
+    unknown = object()
+    unknown.read()
+`),
+		},
+		{
+			Path: "deps.py",
+			Source: []byte(`def get_db():
+    return None
+`),
+		},
+		{
+			Path: "fake_fastapi.py",
+			Source: []byte(`from mylib import Depends
+from deps import get_db
+
+def route(db=Depends(get_db)):
+    return db
+`),
+		},
+		{
+			Path: "views.py",
+			Source: []byte(`def home():
+    return "home"
+`),
+		},
+		{
+			Path: "urls.py",
+			Source: []byte(`from django.urls import path
+from views import home
+
+urlpatterns = [path("/", home)]
+`),
+		},
+	})
+	if err != nil || len(batch.Errors) > 0 {
+		t.Fatalf("ParseFiles failed: err=%v errs=%v", err, batch.Errors)
+	}
+
+	g := graph.New()
+	for _, pf := range batch.Files {
+		if err := resolverlang.AddParsedFileToGraph(g, pf); err != nil {
+			t.Fatalf("AddParsedFileToGraph(%q): %v", pf.Path, err)
+		}
+	}
+	rr := resolver.NewRegistry()
+	rr.MustRegister(resolverlang.NewPythonResolver())
+
+	resByFile := make(map[string]*resolver.FileResolution, len(batch.Files))
+	g.View(func(v *graph.ReadView) {
+		rc := &resolver.ResolutionContext{View: v, NameIndex: batch.NameIndex}
+		rc.IndexFiles(batch.Files)
+		for _, pf := range batch.Files {
+			fr, err := rr.ResolveFile(context.Background(), pf, rc)
+			if err != nil {
+				t.Fatalf("ResolveFile(%q): %v", pf.Path, err)
+			}
+			resByFile[pf.Path] = fr
+		}
+	})
+
+	caller := resByFile["caller.py"]
+	if caller == nil {
+		t.Fatal("missing caller.py resolution")
+	}
+	want := map[uint32]struct {
+		target string
+		tier   graph.ResolutionTier
+	}{
+		5: {"models::Body::read", resolver.TierReceiverType},
+		7: {"models::Adapter::send", resolver.TierReceiverType},
+		9: {"models::Base::commit", resolver.TierReceiverType},
+	}
+	for _, call := range caller.Resolved {
+		if expected, ok := want[call.Line]; ok {
+			if call.TargetQName != expected.target || call.Tier != expected.tier || call.EdgeKind != graph.EdgeCalls {
+				t.Errorf("line %d: got %+v, want %s at %s/CALLS", call.Line, call, expected.target, expected.tier)
+			}
+			delete(want, call.Line)
+		}
+		if call.Line == 11 || call.Line == 13 {
+			t.Errorf("look-alike receiver at line %d must not resolve: %+v", call.Line, call)
+		}
+	}
+	if len(want) > 0 {
+		t.Errorf("missing chained/inherited calls: %+v; resolved=%+v unresolved=%+v", want, caller.Resolved, caller.Unresolved)
+	}
+
+	for _, file := range []string{"fake_fastapi.py", "urls.py"} {
+		fr := resByFile[file]
+		if fr == nil {
+			t.Fatalf("missing %s resolution", file)
+		}
+		for _, call := range fr.Resolved {
+			if call.TargetQName == "deps::get_db" || call.TargetQName == "views::home" {
+				if call.EdgeKind != graph.EdgeLikelyCalls || call.Tier != resolver.TierTypeNarrowed {
+					t.Errorf("%s must not promote framework callback references to CALLS: %+v", file, call)
+				}
+			}
+		}
+	}
+	for _, call := range resByFile["fake_fastapi.py"].Resolved {
+		if call.TargetQName == "deps::get_db" {
+			t.Errorf("non-FastAPI Depends look-alike must not infer get_db: %+v", call)
+		}
+	}
+}

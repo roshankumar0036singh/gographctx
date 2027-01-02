@@ -317,7 +317,9 @@ func skipWireField(data []byte, wireType int) (int, error) {
 }
 
 // ParseSCIPSymbolShortName extracts the short symbol name from a SCIP symbol string.
-// E.g. "scip-python pypi app 1.0 `app.helpers`/clean_input()." -> "clean_input".
+// E.g. "scip-python pypi app 1.0 `app.helpers`/clean_input()." -> "clean_input",
+// "scip-ruby gem sinatra 4.0 Sinatra/Base#run!()." -> "run!",
+// "scip-dotnet nuget CsvHelper 33.0 CsvHelper/CsvReader#GetRecord(+1)." -> "GetRecord".
 func ParseSCIPSymbolShortName(sym string) string {
 	trimmed := strings.TrimSpace(sym)
 	if trimmed == "" || strings.HasPrefix(trimmed, "local ") {
@@ -327,10 +329,16 @@ func ParseSCIPSymbolShortName(sym string) string {
 	if sp := strings.LastIndexByte(trimmed, ' '); sp >= 0 && sp+1 < len(trimmed) {
 		trimmed = trimmed[sp+1:]
 	}
-	// Trim trailing method/type punctuation while keeping the innermost symbol token.
+	trimmed = strings.TrimSuffix(trimmed, ".")
+	// Strip SCIP method suffix "()" or disambiguated overload "(+1)" / "(-1)".
+	if strings.HasSuffix(trimmed, ")") {
+		if open := strings.LastIndexByte(trimmed, '('); open > 0 {
+			trimmed = trimmed[:open]
+		}
+	}
 	for len(trimmed) > 0 {
 		last := trimmed[len(trimmed)-1]
-		if last == '.' || last == ')' || last == '(' || last == '!' || last == '#' || last == '/' || last == '`' {
+		if last == '.' || last == '#' || last == '/' || last == '`' {
 			trimmed = trimmed[:len(trimmed)-1]
 			continue
 		}
@@ -342,6 +350,17 @@ func ParseSCIPSymbolShortName(sym string) string {
 		}
 	}
 	return strings.Trim(trimmed, "`")
+}
+
+func isSCIPMethodSymbol(sym string) bool {
+	if strings.HasSuffix(sym, "().") {
+		return true
+	}
+	if strings.HasSuffix(sym, ").") {
+		open := strings.LastIndexByte(sym, '(')
+		return open > 0 && open < len(sym)-2
+	}
+	return false
 }
 
 // ExtractCallEdgesFromSCIP converts in-repo SCIP definitions + call references into
@@ -365,7 +384,7 @@ func ExtractCallEdgesFromSCIP(idx SCIPIndex) []CallEdgeTruth {
 			if occ.SymbolRoles&SCIPRoleDefinition == 0 || occ.Symbol == "" {
 				continue
 			}
-			isFunc := strings.HasSuffix(occ.Symbol, "().")
+			isFunc := isSCIPMethodSymbol(occ.Symbol)
 			short := ParseSCIPSymbolShortName(occ.Symbol)
 			if short == "" {
 				continue

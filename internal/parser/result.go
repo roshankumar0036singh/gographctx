@@ -53,6 +53,7 @@ type ParsedLocalVar struct {
 	InitReceiver     string `json:"init_receiver,omitempty"`
 	InitAlias        string `json:"init_alias,omitempty"`
 	DestructuredProp string `json:"destructured_prop,omitempty"`
+	PartialTarget    string `json:"partial_target,omitempty"` // Callable wrapped by functools.partial.
 	IsConstructor    bool   `json:"is_constructor,omitempty"`
 	UnwrapElement    bool   `json:"unwrap_element,omitempty"`
 	ResultIndex      uint8  `json:"result_index,omitempty"`
