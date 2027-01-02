@@ -38,6 +38,8 @@ type ParsedReference struct {
 	RefKind        string `json:"ref_kind"`
 	Line           uint32 `json:"line"`
 	Col            uint32 `json:"col,omitempty"`
+	// IsHandler marks a function value registered as a framework callback.
+	IsHandler bool `json:"is_handler,omitempty"`
 }
 
 // ParsedLocalVar records an in-function variable/attribute binding extracted

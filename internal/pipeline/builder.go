@@ -427,6 +427,11 @@ func BuildResolvedFragment(pf *parser.ParsedFile, fr *resolver.FileResolution, v
 			continue
 		}
 		addSiteEdge(rr.SourceUID, rr.TargetUID, graph.EdgeReferences, rr.Tier, rr.Method, rr.Line, rr.Column, rr.RefKind)
+		// A registered callback is also invoked by the framework. That is inferred
+		// rather than a syntactic call, so it stays LIKELY_CALLS.
+		if rr.IsHandler && rr.SourceUID != rr.TargetUID {
+			addSiteEdge(rr.SourceUID, rr.TargetUID, graph.EdgeLikelyCalls, graph.TierTypeNarrowed, "registered handler: "+rr.TargetQName, rr.Line, rr.Column, "")
+		}
 	}
 
 	for _, e := range siteEdgeMap {
