@@ -213,12 +213,23 @@ func runIndex(ctx context.Context, args []string, out io.Writer, errOut io.Write
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	registerCommonFlags(fs, &cf, "text")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true})); err != nil {
+	progressMode := fs.String("progress", "", "stream stage events to stderr: json (NDJSON)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "progress": true})); err != nil {
 		return 2
 	}
 	normFmt, err := validateFormat(cf.format)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, err)
+		return 2
+	}
+	opts := pipeline.IndexOptions{Force: cf.force}
+	switch *progressMode {
+	case "":
+	case "json":
+		enc := json.NewEncoder(errOut) // one event per line
+		opts.Progress = func(ev pipeline.ProgressEvent) { _ = enc.Encode(ev) }
+	default:
+		_, _ = fmt.Fprintf(errOut, "invalid --progress %q: must be json\n", *progressMode)
 		return 2
 	}
 
@@ -237,7 +248,7 @@ func runIndex(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		return 1
 	}
 
-	res, err := pipeline.IndexRepository(ctx, absRoot, cfg, pipeline.IndexOptions{Force: cf.force})
+	res, err := pipeline.IndexRepository(ctx, absRoot, cfg, opts)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "index failed: %v\n", err)
 		return 1
@@ -1024,6 +1035,7 @@ Common Flags:
   --force                      Force full re-index
   --workers <n>                Worker concurrency override
   --format <json|text>         Output format
+  --progress json              (index) Stream NDJSON stage events to stderr
   --verbose                    Verbose logging to stderr
   -q, --quiet                  Suppress non-error output
 `)

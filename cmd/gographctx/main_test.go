@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/roshankumar0036singh/gographctx/internal/mcp"
+	"github.com/roshankumar0036singh/gographctx/internal/pipeline"
 	"github.com/roshankumar0036singh/gographctx/internal/storage"
 )
 
@@ -979,5 +981,80 @@ func Start(w pkg.Worker) { w.Run() }
 	strict := query(`{"symbol":"pkg::Worker::Run","include_likely":false}`)
 	if len(strict) != 1 || strict["cmd/app::Start"].Symbol.UID != direct.Symbol.UID {
 		t.Fatalf("strict query should retain only the concrete caller: %+v", strict)
+	}
+}
+
+func TestIndexProgressJSON(t *testing.T) {
+	repo := t.TempDir()
+	write := func(name, src string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(src), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write("a.go", "package main\n\nfunc a() { b() }\n")
+	write("b.go", "package main\n\nfunc b() {}\n")
+	write("c.go", "package main\n\nfunc c() {}\n")
+	write("d.go", "package main\n\nfunc d() {}\n")
+	write("e.go", "package main\n\nfunc e() {}\n")
+
+	type summary struct {
+		Stats     map[string]int     `json:"stats"`
+		TimingsMs map[string]float64 `json:"timings_ms"`
+	}
+	index := func(extra ...string) (summary, []string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		args := append([]string{"index", repo, "--format", "json", "--progress", "json"}, extra...)
+		if code := run(context.Background(), args, nil, &out, &errOut); code != 0 {
+			t.Fatalf("index failed (%d): %s", code, errOut.String())
+		}
+		var s summary
+		if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+			t.Fatalf("stdout is not a single JSON summary: %v\n%s", err, out.String())
+		}
+		var events []string
+		for _, line := range strings.Split(strings.TrimSpace(errOut.String()), "\n") {
+			var ev pipeline.ProgressEvent
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				t.Fatalf("stderr line is not JSON: %q: %v", line, err)
+			}
+			events = append(events, fmt.Sprintf("%s %s %d", ev.Stage, ev.Status, ev.Files))
+			if ev.Status == "done" && ev.DurationMs != s.TimingsMs[ev.Stage] {
+				t.Errorf("%s duration %v differs from summary %v", ev.Stage, ev.DurationMs, s.TimingsMs[ev.Stage])
+			}
+		}
+		return s, events
+	}
+	check := func(got []string, parsed int) {
+		t.Helper()
+		want := []string{"discover start 0", "discover done 5"}
+		if parsed > 0 {
+			for _, stage := range []string{"parse", "resolve"} {
+				want = append(want, fmt.Sprintf("%s start %d", stage, parsed), fmt.Sprintf("%s done %d", stage, parsed))
+			}
+			want = append(want, "persist start 5", "persist done 5")
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("events = %q, want %q", got, want)
+		}
+	}
+
+	full, events := index()
+	check(events, 5)
+	if full.Stats["indexed_files"] != 5 {
+		t.Fatalf("indexed_files = %d, want 5", full.Stats["indexed_files"])
+	}
+
+	_, events = index() // unchanged repository: fast path
+	check(events, 0)
+
+	write("c.go", "package main\n\nfunc c() { b() }\n")
+	_, events = index() // one changed file: incremental path
+	check(events, 1)
+
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"index", repo, "--progress", "xml"}, nil, &out, &errOut); code != 2 {
+		t.Fatalf("invalid --progress: code = %d, want 2", code)
 	}
 }

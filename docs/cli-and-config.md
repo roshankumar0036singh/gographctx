@@ -120,9 +120,27 @@ gographctx stats ./other-checkout
 | `--workers <n>` | Override worker concurrency |
 | `--format <json\|text>` | Output format (`json` or `text`) |
 | `--verbose` | Emit detailed stage timings and diagnostics to `stderr` |
+| `--progress json` | (`index` only) Stream one JSON object per stage event to `stderr` |
 | `--no-mcp` | (`watch` only) Run file watcher updates without attaching MCP stdio |
 
 > Flags can appear either before or after positional arguments (e.g., `gographctx index ./repo --force`).
+
+### Progress Events
+
+`gographctx index --progress json` writes NDJSON to `stderr`; `stdout` is
+unchanged, so it combines with `--format json`.
+
+```json
+{"stage":"parse","status":"start","files":83,"duration_ms":0}
+{"stage":"parse","status":"done","files":83,"duration_ms":21.4}
+```
+
+Stages are `discover`, `parse`, `resolve` and `persist`, in that order, each
+with a `start` and a `done` event. `files` is the number of files the stage is
+handling (`0` when discovery starts). `duration_ms` matches the same stage in the
+final summary's `timings_ms`; build and finalize time appear only there. When
+nothing has changed since the last index, only `discover` is reported. Warnings
+and errors on `stderr` remain plain text, so skip lines that are not JSON.
 
 ---
 

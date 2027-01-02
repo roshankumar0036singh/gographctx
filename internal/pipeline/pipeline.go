@@ -32,6 +32,33 @@ const manifestFileName = "manifest.json"
 type IndexOptions struct {
 	Force    bool   // Force full re-index even when mtime+size match previous manifest
 	StoreDir string // Override storage directory (defaults to <repo>/<cfg.DataDir>)
+	// Progress, if set, receives stage start/done events. It is called
+	// synchronously from the goroutine running IndexRepository.
+	Progress ProgressFunc
+}
+
+// ProgressEvent reports the start or end of one indexing stage
+// ("discover", "parse", "resolve" or "persist").
+type ProgressEvent struct {
+	Stage      string  `json:"stage"`
+	Status     string  `json:"status"` // "start" or "done"
+	Files      int     `json:"files"`
+	DurationMs float64 `json:"duration_ms"` // zero on "start"
+}
+
+// ProgressFunc receives progress events. A nil ProgressFunc is ignored.
+type ProgressFunc func(ProgressEvent)
+
+func (p ProgressFunc) start(stage string, files int) {
+	if p != nil {
+		p(ProgressEvent{Stage: stage, Status: "start", Files: files})
+	}
+}
+
+func (p ProgressFunc) done(stage string, files int, d time.Duration) {
+	if p != nil {
+		p(ProgressEvent{Stage: stage, Status: "done", Files: files, DurationMs: float64(d.Microseconds()) / 1000.0})
+	}
 }
 
 // StageTimings captures wall-clock duration for each pipeline stage.
@@ -222,11 +249,13 @@ func IndexRepository(ctx context.Context, repoPath string, cfg config.Config, op
 
 	// Stage 1: File Discovery
 	discStart := time.Now()
+	opts.Progress.start("discover", 0)
 	disc, err := DiscoverFiles(ctx, absRoot, cfg, preg)
 	if err != nil {
 		return nil, err
 	}
 	timings := StageTimings{Discover: time.Since(discStart)}
+	opts.Progress.done("discover", len(disc.Files), timings.Discover)
 
 	res := &IndexResult{
 		RepoRoot:     absRoot,
@@ -312,7 +341,7 @@ func IndexRepository(ctx context.Context, repoPath string, cfg config.Config, op
 	// changed or deleted files are re-parsed and re-resolved cleanly along with toIndex.
 	smartIncremental := hasPrev && len(unchanged) > 0 && len(toIndex)+len(deletedPaths) < len(disc.Files)/2
 	if smartIncremental {
-		g, fileErrs, err := indexIncrementalDelta(ctx, absRoot, cfg, preg, rreg, prevGraph, toIndex, unchanged, deletedPaths, &timings)
+		g, fileErrs, err := indexIncrementalDelta(ctx, absRoot, cfg, preg, rreg, prevGraph, toIndex, unchanged, deletedPaths, &timings, opts.Progress)
 		if err != nil {
 			return nil, err
 		}
@@ -323,7 +352,7 @@ func IndexRepository(ctx context.Context, repoPath string, cfg config.Config, op
 		// Full repository parse -> skeleton -> resolve -> finalize.
 		toIndex = disc.Files
 		res.Stats.SkippedFiles = 0
-		g, fileErrs, err := indexFullBatch(ctx, absRoot, cfg, preg, rreg, toIndex, &timings)
+		g, fileErrs, err := indexFullBatch(ctx, absRoot, cfg, preg, rreg, toIndex, &timings, opts.Progress)
 		if err != nil {
 			return nil, err
 		}
@@ -334,6 +363,7 @@ func IndexRepository(ctx context.Context, repoPath string, cfg config.Config, op
 
 	// Stage 6: Persist atomic snapshot (.ggctx/index.ggctx) + manifest.json.
 	persistStart := time.Now()
+	opts.Progress.start("persist", len(disc.Files))
 	store, err := storage.OpenStore(storeDir, snapOpts, walOpts)
 	if err != nil {
 		return nil, fmt.Errorf("open store %q: %w", storeDir, err)
@@ -351,6 +381,7 @@ func IndexRepository(ctx context.Context, repoPath string, cfg config.Config, op
 		return nil, fmt.Errorf("save manifest: %w", err)
 	}
 	timings.Persist = time.Since(persistStart)
+	opts.Progress.done("persist", len(disc.Files), timings.Persist)
 
 	populateGraphStats(&res.Stats, res.Graph)
 	timings.Total = time.Since(totalStart)
@@ -366,6 +397,7 @@ func indexFullBatch(
 	rreg *resolver.Registry,
 	files []DiscoveredFile,
 	timings *StageTimings,
+	progress ProgressFunc,
 ) (*graph.Graph, []error, error) {
 	// Parse discovered files in parallel via Coordinator.
 	parseWorkers := cfg.Workers
@@ -377,6 +409,7 @@ func indexFullBatch(
 		parseWorkers = 4
 	}
 	parseStart := time.Now()
+	progress.start("parse", len(files))
 	inputs, readErrs := readDiscoveredFileInputs(ctx, files, parseWorkers)
 	coord, err := parser.NewCoordinator(preg, parser.CoordinatorConfig{
 		Workers:           parseWorkers,
@@ -395,6 +428,7 @@ func indexFullBatch(
 		runtime.GC()
 	}
 	timings.Parse = time.Since(parseStart)
+	progress.done("parse", len(files), timings.Parse)
 
 	var errs []error
 	errs = append(errs, readErrs...)
@@ -412,6 +446,7 @@ func indexFullBatch(
 
 	// Resolve imports, types, calls, and links concurrently under read view.
 	resolveStart := time.Now()
+	progress.start("resolve", len(batch.Files))
 	resolvedMap, resErrs, err := resolveFilesParallel(ctx, rreg, repoRoot, batch.Files, batch.NameIndex, skelGraph, cfg.Workers)
 	skelGraph = nil
 	batch.NameIndex = nil
@@ -434,6 +469,7 @@ func indexFullBatch(
 	}
 	errs = append(errs, resErrs...)
 	timings.Resolve = time.Since(resolveStart)
+	progress.done("resolve", len(batch.Files), timings.Resolve)
 
 	// Finalize fragments into complete graph.
 	finStart := time.Now()
@@ -462,6 +498,7 @@ func indexIncrementalDelta(
 	unchanged []DiscoveredFile,
 	deletedPaths []string,
 	timings *StageTimings,
+	progress ProgressFunc,
 ) (*graph.Graph, []error, error) {
 	// Identify unchanged dependents BEFORE removing/updating changed/deleted files.
 	depSet := make(map[string]struct{})
@@ -518,6 +555,7 @@ func indexIncrementalDelta(
 		parseWorkers = 8
 	}
 	parseStart := time.Now()
+	progress.start("parse", len(reparseList))
 	inputs, readErrs := readDiscoveredFileInputs(ctx, reparseList, parseWorkers)
 	coord, err := parser.NewCoordinator(preg, parser.CoordinatorConfig{
 		Workers:           parseWorkers,
@@ -533,6 +571,7 @@ func indexIncrementalDelta(
 		return nil, nil, err
 	}
 	timings.Parse = time.Since(parseStart)
+	progress.done("parse", len(reparseList), timings.Parse)
 
 	var errs []error
 	errs = append(errs, readErrs...)
@@ -562,12 +601,14 @@ func indexIncrementalDelta(
 	fullNameIndex := parser.BuildNameIndex(allParsed)
 
 	resolveStart := time.Now()
+	progress.start("resolve", len(batch.Files))
 	resolvedMap, resErrs, err := resolveFilesParallel(ctx, rreg, repoRoot, batch.Files, fullNameIndex, g, cfg.Workers)
 	if err != nil {
 		return nil, nil, err
 	}
 	errs = append(errs, resErrs...)
 	timings.Resolve = time.Since(resolveStart)
+	progress.done("resolve", len(batch.Files), timings.Resolve)
 
 	finStart := time.Now()
 	var frags []graph.FileFragment
