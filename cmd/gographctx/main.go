@@ -283,14 +283,17 @@ func runServe(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	fs.SetOutput(errOut)
 	var cf commonFlags
 	var httpAddr string
+	var corsOrigins string
 	httpOptions := mcp.HTTPOptions{AuthToken: os.Getenv("GGCTX_HTTP_TOKEN")}
 	registerCommonFlags(fs, &cf, "json")
 	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
 	fs.StringVar(&httpOptions.AuthToken, "auth-token", httpOptions.AuthToken, "require this bearer token for HTTP requests (default: GGCTX_HTTP_TOKEN)")
 	fs.BoolVar(&httpOptions.AllowInsecureRemote, "allow-insecure-remote", false, "allow non-loopback HTTP binds without authentication")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true})); err != nil {
+	fs.StringVar(&corsOrigins, "cors-origin", "", "comma-separated allowed CORS origins (defaults to localhost/127.0.0.1/::1)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true, "cors-origin": true})); err != nil {
 		return 2
 	}
+	httpOptions.AllowedOrigins = parseCORSOrigins(corsOrigins)
 	if strings.TrimSpace(httpAddr) != "" {
 		if err := mcp.ValidateHTTPListenAddr(httpAddr, httpOptions); err != nil {
 			_, _ = fmt.Fprintf(errOut, "%v\n", err)
@@ -344,15 +347,18 @@ func runWatch(ctx context.Context, args []string, in io.Reader, out io.Writer, e
 	var cf commonFlags
 	var noMCP bool
 	var httpAddr string
+	var corsOrigins string
 	httpOptions := mcp.HTTPOptions{AuthToken: os.Getenv("GGCTX_HTTP_TOKEN")}
 	registerCommonFlags(fs, &cf, "text")
 	fs.BoolVar(&noMCP, "no-mcp", false, "run file watcher only without stdio MCP server")
 	fs.StringVar(&httpAddr, "http", "", "serve MCP over Streamable HTTP/SSE instead of stdio (e.g. 127.0.0.1:8765)")
 	fs.StringVar(&httpOptions.AuthToken, "auth-token", httpOptions.AuthToken, "require this bearer token for HTTP requests (default: GGCTX_HTTP_TOKEN)")
 	fs.BoolVar(&httpOptions.AllowInsecureRemote, "allow-insecure-remote", false, "allow non-loopback HTTP binds without authentication")
-	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true})); err != nil {
+	fs.StringVar(&corsOrigins, "cors-origin", "", "comma-separated allowed CORS origins (defaults to localhost/127.0.0.1/::1)")
+	if err := fs.Parse(reorderFlagsBeforeArgs(args, map[string]bool{"format": true, "config": true, "workers": true, "http": true, "auth-token": true, "cors-origin": true})); err != nil {
 		return 2
 	}
+	httpOptions.AllowedOrigins = parseCORSOrigins(corsOrigins)
 	if strings.TrimSpace(httpAddr) != "" {
 		if err := mcp.ValidateHTTPListenAddr(httpAddr, httpOptions); err != nil {
 			_, _ = fmt.Fprintf(errOut, "%v\n", err)
@@ -814,6 +820,23 @@ func reorderFlagsBeforeArgs(args []string, valueFlags map[string]bool) []string 
 		positionals = append(positionals, a)
 	}
 	return append(flags, positionals...)
+}
+
+// parseCORSOrigins splits a comma-separated --cors-origin value into a trimmed
+// allowlist of origins. Empty entries are ignored.
+func parseCORSOrigins(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func runExport(args []string, out io.Writer, errOut io.Writer) int {

@@ -277,3 +277,86 @@ func TestServeHTTPGracefulShutdown(t *testing.T) {
 		t.Fatalf("ServeHTTP did not shut down cleanly on context cancel")
 	}
 }
+
+func TestHTTPCORSOriginAllowlist(t *testing.T) {
+	tests := []struct {
+		name           string
+		allowedOrigins []string
+		origin         string
+		wantForbidden  bool
+	}{
+		{name: "default loopback localhost allowed", origin: "http://localhost", wantForbidden: false},
+		{name: "default 127.0.0.1 allowed", origin: "http://127.0.0.1", wantForbidden: false},
+		{name: "default IPv6 ::1 allowed", origin: "http://[::1]", wantForbidden: false},
+		{name: "default external origin rejected", origin: "https://evil.example.com", wantForbidden: true},
+		{name: "no origin header allowed", origin: "", wantForbidden: false},
+		{name: "custom origin allowed", allowedOrigins: []string{"https://example.com"}, origin: "https://example.com", wantForbidden: false},
+		{name: "custom origin case-insensitive", allowedOrigins: []string{"https://Example.COM"}, origin: "https://example.com", wantForbidden: false},
+		{name: "custom origin not in allowlist rejected", allowedOrigins: []string{"https://example.com"}, origin: "https://other.example.com", wantForbidden: true},
+		{name: "custom origin subdomain not matched", allowedOrigins: []string{"https://example.com"}, origin: "https://sub.example.com", wantForbidden: true},
+		{name: "custom origin scheme downgrade rejected", allowedOrigins: []string{"https://example.com"}, origin: "http://example.com", wantForbidden: true},
+		{name: "custom origin port mismatch rejected", allowedOrigins: []string{"https://example.com"}, origin: "https://example.com:9999", wantForbidden: true},
+		{name: "custom bare hostname matched by hostname only", allowedOrigins: []string{"example.com"}, origin: "http://example.com", wantForbidden: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := newHTTPTestServer().HTTPHandlerWithAuth("", tt.allowedOrigins...)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", tt.origin)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if tt.wantForbidden {
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("origin %q status = %d, want %d", tt.origin, rec.Code, http.StatusForbidden)
+				}
+			} else if rec.Code == http.StatusForbidden {
+				t.Fatalf("origin %q unexpectedly forbidden, got %d", tt.origin, rec.Code)
+			}
+		})
+	}
+}
+
+func TestHTTPBodySizeLimitReturns413(t *testing.T) {
+	srv := newHTTPTestServer()
+	ts := httptest.NewServer(srv.HTTPHandler())
+	defer ts.Close()
+
+	// Under-limit body still succeeds (ping returns 200, method-not-found body is fine).
+	smallReq, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	if err != nil {
+		t.Fatalf("create small request: %v", err)
+	}
+	smallReq.Header.Set("Content-Type", "application/json")
+	smallResp, err := http.DefaultClient.Do(smallReq)
+	if err != nil {
+		t.Fatalf("POST small body failed: %v", err)
+	}
+	_ = smallResp.Body.Close()
+	if smallResp.StatusCode == http.StatusForbidden {
+		t.Fatalf("small body request unexpectedly forbidden")
+	}
+
+	// Over-limit body (4 MiB + 1 byte) must yield 413 with a JSON-RPC error.
+	oversize := strings.Repeat("a", 4<<20+1)
+	bigReq, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(oversize))
+	if err != nil {
+		t.Fatalf("create oversize request: %v", err)
+	}
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigResp, err := http.DefaultClient.Do(bigReq)
+	if err != nil {
+		t.Fatalf("POST oversize body failed: %v", err)
+	}
+	defer func() { _ = bigResp.Body.Close() }()
+	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 Payload Too Large, got %d", bigResp.StatusCode)
+	}
+	var rpcResp mcp.RPCResponse
+	if err := json.NewDecoder(bigResp.Body).Decode(&rpcResp); err != nil {
+		t.Fatalf("decode JSON-RPC error response: %v", err)
+	}
+	if rpcResp.Error == nil {
+		t.Fatalf("expected JSON-RPC error in 413 response")
+	}
+}

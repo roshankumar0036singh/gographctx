@@ -94,6 +94,13 @@ inferences, add `"include_likely":false` to the query arguments. The example
 draws one to three callers, marks truncated results and rejects self-calls
 and parallel edges. Keep the JSON for the full list of returned call sites.
 
+The HTTP endpoint only accepts `Origin` headers from loopback origins
+(`localhost`, `127.0.0.1`, `::1`) by default. Use `--cors-origin <origin>`
+(comma-separated) to allow additional origins, e.g.
+`--cors-origin https://example.com`. Requests from a non-allowlisted origin
+receive `403 Forbidden`, and POST bodies larger than 4 MiB receive
+`413 Payload Too Large` with a JSON-RPC error body.
+
 ### Shell completion
 
 Generate a script for your shell. Completion suggests commands, MCP tool names
