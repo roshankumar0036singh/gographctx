@@ -191,8 +191,14 @@ Measured via [`cmd/ggctx-bench`](../cmd/ggctx-bench/main.go) on `linux/amd64` (`
 Run the local synthetic + comparator suite directly with:
 
 ```bash
+# Run the local synthetic + comparator suite
 go run ./cmd/ggctx-bench --out-json bench/results/local.json --out-md bench/results/local.md
+
+# Or run ggctx-bench across all pinned repositories in bench/real_repos.json
+./bench/compare_cgc_real_repos.sh /tmp/ggctx-real-bench
 ```
+
+`internal/bench/scip.go` and `cmd/ggctx-bench` auto-detect the dominant language across Go (`scip-go`), Python (`scip-python`), JS/TS (`scip-typescript`), Rust (`rust-analyzer scip`), Java (`scip-java`), C# (`scip-dotnet`, stripping `(+N)` overload tags), and Ruby (`scip-ruby`, preserving `?`/`!` method names).
 
 ---
 

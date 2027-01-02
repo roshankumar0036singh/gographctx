@@ -235,21 +235,7 @@ func benchSCIPComparator(ctx context.Context, repoDir, corpusKind string) (ToolB
 		ZeroExternalDeps:   false,
 	}
 
-	var binName string
-	var args []string
-	switch corpusKind {
-	case "go-1k":
-		binName = "scip-go"
-		args = []string{}
-	default:
-		binName = "scip-python"
-		args = []string{"index", "--project-name", filepath.Base(repoDir)}
-		// Generated corpora have no Git revision for scip-python to infer.
-		if corpusKind != "custom" {
-			args = append(args, "--project-version", "0.0.0-synthetic")
-		}
-		args = append(args, ".")
-	}
+	binName, args := selectSCIPIndexer(repoDir, corpusKind)
 
 	bin, err := exec.LookPath(binName)
 	if err != nil {
@@ -279,6 +265,93 @@ func benchSCIPComparator(ctx context.Context, repoDir, corpusKind string) (ToolB
 	res.Status = "error"
 	res.Reason = "index.scip not produced"
 	return res, ""
+}
+
+func selectSCIPIndexer(repoDir, corpusKind string) (string, []string) {
+	lang := "python"
+	switch corpusKind {
+	case "go-1k":
+		lang = "go"
+	case "ruby", "ruby-synth":
+		lang = "ruby"
+	case "csharp", "csharp-synth":
+		lang = "csharp"
+	case "js", "javascript", "ts", "typescript":
+		lang = "typescript"
+	case "rust":
+		lang = "rust"
+	case "java":
+		lang = "java"
+	case "custom":
+		lang = detectDominantBenchLanguage(repoDir)
+	}
+
+	switch lang {
+	case "go":
+		return "scip-go", []string{}
+	case "ruby":
+		return "scip-ruby", []string{}
+	case "csharp":
+		return "scip-dotnet", []string{"index"}
+	case "javascript", "typescript":
+		return "scip-typescript", []string{"index"}
+	case "rust":
+		return "rust-analyzer", []string{"scip", "."}
+	case "java":
+		return "scip-java", []string{"index"}
+	default:
+		args := []string{"index", "--project-name", filepath.Base(repoDir)}
+		// Generated corpora have no Git revision for scip-python to infer.
+		if corpusKind != "custom" {
+			args = append(args, "--project-version", "0.0.0-synthetic")
+		}
+		args = append(args, ".")
+		return "scip-python", args
+	}
+}
+
+func detectDominantBenchLanguage(repoDir string) string {
+	counts := map[string]int{}
+	_ = filepath.WalkDir(repoDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "node_modules" || name == "vendor" || name == ".ggctx" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		switch strings.ToLower(filepath.Ext(p)) {
+		case ".go":
+			counts["go"]++
+		case ".py":
+			counts["python"]++
+		case ".js", ".mjs", ".cjs", ".jsx":
+			counts["javascript"]++
+		case ".ts", ".tsx":
+			counts["typescript"]++
+		case ".rs":
+			counts["rust"]++
+		case ".java":
+			counts["java"]++
+		case ".cs":
+			counts["csharp"]++
+		case ".rb", ".rake":
+			counts["ruby"]++
+		}
+		return nil
+	})
+	bestLang := "python"
+	bestCount := 0
+	for _, lang := range []string{"go", "python", "javascript", "typescript", "rust", "java", "csharp", "ruby"} {
+		if counts[lang] > bestCount {
+			bestCount = counts[lang]
+			bestLang = lang
+		}
+	}
+	return bestLang
 }
 
 func benchCtagsComparator(ctx context.Context, repoDir string) ToolBenchmarkResult {
