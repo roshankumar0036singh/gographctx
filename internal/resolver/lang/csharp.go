@@ -623,7 +623,7 @@ func csResolveExprRawType(f *parser.ParsedFile, callerQName, expr string, types 
 		}
 		curClass = idx.csTypeInScope(f, callerQName, curRaw)
 		for _, step := range parts[1:] {
-			curRaw, curClass = idx.csStep(f, callerQName, curRaw, curClass, step)
+			curRaw, curClass = idx.csStep(f, callerQName, curClass, step)
 			if curRaw == "" {
 				return ""
 			}
@@ -809,7 +809,7 @@ func csAwaitedLocalType(f *parser.ParsedFile, lv parser.ParsedLocalVar, rt strin
 }
 
 // csStep advances dotted-expression type resolution by one member or call step.
-func (idx *csIndex) csStep(f *parser.ParsedFile, callerQName, curRaw, curClass, step string) (string, string) {
+func (idx *csIndex) csStep(f *parser.ParsedFile, callerQName, curClass, step string) (string, string) {
 	step = strings.TrimSuffix(strings.TrimSpace(step), "!")
 	if step == "" {
 		return "", ""
@@ -820,11 +820,11 @@ func (idx *csIndex) csStep(f *parser.ParsedFile, callerQName, curRaw, curClass, 
 			return "", ""
 		}
 		mName = stripCSTypeArgs(mName)
-		curRaw = idx.methodReturnType(curClass, mName)
-		if curRaw == "" {
+		nextRaw := idx.methodReturnType(curClass, mName)
+		if nextRaw == "" {
 			return "", ""
 		}
-		return curRaw, idx.csTypeInScope(f, callerQName, curRaw)
+		return nextRaw, idx.csTypeInScope(f, callerQName, nextRaw)
 	}
 	if curClass == "" {
 		return "", ""
