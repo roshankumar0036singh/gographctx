@@ -66,6 +66,34 @@ When using `serve --http` or `watch --http`, set `--auth-token <token>` or
 binds to loopback by default; non-loopback addresses are refused unless a token
 is configured or `--allow-insecure-remote` is explicitly supplied.
 
+### Draw one hop of callers
+
+Which `GetCallers` method reaches `getCallersLocked`? Try this from the
+GoGraphCtx checkout with `gographctx` on your PATH. The two callers have
+the same short name. The [optional SVG example](examples/callers.mjs)
+keeps their UIDs separate and shows the receiver and first call site.
+
+The example uses Node.js 20+ and a local renderer. Install it with
+`go install github.com/NexusFox88/iso-topology/cmd/isotopo@v0.36.0`
+and make sure `isotopo` is on PATH. The commands below install the
+JavaScript SDK in a temporary directory and render the query locally.
+
+```sh
+out=$(mktemp -d)
+gographctx query get_callers --path . --format json --quiet \
+  --args '{"symbol":"getCallersLocked","limit":3}' > "$out/callers.json"
+cp docs/examples/callers.mjs "$out/"
+cd "$out"
+npm install --prefix . --ignore-scripts --save-exact @nexusfox88/iso-topology-sdk@0.1.0
+node callers.mjs callers.json > callers.svg
+node callers.mjs callers.json iso > callers-iso.svg
+```
+
+Solid arrows show `CALLS`. Dashed arrows show `LIKELY_CALLS`. To exclude
+inferences, add `"include_likely":false` to the query arguments. The example
+draws one to three callers, marks truncated results and rejects self-calls
+and parallel edges. Keep the JSON for the full list of returned call sites.
+
 ### Shell completion
 
 Generate a script for your shell. Completion suggests commands, MCP tool names
