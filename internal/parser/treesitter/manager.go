@@ -22,6 +22,7 @@ import (
 	rubygrammar "github.com/odvcencio/gotreesitter/grammars/ruby"
 	rustgrammar "github.com/odvcencio/gotreesitter/grammars/rust"
 	scalagrammar "github.com/odvcencio/gotreesitter/grammars/scala"
+	swiftgrammar "github.com/odvcencio/gotreesitter/grammars/swift"
 	tsxgrammar "github.com/odvcencio/gotreesitter/grammars/tsx"
 	tsgrammar "github.com/odvcencio/gotreesitter/grammars/typescript"
 	"github.com/roshankumar0036singh/gographctx/internal/parser"
@@ -40,6 +41,7 @@ const (
 	LangRuby       = "ruby"
 	LangElixir     = "elixir"
 	LangScala      = "scala"
+	LangSwift      = "swift"
 )
 
 var (
@@ -116,6 +118,11 @@ var builtinSpecs = []languageSpec{
 		name:       LangScala,
 		extensions: []string{".scala", ".sc"},
 		load:       scalagrammar.Language,
+	},
+	{
+		name:       LangSwift,
+		extensions: []string{".swift"},
+		load:       swiftgrammar.Language,
 	},
 }
 
