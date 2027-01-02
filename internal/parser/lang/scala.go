@@ -2,6 +2,7 @@ package lang
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -26,6 +27,21 @@ func NewScalaParser(mgr *treesitter.Manager) (*ScalaParser, error) {
 		return nil, ErrNilTreeSitterManager
 	}
 	return &ScalaParser{mgr: mgr}, nil
+}
+
+// RegisterScala creates a ScalaParser backed by mgr and registers it into reg.
+func RegisterScala(reg *parser.Registry, mgr *treesitter.Manager) (*ScalaParser, error) {
+	if reg == nil {
+		return nil, fmt.Errorf("%w: nil registry", parser.ErrInvalidParser)
+	}
+	sp, err := NewScalaParser(mgr)
+	if err != nil {
+		return nil, err
+	}
+	if err := reg.Register(sp); err != nil {
+		return nil, err
+	}
+	return sp, nil
 }
 
 // Language returns the canonical language name ("scala").

@@ -1,6 +1,6 @@
 # Supported Languages & Resolution Capabilities
 
-All 9 registered languages are parsed via compiled-in **pure-Go `gotreesitter` grammars** (`CGO_ENABLED=0` with zero runtime C or Python dependencies).
+All 10 registered languages are parsed via compiled-in **pure-Go `gotreesitter` grammars** (`CGO_ENABLED=0` with zero runtime C or Python dependencies).
 
 | Language | Extensions | Imports & Modules | Receiver Type & Call Resolution | Hierarchy & Relationships (`INHERITS` / `IMPLEMENTS` / `DECORATED_BY`) |
 |---|---|---|---|---|
@@ -13,6 +13,7 @@ All 9 registered languages are parsed via compiled-in **pure-Go `gotreesitter` g
 | **C#** | `.cs` | Block & file-scoped `namespace`, `using` directives/aliases, partial types, `#if`/`#elif`/`#else` branch merging | Declared variables/fields, extension methods (`this T`), target-typed `new()`, LINQ/span chains, `Action`/`Func` lambdas, generic + argument-type narrowing | Base types (`INHERITS`), implemented interfaces (`IMPLEMENTS`) |
 | **Ruby** | `.rb` | `require` and `require_relative` path resolution, reopened classes/modules | `self`/`self.class`/`super`, `attr_*` & `alias` synthetic methods, RBS `#:`/`#|` & YARD annotations, `@ivar` promotion, `Foo.new` | Superclass `< Base` and `include`/`prepend` mixins (`INHERITS`); `extend` tracked in MRO |
 | **Elixir** | `.ex`, `.exs` | `alias` (including `{...}` groups and `as:`), `import` (including `only:`), nested module aliases, arity matching with `\\` defaults; functions injected by `use` are not expanded | None (module calls are explicit; variable receivers stay unresolved) | `use` of a repository module (`INHERITS`), `defimpl` (`IMPLEMENTS`) |
+| **Scala** | `.scala`, `.sc` | `package` declarations (including chained/nested packages), single, wildcard (`_` / `*`), grouped (`import a.{B, C}`), and renamed (`=>` / `as`) imports, package objects | Companion `object.apply(...)` desugaring for `Foo(...)`, case class / constructor dispatch, trait linearization (`extends ... with ...`) for `this` / `super` / receiver dispatch, local `val`/`var`, parameter, field, and return-type inference | Class/trait bases (`INHERITS`), mixed-in traits (`IMPLEMENTS`), annotations (`DECORATED_BY`) |
 
 See [Benchmarks & Real-Repository Validation](benchmarks.md) for pinned real-repo precision, recall, F1, latency, and snapshot size for each benchmarked language.
 
@@ -171,3 +172,9 @@ Every call site and structural relationship is assigned a canonical `ResolutionT
 - **Parser & Resolver:** [`internal/parser/lang/elixir.go`](../internal/parser/lang/elixir.go), [`internal/resolver/lang/elixir.go`](../internal/resolver/lang/elixir.go)
 - **Registered Extensions:** `.ex`, `.exs`
 - **Coverage:** Explicit module/alias calls (`alias`, `import` with `only:`, nested module aliases, arity matching with `\\` defaults) resolve deterministically; functions injected by `use` macros are not expanded, and dynamic/variable receivers remain `TierUnresolved`. Structural links emit `INHERITS` for `use` of a repository module and `IMPLEMENTS` for `defimpl`.
+
+### Scala
+
+- **Parser & Resolver:** [`internal/parser/lang/scala.go`](../internal/parser/lang/scala.go), [`internal/resolver/lang/scala.go`](../internal/resolver/lang/scala.go)
+- **Registered Extensions:** `.scala`, `.sc`
+- **Coverage:** Packages, grouped/renamed/wildcard imports, `class` / `case class` / `trait` / `object` (including companions) and enums are extracted. Calls resolve through companion `apply()` desugaring, case class and constructor dispatch, Scala trait linearization with rightmost-mixin priority, and inferred receiver types. Structural links emit `INHERITS`, `IMPLEMENTS`, and `DECORATED_BY`; stdlib, Spark, Akka/Pekko, and ZIO symbols are classified as external. End-to-end pipeline coverage lives in [`internal/pipeline/scala_test.go`](../internal/pipeline/scala_test.go).
