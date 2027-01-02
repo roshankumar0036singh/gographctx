@@ -520,6 +520,8 @@ func runQuery(ctx context.Context, args []string, out io.Writer, errOut io.Write
 		_, _ = fmt.Fprintf(errOut, "resolve path: %v\n", err)
 		return 1
 	}
+	fileArg = queryPath(absRoot, fileArg)
+	targetArg = queryPath(absRoot, targetArg)
 	cfg, err := loadRepoConfig(absRoot, cf)
 	if err != nil {
 		_, _ = fmt.Fprintf(errOut, "load config: %v\n", err)
